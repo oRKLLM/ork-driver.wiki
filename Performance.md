@@ -103,11 +103,32 @@ experiment kept the K-split weights (for prefill, M>1) *and* a full-K layout (fo
 NPU-mapped weight bytes. The RK3588 `rknpu` IOMMU **IOVA address space is far smaller than host
 RAM**: int8 28-layer barely fit, but fp16 28-layer overflowed mid-pack —
 `RKNPU: failed to allocate IOVA: -12 … rknpu_gem_get_pages: dma map 25165824 fail` (24 MB = Wd's
-full-K fp16 buffer). **So decode-single-submit is only viable with a *single* weight layout**, via
-one of: (a) a single full-K layout that the prefill K-split slices in place using a weight
-**stride register** (no extra memory — needs RE of the per-N-tile stride), or (b) extending
-single-submit to cover prefill's M>R too so K-split is dropped entirely. The dual-layout version was
-reverted; the K-split-only library scales to any model size.
+full-K fp16 buffer). **So decode-single-submit is only viable with a *single* weight layout.** Two
+candidate single-layout routes were considered: (a) a full-K layout that prefill slices *in place*
+via a weight **stride register**, or (b) drop K-split entirely (full-K layout, prefill M-tiled into
+M≤R chunks, each a full-K single submit). The dual-layout version was reverted; the K-split-only
+library scales to any model size.
+
+**3. The stride-register route (a) is closed — there is no per-N-tile weight stride register.**
+Probed with `tools/slice_probe` (packs B[Kfull,N] full-K, runs a Kp-slice, classifies each N-tile
+output as PARTIAL = correct slice / FULL / WRONG). Baseline: **N-tile 0 PARTIAL, N-tiles 1+ WRONG** —
+the engine reads N-tile 0 contiguously from the base but the next N-tile lands KT_op tiles on, inside
+N-tile 0's full-K data. Register hunt to fix the stride:
+- `0x1030`, `0x1034` (weight fetch-size regs) set to their full-K values **wedge the submit** (the
+  engine tries to fetch Kfull·N and hangs/over-reads).
+- `0x1088`, `0x107c`, `0x1044` to full-K: **no effect** on the stride (and `0x1044`=full didn't make
+  the op sum more K either — it's not a clean pass-count knob).
+- `0x1024` (`(K-1)<<16 | K`) *is* live but its two K-fields are **coupled** to both the data length
+  and the addressing — every combination either left N-tiles 1+ wrong or broke N-tile 0; no setting
+  gave all-PARTIAL.
+
+**Conclusion: the NPU consumes weights as a contiguous `KT_op × N-tiles` stream — the buffer must be
+laid out exactly as the op reads it.** (Consistent with the K-split path working: its slice tiles
+*are* contiguous.) Decode (N-tile-major full-K order) and prefill K-split (slice-major order) are
+incompatible orderings for one buffer, so in-place slicing is impossible. **The remaining
+single-layout route is (b): full-K-only with M≤R-chunk prefill** (no K-split for K≤10752). Cost:
+prefill re-reads each matmul's weights ⌈M/R⌉× — a bandwidth hit on the compute-bound prefill that
+must be measured against the K-split baseline. Probes: `tools/slice_probe`, `tools/ksubmit_probe`.
 
 ## Open levers (priority order)
 
