@@ -180,9 +180,20 @@ three NPU cores.
 2. **Heterogeneous CPU+GPU+NPU split** — RAM BW peaks at only ~80% even on librkllmrt, so adding the
    Mali GPU (existing Vulkan path) or CPU as concurrent matmul engines could push aggregate
    bandwidth past 3 NPU cores alone. See [Heterogeneous Serving & Scheduling](Heterogeneous-Serving-and-Scheduling).
-3. **Prefill's CPU ops** — prefill barely moved with multi-core (1.08×) because it's bound by the
-   **serial CPU attention/softmax/RMSNorm**, not the matmuls (Amdahl). Multi-thread/SIMD/on-NPU those
-   to close prefill — a CPU-side effort, not NPU RE.
+3. **Prefill's CPU ops — partly DONE (threaded attention).** Prefill barely moved with NPU multi-core
+   (1.08×) because it's **CPU-op bound, not matmul-bound** (M=128 breakdown: NPU matmul 25%,
+   **attention 47%**, other-CPU norm/rope/silu/malloc 28%). The O(M²) **attention** was single-threaded
+   fp32. Parallelizing it across heads, **pinned to the big.LITTLE performance cores**, cut it
+   1320→515 ms (M=128, 2.6×) → prefill **57.7→64.2 tok/s** (M=128), 68.7→71.2 (M=64). Two lessons:
+   - **Pin to the perf cores.** Naive unpinned threading *regressed* prefill — on RK3588 (4×A76 @2.3GHz
+     + 4×A55 @1.8GHz) the threads scatter onto the slow A55s and the join waits for stragglers. Pin to
+     the A76s (auto-detected: `cpufreq` max within 90% of top), oversubscribed 2× to hide KV-read
+     latency. (Don't exact-match the top freq — RK3588's A76 clusters differ, 2304 vs 2352 MHz.)
+   - **CPU governor must be `performance`** — same law as DDR-for-decode. DietPi's default governor
+     throttles the CPU ops; oRKLLM's `perf_governor` pins CPU+DDR on model load.
+   Remaining: the **`other-CPU` 28%** (malloc churn + unthreaded norm/rope/silu — reuse buffers,
+   vectorize) and **long-prefill O(M²)** (M=256: attention 3425 ms even threaded → wants
+   flash-attention-style tiling). Eventually move attention on-NPU.
 4. **Decode single-submit**: **no gain single-core** (5.0→5.3 at full DDR — a parked-DDR artifact
    made it look like 1.23×), but **decisive *combined* with multi-core** (per-core full-K → 8.6→11.0)
    because there per-submit overhead is the binding constraint. **Parked for prefill (M>1):** the
