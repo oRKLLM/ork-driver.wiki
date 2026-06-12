@@ -160,23 +160,34 @@ The decode bottleneck is **single-core idle** (RAM 18%, NPU C0 44%, C1/C2 = 0), 
 parallelism / fill bubbles. Both decode and prefill gaps are dominated by ork-driver using one of
 three NPU cores.
 
-1. **Multi-core NPU — the top lever for both decode and prefill.** Split a matmul's output columns
-   (N) across cores 0/1/2; librkllmrt does this for ~2.3× decode and ~2.8× prefill, raising RAM BW
-   18%→48%. **Not a simple `core_mask` flip:** submitting with `core_mask=0x2`/`0x7` while leaving
-   `subcore_task[0]={0,1}` (the single-core setup) **crashes the kernel** — NULL deref in
-   `rknpu_job_subcore_commit` (job-timeout → Oops → board down; reproduced twice). The kernel's
-   multi-core path needs `subcore_task[]` populated **per core** (librknnrt's capture sets
-   `subcore_task[0..2]`) and the regcmd M/N tiling split to match — feasible but risky RE.
-   *(Correction: earlier notes claimed multi-core "doesn't help decode, shared memory controller."
-   The telemetry refutes this — 3 cores reach 2.3× the decode tok/s and 2.6× the RAM BW, because a
-   single core can't issue enough concurrent memory traffic to saturate the bus.)*
+1. **Multi-core NPU — DONE, the lever that closed decode** (`ORK_NPU_MC=n`). Splits a matmul's
+   output columns (N) across cores 0/1/2 (worker thread + per-core buffers per core), giving decode
+   1.69× and, combined with per-core full-K single-submit, **11.0 tok/s ≈ librkllmrt**. Two
+   kernel-crash lessons from getting here (both reproduced; the board has a serial console):
+   - **Populate all `subcore_task[0..2]`.** `core_mask=0x2`/`0x7` with only the single-core
+     `subcore_task[0]={0,1}` → NULL deref in `rknpu_job_subcore_commit` → board Oops. librkllmrt
+     round-robins single-core submits (`core_mask` 0x1/0x2/0x4) with **all three** subcore entries
+     set; doing the same fixed it.
+   - **The per-call `RKNPU_ACT_RESET` is load-bearing.** It recovers the rknpu **job-queue** state
+     after a wedge, not just cold-start priming. A "fast" probe that RESET *once* then stormed many
+     short-timeout (wedging) submits concurrently across cores corrupted the queue → hang in
+     `rknpu_job_next` with **IRQs disabled + RCU stall** (hard hang, needs power-cycle). Rule:
+     **RESET after any wedge before the next submit; never storm concurrent submits over wedging
+     values.**
+   *(Corrects an earlier note that multi-core "doesn't help decode, shared memory controller" — the
+   telemetry refutes it: 3 cores reach 2.3× decode tok/s and 2.6× RAM BW; one core can't issue
+   enough concurrent memory traffic to saturate the bus.)*
 2. **Heterogeneous CPU+GPU+NPU split** — RAM BW peaks at only ~80% even on librkllmrt, so adding the
    Mali GPU (existing Vulkan path) or CPU as concurrent matmul engines could push aggregate
-   bandwidth past 3 NPU cores alone.
-3. **Cut single-core idle** — real int8 quant with no fp32 round-trip (keep activations on-device),
-   fewer per-submit DMA `bsync` flushes, CPU/NPU op overlap, on-NPU ops. Reduces the bubbles between
-   submits that leave RAM at 18%.
-4. **Decode single-submit — not a lever** (no gain at full DDR; see the experiment above).
+   bandwidth past 3 NPU cores alone. See [Heterogeneous Serving & Scheduling](Heterogeneous-Serving-and-Scheduling).
+3. **Prefill's CPU ops** — prefill barely moved with multi-core (1.08×) because it's bound by the
+   **serial CPU attention/softmax/RMSNorm**, not the matmuls (Amdahl). Multi-thread/SIMD/on-NPU those
+   to close prefill — a CPU-side effort, not NPU RE.
+4. **Decode single-submit**: **no gain single-core** (5.0→5.3 at full DDR — a parked-DDR artifact
+   made it look like 1.23×), but **decisive *combined* with multi-core** (per-core full-K → 8.6→11.0)
+   because there per-submit overhead is the binding constraint. **Parked for prefill (M>1):** the
+   recipe `0x1040=0xb1` is M=1-only, the M>1 large-K schedule is unsolved, hunting it crashed the
+   board (see lesson above), and prefill is CPU-bound so it wouldn't help anyway.
 
 > Method: `make bench` (`sudo ./bench [layers] [decode_tok] [prefill_tok] [f16|i8]`). Always
 > confirm the DDR governor is at `performance` first — a parked DDR clock ~halves decode.

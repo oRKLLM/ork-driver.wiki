@@ -110,9 +110,16 @@ The single-op large-K scheduler for general M (M>R) follows a **nonlinear CBUF h
   completes; cost is one benign `soft reset` line, no job-timeout. fp16 never wedges (it
   cold-starts *stale*, fixed by the warmup re-run, not a reset). So: reset only on int8 entry;
   warmup (one throwaway submit, result discarded) for the fresh-buffer stale read on both.
-- **Multi-core submit crashes the kernel** if set up naively: `core_mask` != `0x1` with the
-  single-core `subcore_task[0]={0,1}` → NULL deref in `rknpu_job_subcore_commit` → board Oops.
-  Multi-core needs `subcore_task[]` populated per core (see [Performance](Performance)).
+- **Multi-core submit — works, but two crash traps.** Targeting one core is `core_mask=1<<i`
+  (0x1/0x2/0x4); running all cores = round-robin single-core submits, like librkllmrt.
+  1. **Populate all `subcore_task[0..2]`** (each `{task_start,1}`) even for one core. `core_mask`
+     != `0x1` with only `subcore_task[0]` set → NULL deref in `rknpu_job_subcore_commit` → Oops.
+  2. **Keep the per-submit `RKNPU_ACT_RESET` as wedge recovery.** It clears the **job-queue** state
+     after a timed-out submit, not just int8 cold-start. Removing it (RESET once) and then firing
+     many short-timeout/wedging submits — worse, concurrently across cores — corrupts the queue →
+     hang in `rknpu_job_next` with **IRQs disabled + RCU stall** (hard hang, power-cycle required).
+     RESET after any wedge before the next submit; never storm concurrent submits over wedging values.
+  Validated working on all 3 cores; gives 1.69× decode (see [Performance](Performance)).
 
 ## Methodology
 
