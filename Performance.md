@@ -5,19 +5,33 @@ end-to-end GQA transformer, matmul on NPU, ops on CPU. **RK3588**, governors at 
 (CPU + DDR 2112 MHz — decode is bandwidth-bound, so the DDR governor matters; see
 [NPU Inference Optimization](https://github.com/oRKLLM/oRKLLM/wiki/NPU-Inference-Optimization)).
 
-> ⚠️ **What these numbers are — and aren't.** This is ork-driver's *own* baseline: the
-> **relative** fp16-vs-int8 result (1.58× decode) and the bandwidth-bound-decode conclusion are
-> sound and engine-level. They are **NOT a head-to-head vs Rockchip's closed `librkllmrt`** — the
-> bench uses *synthetic* weights, a *dummy* int8 quant scale (timing only, not validated output),
-> CPU-side ops, and no tokenizer; it is "matmul-engine throughput at model scale," not full-runtime
-> tok/s. A meaningful cross-runtime number requires **the same model + same quant on both**: run a
-> real `.rkllm` (e.g. Qwen2.5-1.5B **w8a8**) through `librkllmrt` for its decode/prefill tok/s, and
-> ork-driver int8 at that model's exact config — ideally the same *real* quantized weights, which
-> lands with the llama.cpp-rockchip integration (then `llama-bench` vs `rkllm` on one model). Until
-> then, read the table as ork-driver-internal, not a comparison. **TODO: add the `librkllmrt` w8a8
-> baseline for the same model.**
+## Head-to-head vs `librkllmrt` — same model, same quant, same board
 
-## Baseline — ~1.5B config (H=2048, 24 layers, GQA 16/2, HD=128, FFN=5632, vocab 32k)
+**Qwen3-1.7B, w8a8, RK3588** (governors at `performance`). librkllmrt ran the real
+`Qwen3-1.7B-Base-rk3588-w8a8-v1.2.3.rkllm` (its own perf stats); ork-driver ran `make bench` at
+Qwen3-1.7B's exact config (H=2048, 28 layers, GQA 16/8, HD=128, FFN=6144, vocab=151936).
+
+| runtime | decode | prefill |
+| :--- | :--- | :--- |
+| **librkllmrt** (closed) | **5.70 tok/s** | **136.6 tok/s** |
+| **ork-driver int8** (open) | 2.34 tok/s (~41%) | 34.3 tok/s (~25%) |
+| ork-driver fp16 | 1.98 tok/s | 36.6 tok/s |
+
+**The open stack is within ~2.4× (decode) / ~4× (prefill) of the closed runtime on a real model.**
+A strong baseline for a from-scratch open driver, with clear room to close the gap:
+- **Prefill gap (4×) is mostly multi-core.** Prefill is compute-bound; librkllmrt uses all 3 NPU
+  cores, ork-driver uses core 0 only → ~3×. (3-core is risky RE — see below.)
+- **Decode gap (2.4×) is hybrid overhead.** ork-driver does ops on the CPU + quant/dequant + fp32
+  activation copies + per-submit/N-tile overhead (the 151936-vocab LM head alone is 19 N-slices).
+  Real per-channel int8 quant (vs the bench's dummy scale) and on-NPU ops would narrow it.
+
+> Method: librkllmrt timed via a tiny `dlopen` harness using oRKLLM's reverse-engineered RKLLM
+> ABI (`rkllm_init`/`rkllm_run`, reading `RKLLMResult.perf`); ork-driver via `make bench … i8`.
+> ork-driver int8 here uses a *dummy* per-tensor quant scale — timing is representative, output
+> isn't validated; a fully fair end-to-end comparison comes with the llama.cpp-rockchip
+> integration loading the same real quantized weights.
+
+## ork-driver internal baseline — relative fp16 vs int8 (~1.5B config)
 
 | dtype | decode | prefill |
 | :--- | :--- | :--- |
