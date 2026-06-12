@@ -22,11 +22,18 @@ Same-state run (DDR 2112 MHz, both runtimes back-to-back). librkllmrt ran the re
 | runtime | decode | NPU cores (avg) | RAM BW (avg/max) | prefill (M=64) |
 | :--- | :--- | :--- | :--- | :--- |
 | **librkllmrt** (closed) | **11.5 tok/s** | C0/C1/C2 ≈ 48–50% each | **48% / 83%** | **187 tok/s** |
-| **ork-driver int8, 3-core** (`ORK_NPU_MC=3`) | **8.6 tok/s (~75%)** | C0/C1/C2 ≈ 12% (peak ~52%) | 16% / **88%** | 68 tok/s |
+| **ork-driver int8, 3-core + full-K** (`ORK_NPU_MC=3 ORK_FULLK_DEC=1`) | **11.0 tok/s (~96%)** | — | — | 67 tok/s |
+| ork-driver int8, 3-core K-split (`ORK_NPU_MC=3`) | 8.6 tok/s (~75%) | C0/C1/C2 ≈ 12% (peak ~52%) | 16% / 88% | 68 tok/s |
 | ork-driver int8, 1-core | 5.0 tok/s (~44%) | C0 44%, C1/C2 **0** | 18% / 42% | 64 tok/s |
 
-**Multi-core closed most of the decode gap** (5.0 → 6.5 → **8.6 tok/s** at 1/2/3 cores = **1.69×**;
-RAM-BW peak 42% → 88%). It's now ~75% of librkllmrt. Prefill barely moved (64 → 68, **1.08×**):
+**The decode gap is essentially closed: 5.0 → 8.6 → 11.0 tok/s** (1-core → 3-core K-split →
+3-core + per-core full-K single-submit) = **2.2×**, now **~96% of librkllmrt's 11.5**. Two stacked
+levers: (1) multi-core (1.69×, the parallelism the telemetry pointed to), then (2) per-core full-K
+**single submit** — once multi-core made decode 97% `ork_mm_run` with cores ~12% utilized (per-submit
+overhead bound), cutting each core's ~6 K-slices/matmul to one submit reclaimed the rest. Note the
+single-submit gave *nothing* single-core (5.0→5.3); it only pays **in combination** with multi-core,
+where submit overhead is the binding constraint. (Dual weight layout, int8, K≤10752; fits IOVA at
+~1.7B.) Prefill is unchanged (64 → 67, **1.08×**):
 prefill is gated by the **serial CPU ops** (attention scores/softmax/RMSNorm), not the matmuls, so
 speeding up the NPU 3× barely helps until those overlap/move off-CPU (Amdahl). Decode was the
 idle-bound one and benefited most. Below: why the gap was parallelism in the first place.
