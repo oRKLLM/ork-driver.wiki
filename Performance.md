@@ -1,9 +1,16 @@
 # Performance
 
 Throughput of the ork-driver NPU stack, measured by `examples/bench.c` (`make bench`) — an
-end-to-end GQA transformer, matmul on NPU, ops on CPU. **RK3588**, governors at `performance`
-(CPU + DDR 2112 MHz — decode is bandwidth-bound, so the DDR governor matters; see
-[NPU Inference Optimization](https://github.com/oRKLLM/oRKLLM/wiki/NPU-Inference-Optimization)).
+end-to-end GQA transformer, matmul on NPU, ops on CPU. **RK3588**, **governors at `performance`
+(CPU + DDR 2112 MHz)**. The DDR governor matters enormously: a parked DDR clock roughly **halves**
+every number here, so all figures below are at DDR 2112 MHz, confirmed via
+`/sys/class/devfreq/dmc/cur_freq` during the run.
+
+> **Measurement caveat (read first).** Numbers in earlier revisions of this page were taken with
+> the DDR governor parked and were ~½ the true values; they have been replaced. Always confirm
+> DDR=2112 MHz, and **sample NPU + RAM-bandwidth utilization** (`/sys/kernel/debug/rknpu/load`,
+> `/sys/class/devfreq/dmc/load`) during the run — tok/s alone hid that the bottleneck is idle time,
+> not bandwidth or compute. See `tools/telemetry_sample.sh`.
 
 ## Head-to-head vs `librkllmrt` — same model, same quant, same board
 
@@ -11,64 +18,58 @@ end-to-end GQA transformer, matmul on NPU, ops on CPU. **RK3588**, governors at 
 `Qwen3-1.7B-Base-rk3588-w8a8-v1.2.3.rkllm` (its own perf stats); ork-driver ran `make bench` at
 Qwen3-1.7B's exact config (H=2048, 28 layers, GQA 16/8, HD=128, FFN=6144, vocab=151936).
 
-| runtime | decode | prefill |
-| :--- | :--- | :--- |
-| **librkllmrt** (closed) | **5.70 tok/s** | **136.6 tok/s** |
-| **ork-driver int8** (open) | 2.34 tok/s (~41%) | 34.3 tok/s (~25%) |
-| ork-driver fp16 | 1.98 tok/s | 36.6 tok/s |
+Same-state run (DDR 2112 MHz, both runtimes back-to-back). librkllmrt ran the real
+`Qwen3-1.7B-Base-rk3588-w8a8-v1.2.3.rkllm` via a `dlopen` harness (`tools/rkllm_bench`, reading
+`RKLLMResult.perf`); ork-driver ran `make bench` at Qwen3-1.7B's config (H=2048, 28 layers, GQA
+16/8, HD=128, FFN=6144, vocab=151936). **Utilization sampled during each run** (`tools/telemetry_sample.sh`):
 
-**The open stack is within ~2.4× (decode) / ~4× (prefill) of the closed runtime on a real model.**
-A strong baseline for a from-scratch open driver, with clear room to close the gap:
-- **Prefill gap (4×) is mostly multi-core.** Prefill is compute-bound; librkllmrt uses all 3 NPU
-  cores, ork-driver uses core 0 only → ~3×. (3-core is risky RE — see below.)
-- **Decode gap (2.4×) is hybrid overhead.** ork-driver does ops on the CPU + quant/dequant + fp32
-  activation copies + per-submit/N-tile overhead (the 151936-vocab LM head alone is 19 N-slices).
-  Real per-channel int8 quant (vs the bench's dummy scale) and on-NPU ops would narrow it.
+| runtime | decode | NPU cores (avg) | RAM BW (avg/max) | prefill (M=64) |
+| :--- | :--- | :--- | :--- | :--- |
+| **librkllmrt** (closed) | **11.5 tok/s** | C0/C1/C2 ≈ 48–50% each | **48% / 83%** | **187 tok/s** |
+| **ork-driver int8** (open) | 5.0 tok/s (~44%) | C0 44%, C1/C2 **0** | **18% / 42%** | 66 tok/s (~35%) |
 
-> Method: librkllmrt timed via a tiny `dlopen` harness using oRKLLM's reverse-engineered RKLLM
-> ABI (`rkllm_init`/`rkllm_run`, reading `RKLLMResult.perf`); ork-driver via `make bench … i8`.
-> ork-driver int8 here uses a *dummy* per-tensor quant scale — timing is representative, output
-> isn't validated; a fully fair end-to-end comparison comes with the llama.cpp-rockchip
-> integration loading the same real quantized weights.
+**The gap is parallelism, and decode is idle-bound — not memory- or compute-bound on either stack.**
+The telemetry is decisive:
+- **ork-driver uses core 0 only** (C1/C2 idle); librkllmrt uses **all 3 NPU cores**. That ~3× of
+  engines is most of the 2.3× decode / 2.8× prefill gap.
+- **ork-driver leaves RAM bandwidth ~82% idle** (18% avg, 42% peak) *and* its one NPU core averages
+  44%. Neither resource is the limit — the core sits idle between submits (CPU ops, the fp32
+  quant↔int8 round-trip, per-submit DMA `bsync` cache flushes, dependency stalls). Decode is
+  **latency/idle-bound on a single core.**
+- **Even librkllmrt doesn't saturate memory** — RAM BW 48% avg, ~80% peak. So there is headroom
+  above 11.5 tok/s: more concurrent engines pulling from DRAM (multi-core NPU, or a heterogeneous
+  CPU+GPU+NPU tensor split) should push aggregate bandwidth — and decode — higher still.
 
-## ork-driver internal baseline — relative fp16 vs int8 (~1.5B config)
-
-| dtype | decode | prefill |
-| :--- | :--- | :--- |
-| **fp16** | 4.52 tok/s (221 ms/tok) | 77.8 tok/s |
-| **int8/w8a8** | **7.12 tok/s (140 ms/tok)** | 82.4 tok/s |
+> ⚠️ Do **not** call ork-driver decode "memory-bound": at 18% RAM BW it isn't. The hardware reaches
+> 11.5 tok/s; ork-driver reaches 5.0 because a single core can't keep the memory system busy. The
+> cause of any per-core gap that remains *after* going multi-core is still open — don't claim a
+> cause until ork-driver actually matches librkllmrt. Method note: ork-driver int8 uses a *dummy*
+> per-tensor quant scale (timing representative, output not validated).
 
 ## What the numbers mean (and which levers matter)
 
-**Decode is NOT memory-bound on the open stack — but it's not dominated by submit count either.**
-A decode step (M=1) reads every weight once with little arithmetic per byte, so the *hardware*
-ceiling is memory bandwidth. librkllmrt hits it: 5.70 tok/s × ~1.7 GB ≈ **~9.7 GB/s**. ork-driver
-int8 at 2.34 tok/s ≈ **~4.0 GB/s — ~40% of that ceiling** on the *identical* w8a8 bytes, so it's
-leaving ~60% of bandwidth idle in overhead. `examples/bench.c` decode profiling decomposes the
-402 ms/tok (K-split baseline) as:
+The decode bottleneck is **idle time on a single NPU core**, proven by the utilization above (RAM
+18%, NPU C0 44%, C1/C2 = 0). So the levers fill idle resources rather than shave bytes:
 
-- **~21% (72 ms) bench-harness CPU** — fp32→int8 quant, int32→fp32 dequant, CPU RMSNorm/RoPE/
-  softmax/SwiGLU, per-call malloc. This is the *bench wrapper*, not the library; a real integration
-  keeping activations int8/on-device removes most of it.
-- **~79% (336 ms) inside `ork_mm_run`** — the NPU submits + per-submit DMA syncs + the weight read.
-  librkllmrt does the same weight bytes in ~175 ms, so this is ~1.6× the closed runtime even
-  excluding the wrapper.
+1. **Multi-core NPU** — the single biggest lever (librkllmrt's ~2.3× decode comes from using all 3
+   cores; it raises RAM BW 18%→48%). Earlier notes wrongly said "3-core doesn't help decode (shared
+   memory controller)" — the telemetry refutes that: 3 cores reach 2.3× higher tok/s *and* 2.6×
+   higher RAM BW, because one core can't issue enough concurrent memory traffic. **Risky RE:** a
+   naive `core_mask` flip crashes the kernel — the multi-core path needs `subcore_task[]` populated
+   per core (see "Open levers"). Helps decode *and* prefill.
+2. **Heterogeneous split (CPU+GPU+NPU)** — RAM BW peaks at only ~80% even on librkllmrt, so adding
+   concurrent engines (e.g. the Mali GPU via the existing Vulkan path) pulling from DRAM could push
+   aggregate bandwidth past what 3 NPU cores reach alone.
+3. **Cut single-core idle** — the fp32 quant↔int8 round-trip, per-submit DMA `bsync` flushes, and
+   CPU op time stall the one core between submits. Keeping activations int8/on-device and
+   overlapping CPU ops with the NPU matmul reduce the bubbles.
+4. **Decode single-submit fast path — NOT a lever.** Cutting the per-token submit count 2.5× gave
+   essentially no speedup at DDR 2112 (4.85→5.34 tok/s); the earlier "1.23×" was a parked-DDR
+   artifact. Submit count isn't the bottleneck — idle is. (Experiment + why it's also blocked on
+   memory layout: below.)
 
-A key correction from the **decode single-submit experiment** (below): cutting the submit count
-**2.5×** (540→215/token) sped decode only **1.23×** (432→348 ms). So per-submit overhead is *small*
-(~0.16 ms/submit); the bulk of `ork_mm_run` is the actual weight read + DMA cache syncs, not submit
-count. Decode levers, re-ranked by this evidence:
-
-- **Kill the fp32 quant↔int8 round-trip + CPU op time** (the 21% wrapper) — **primary** lever.
-- **Reduce per-submit DMA syncs / keep activations on-device** — the `bsync` cache flush/invalidate
-  per submit is part of the `ork_mm_run` overhead.
-- **CPU/NPU overlap** — run the next step's CPU ops while the NPU runs the current matmul.
-- **Decode single-submit (fewer submits)** — real but *smaller* than first predicted (1.23×); only
-  worth it once it can be done **without doubling weight memory** (see IOVA blocker below).
-- **3-core does NOT help decode** (the 3 NPU cores share one memory controller); it's a prefill lever.
-
-**Prefill is compute-bound** (each weight reused M times). The 4× gap to librkllmrt is mostly
-**multi-core** — librkllmrt uses all 3 NPU cores, ork-driver core 0 (≈3×) — plus CPU-op overlap.
+**Prefill** (compute-bound, each weight reused M times) is likewise mostly the **multi-core** gap
+(2.8×): librkllmrt's 3 cores vs ork-driver's one.
 
 ## Decode single-submit experiment — the K ceiling and the IOVA blocker
 
@@ -76,8 +77,11 @@ count. Decode levers, re-ranked by this evidence:
 though the NPU does any in-range K in one submit for M=1. Doing each matmul as **one full-K submit
 per N-slice** cuts the token's submit count ~2.5× (540→215).
 
-**Result (Qwen3-1.7B int8, RK3588):** decode 2.34 → **2.87 tok/s** (432 → 348 ms/tok, **1.23×**,
-~50% of librkllmrt). Correct (validated vs CPU). But two findings made it not shippable as built:
+**Result:** correct (validated vs CPU), but **no real speedup**. At DDR 2112 the single-submit path
+ran 4.85 → 5.34 tok/s vs the K-split baseline — within noise. (An earlier 1.23× "win", 2.34→2.87,
+was measured with DDR *parked*, where per-submit overhead loomed larger; at full DDR the telemetry
+shows decode is idle-bound on one core, not submit-bound, so cutting submits buys ~nothing.) And
+two findings made it unshippable anyway:
 
 **1. The single-submit K ceiling is a raw contraction-length cap: K=10752 exactly, not a tile
 count.** Confirmed by `tools/ksubmit_probe` (sweeps K, validates each single submit vs CPU). int8
@@ -132,28 +136,27 @@ must be measured against the K-split baseline. Probes: `tools/slice_probe`, `too
 
 ## Open levers (priority order)
 
-The decode gap is **software overhead** (ork-driver is at ~40% of the bandwidth ceiling), but the
-decode single-submit experiment showed *submit count* is a smaller piece than first thought (a
-2.5× submit cut bought only 1.23×). The recoverable overhead is mostly the fp32 quant round-trip
-and per-submit DMA syncs. Prefill's gap is multi-core.
+The decode bottleneck is **single-core idle** (RAM 18%, NPU C0 44%, C1/C2 = 0), so the levers add
+parallelism / fill bubbles. Both decode and prefill gaps are dominated by ork-driver using one of
+three NPU cores.
 
-1. **Cut decode software overhead** (closes most of the 2.4× decode gap):
-   - **Real int8 quant, no fp32 round-trip** — keep activations int8/on-device instead of
-     quantize→run→dequant→ops→re-quantize on the bus-idle path (the ~21% bench-wrapper cost; also
-     makes int8 output usable, not just timed — the bench uses a dummy per-tensor scale). **Top lever.**
-   - **Fewer per-submit DMA syncs / activations on-device** — the `bsync` cache flush per submit.
-   - **CPU/NPU overlap** — run the next step's CPU ops while the NPU runs the current matmul.
-   - **Decode single-submit, single-layout only** — 1.23× and validated, but must avoid the IOVA
-     doubling (see "Decode single-submit experiment"): needs a full-K layout the prefill K-split
-     slices in place (stride register), not a second resident copy. Single submit covers K≤~10752.
-   - **On-NPU ops** — move RMSNorm/softmax/etc off the CPU eventually.
-2. **3-core for prefill** — split a matmul's output columns (N) across cores 0/1/2; ~3× on the
-   compute-bound prefill (the 4× gap). **Not a simple `core_mask` flip:** submitting with
-   `core_mask=0x2`/`0x7` while leaving `subcore_task[0]={0,1}` (the single-core setup) **crashes the
-   kernel** — NULL deref in `rknpu_job_subcore_commit` (job-timeout → Oops → board down; reproduced
-   twice). The kernel's multi-core path needs `subcore_task[]` populated **per core** (librknnrt's
-   capture sets `subcore_task[0..2]`) and the regcmd M/N tiling split to match — feasible (librknnrt
-   does it) but risky RE. Does **not** help decode (shared memory controller).
+1. **Multi-core NPU — the top lever for both decode and prefill.** Split a matmul's output columns
+   (N) across cores 0/1/2; librkllmrt does this for ~2.3× decode and ~2.8× prefill, raising RAM BW
+   18%→48%. **Not a simple `core_mask` flip:** submitting with `core_mask=0x2`/`0x7` while leaving
+   `subcore_task[0]={0,1}` (the single-core setup) **crashes the kernel** — NULL deref in
+   `rknpu_job_subcore_commit` (job-timeout → Oops → board down; reproduced twice). The kernel's
+   multi-core path needs `subcore_task[]` populated **per core** (librknnrt's capture sets
+   `subcore_task[0..2]`) and the regcmd M/N tiling split to match — feasible but risky RE.
+   *(Correction: earlier notes claimed multi-core "doesn't help decode, shared memory controller."
+   The telemetry refutes this — 3 cores reach 2.3× the decode tok/s and 2.6× the RAM BW, because a
+   single core can't issue enough concurrent memory traffic to saturate the bus.)*
+2. **Heterogeneous CPU+GPU+NPU split** — RAM BW peaks at only ~80% even on librkllmrt, so adding the
+   Mali GPU (existing Vulkan path) or CPU as concurrent matmul engines could push aggregate
+   bandwidth past 3 NPU cores alone.
+3. **Cut single-core idle** — real int8 quant with no fp32 round-trip (keep activations on-device),
+   fewer per-submit DMA `bsync` flushes, CPU/NPU op overlap, on-NPU ops. Reduces the bubbles between
+   submits that leave RAM at 18%.
+4. **Decode single-submit — not a lever** (no gain at full DDR; see the experiment above).
 
 > Method: `make bench` (`sudo ./bench [layers] [decode_tok] [prefill_tok] [f16|i8]`). Always
 > confirm the DDR governor is at `performance` first — a parked DDR clock ~halves decode.
