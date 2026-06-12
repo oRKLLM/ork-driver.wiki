@@ -5,6 +5,18 @@ end-to-end GQA transformer, matmul on NPU, ops on CPU. **RK3588**, governors at 
 (CPU + DDR 2112 MHz — decode is bandwidth-bound, so the DDR governor matters; see
 [NPU Inference Optimization](https://github.com/oRKLLM/oRKLLM/wiki/NPU-Inference-Optimization)).
 
+> ⚠️ **What these numbers are — and aren't.** This is ork-driver's *own* baseline: the
+> **relative** fp16-vs-int8 result (1.58× decode) and the bandwidth-bound-decode conclusion are
+> sound and engine-level. They are **NOT a head-to-head vs Rockchip's closed `librkllmrt`** — the
+> bench uses *synthetic* weights, a *dummy* int8 quant scale (timing only, not validated output),
+> CPU-side ops, and no tokenizer; it is "matmul-engine throughput at model scale," not full-runtime
+> tok/s. A meaningful cross-runtime number requires **the same model + same quant on both**: run a
+> real `.rkllm` (e.g. Qwen2.5-1.5B **w8a8**) through `librkllmrt` for its decode/prefill tok/s, and
+> ork-driver int8 at that model's exact config — ideally the same *real* quantized weights, which
+> lands with the llama.cpp-rockchip integration (then `llama-bench` vs `rkllm` on one model). Until
+> then, read the table as ork-driver-internal, not a comparison. **TODO: add the `librkllmrt` w8a8
+> baseline for the same model.**
+
 ## Baseline — ~1.5B config (H=2048, 24 layers, GQA 16/2, HD=128, FFN=5632, vocab 32k)
 
 | dtype | decode | prefill |
