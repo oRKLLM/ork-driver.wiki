@@ -92,6 +92,16 @@ The single-op large-K scheduler for general M (M>R) follows a **nonlinear CBUF h
 - **Feature address caching:** the NPU caches feature state by address across sequential submits.
   A single **stable** reused feature buffer is correct; **rotating** buffers corrupts results
   (corruption grows with pool depth). Opposite of the multi-task-in-one-submit case.
+- **int8 cold-start wedge → fixed with a reset:** the *first* int8 (w8a8) submit after entering
+  int8 mode **wedges** (the job never completes; the kernel logs `job timeout … task counter: 0`
+  on `mask: 0x1`, soft-resets, recovers). The int8 regcmd mode is stateful. **Fix:** issue
+  `RKNPU_ACT_RESET` (action 6) when entering int8 mode — it primes the NPU so the first submit
+  completes; cost is one benign `soft reset` line, no job-timeout. fp16 never wedges (it
+  cold-starts *stale*, fixed by the warmup re-run, not a reset). So: reset only on int8 entry;
+  warmup (one throwaway submit, result discarded) for the fresh-buffer stale read on both.
+- **Multi-core submit crashes the kernel** if set up naively: `core_mask` != `0x1` with the
+  single-core `subcore_task[0]={0,1}` → NULL deref in `rknpu_job_subcore_commit` → board Oops.
+  Multi-core needs `subcore_task[]` populated per core (see [Performance](Performance)).
 
 ## Methodology
 
