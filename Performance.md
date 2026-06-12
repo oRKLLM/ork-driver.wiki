@@ -197,8 +197,20 @@ three NPU cores.
    *(Caveat: absolute tok/s also moved with a CPU 2.3→2.4 GHz overclock (~4%); the 1.6× above is the
    clock-controlled optimization gain. A RAM OC to 3500 MHz was attempted but did not apply — DDR
    `available_frequencies` still tops at 2112.)*
-   Remaining: **long-prefill O(M²)** still grows (M=256 attention 1252 ms even pooled) → real fix is
-   **attention on the NPU** (its score = Q·Kᵀ and context = softmax·V are matmuls), or chunked prefill.
+   Remaining: **long-prefill O(M²)** still grows (M=256 attention 1252 ms even pooled).
+
+**Attention-on-NPU — tried, doesn't pay off (kept as a documented dead-end).** Score (Q·Kᵀ) and
+context (softmax·V) are matmuls, so they *can* run on the NPU. `tools/attn_cost` de-risked the raw
+matmul floor and it looked great — 492 ms vs 1252 ms CPU at M=256 (~2.5×). But the **integration
+loses**: wiring it into the bench regressed prefill (M=256: 36→24 tok/s with multi-core, 27→20
+single-core; NPU-matmul time +4000 ms). The de-risk floor excluded everything that actually costs:
+(a) **896 tiny per-head matmuls** pay per-submit / per-matmul multi-core thread-spawn overhead;
+(b) attention is **fp16** but the model matmuls are **int8** → a dtype-mode **RESET thrash every
+layer**; (c) the inherent **CPU gather/transpose/softmax/scatter** to feed the NPU (~1100 ms, ~as
+much as the matmuls save). Even idealized it's ~1.4×, not 2.5×, at high complexity. **Verdict:
+the CPU flash attention is better; don't move attention to the NPU.** (`ork_mm_repack`, the
+dynamic-weight re-fill primitive built for it, was reverted with the path.) The remaining
+long-prefill lever is **chunked prefill** (engine-level scheduling), not an ork-driver change.
 4. **Decode single-submit**: **no gain single-core** (5.0→5.3 at full DDR — a parked-DDR artifact
    made it look like 1.23×), but **decisive *combined* with multi-core** (per-core full-K → 8.6→11.0)
    because there per-submit overhead is the binding constraint. **Parked for prefill (M>1):** the
