@@ -14,6 +14,8 @@ and why the driver is shaped this way*.
   log: ISA decode → fp16/int8 GEMM → tiling/perf → transformer ops → a real model end-to-end.
 - **[Feasibility Log](Feasibility-Log)** — the original engineering log (why raw regcmd instead of
   the closed `librknnrt`; the DRAM-throttle correction; the two compute routes).
+- **[Performance](Performance)** — decode/prefill tok/s baselines (fp16 + int8), the
+  bandwidth-bound-decode analysis, and the priority order of optimization levers.
 - **[Recording Investigation Notes](Recording-Investigation-Notes)** — how to add findings here.
 
 ## Status
