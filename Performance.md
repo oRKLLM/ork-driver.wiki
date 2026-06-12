@@ -14,10 +14,6 @@ every number here, so all figures below are at DDR 2112 MHz, confirmed via
 
 ## Head-to-head vs `librkllmrt` — same model, same quant, same board
 
-**Qwen3-1.7B, w8a8, RK3588** (governors at `performance`). librkllmrt ran the real
-`Qwen3-1.7B-Base-rk3588-w8a8-v1.2.3.rkllm` (its own perf stats); ork-driver ran `make bench` at
-Qwen3-1.7B's exact config (H=2048, 28 layers, GQA 16/8, HD=128, FFN=6144, vocab=151936).
-
 Same-state run (DDR 2112 MHz, both runtimes back-to-back). librkllmrt ran the real
 `Qwen3-1.7B-Base-rk3588-w8a8-v1.2.3.rkllm` via a `dlopen` harness (`tools/rkllm_bench`, reading
 `RKLLMResult.perf`); ork-driver ran `make bench` at Qwen3-1.7B's config (H=2048, 28 layers, GQA
@@ -26,7 +22,24 @@ Same-state run (DDR 2112 MHz, both runtimes back-to-back). librkllmrt ran the re
 | runtime | decode | NPU cores (avg) | RAM BW (avg/max) | prefill (M=64) |
 | :--- | :--- | :--- | :--- | :--- |
 | **librkllmrt** (closed) | **11.5 tok/s** | C0/C1/C2 ≈ 48–50% each | **48% / 83%** | **187 tok/s** |
-| **ork-driver int8** (open) | 5.0 tok/s (~44%) | C0 44%, C1/C2 **0** | **18% / 42%** | 66 tok/s (~35%) |
+| **ork-driver int8, 3-core** (`ORK_NPU_MC=3`) | **8.6 tok/s (~75%)** | C0/C1/C2 ≈ 12% (peak ~52%) | 16% / **88%** | 68 tok/s |
+| ork-driver int8, 1-core | 5.0 tok/s (~44%) | C0 44%, C1/C2 **0** | 18% / 42% | 64 tok/s |
+
+**Multi-core closed most of the decode gap** (5.0 → 6.5 → **8.6 tok/s** at 1/2/3 cores = **1.69×**;
+RAM-BW peak 42% → 88%). It's now ~75% of librkllmrt. Prefill barely moved (64 → 68, **1.08×**):
+prefill is gated by the **serial CPU ops** (attention scores/softmax/RMSNorm), not the matmuls, so
+speeding up the NPU 3× barely helps until those overlap/move off-CPU (Amdahl). Decode was the
+idle-bound one and benefited most. Below: why the gap was parallelism in the first place.
+
+**2 cores vs 3? Neither saturates — it's a sync-overhead wall, not bandwidth.** Per-core
+telemetry: 2-core = 17% avg util / **3.74 tok/s per core**; 3-core = 12% avg / **2.79 tok/s per
+core**. Average RAM BW is *identical* (~16%) at 2 and 3 cores, so the 3rd core only adds +12%
+throughput (7.5 → 8.4) at much worse efficiency. Implications: (a) for raw tok/s use all cores;
+(b) for perf/watt on an SBC, fewer cores are far more efficient per core, and the real win is
+cutting the **per-matmul thread create/join + sync** (a persistent thread pool) so cores can be
+*saturated* — then 2 saturated cores could rival 3 partial ones at lower power; (c) the optimal
+core count is **matmul-size-dependent** (don't split a small-N matmul 3 ways — the split overhead
+outweighs it), arguing for an adaptive per-matmul core count rather than a fixed `ORK_NPU_MC`.
 
 **The gap is parallelism, and decode is idle-bound — not memory- or compute-bound on either stack.**
 The telemetry is decisive:
