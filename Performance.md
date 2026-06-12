@@ -66,6 +66,21 @@ The telemetry is decisive:
 > cause until ork-driver actually matches librkllmrt. Method note: ork-driver int8 uses a *dummy*
 > per-tensor quant scale (timing representative, output not validated).
 
+## Current defaults (auto-tuner) & validation
+
+The levers below are now **automatic** — a caller just packs and runs, no env flags:
+
+- **Multi-core + full-K int8 decode are the default per-matmul choice.** The library picks cores per
+  matmul (≤ a budget, capped so each gets ≥2 N-tiles) and auto-builds the full-K int8 decode layout
+  when it fits the IOMMU (`bcreate`-success guard → falls back to K-split, never crashes). Result
+  with **zero env**: decode ~11 tok/s, prefill ~94. Policy via `ork_npu_set_core_budget(ctx,n)`;
+  `ORK_NPU_MC` / `ORK_FULLK_DEC` are now debug overrides.
+- **Persistent NPU worker pool** replaced per-matmul `pthread_create`/`join`. Decode is unchanged
+  (bandwidth-bound near librkllmrt, not spawn-bound); modest prefill gain + lower overhead.
+- **Per-channel int8 quant is validated** (`examples/quant.c`): fp32 → per-output-channel weight +
+  per-row activation int8 → matmul → dequant, **~0.55% RMS error** vs fp32. The pattern a real
+  engine follows (the bench keeps a dummy scale for pure throughput).
+
 ## What the numbers mean (and which levers matter)
 
 The decode bottleneck is **idle time on a single NPU core**, proven by the utilization above (RAM
