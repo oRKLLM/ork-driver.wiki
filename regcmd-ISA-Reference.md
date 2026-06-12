@@ -60,8 +60,8 @@ The NPU iterates M in internal tiles of **R rows** within one submit. `R = cbuf_
 - `0x1040` (clean power-of-2 K): `base - slope*(mg-1)`, where `lg=log2(K/256)`,
   `base=0xb1-15*(2^lg-1)`, `slope=15*2^lg`, `mg=max(1, M/64)`, floored at `0x1b`.
   int8 uses the same formula at **effective K = K/2**.
-- **Decode (M=1): `0x1010=0x20`, `0x1040=0xb1`** — one submit for any K **up to the 256-K-tile
-  cap** (K≤8192 fp16 / ~16384 int8; see below). Larger K still needs K-split.
+- **Decode (M=1): `0x1010=0x20`, `0x1040=0xb1`** — one submit for any K **up to ≈10752 elements**
+  (raw, dtype-independent; see below). Larger K still needs K-split.
 - The `0x2000` bit in `0x1040` is a **"subsequent M-tile" flag** (used when PC-chaining M-tiles),
   **not** a K-accumulate — see dead-ends.
 
@@ -80,15 +80,17 @@ The NPU iterates M in internal tiles of **R rows** within one submit. `R = cbuf_
 | rows per M-tile | `R = 32768/K` (fp16) | internal M-scheduler, or software M-tile |
 | contraction slice | `K ≤ 2048` per slice | K-split, accumulate fp32 partials host-side |
 | **output width** | **`N ≤ 8192`** | N-tiling (N>8192 silently wrong otherwise) |
-| **single-op K (M≤R)** | **`0x1044 ≤ 256` K-tiles** | K≤8192 fp16 / ~16384 int8; larger K → K-split |
+| **single-op K (M≤R)** | **raw K ≤ 10752** | dtype- & N-independent; larger K → K-split |
 
-**The single-op K ceiling is a hardware 256-K-tile cap** (`0x1044`, the per-op K-pass / weight-CBUF
-depth). fp16 (`0x1044=K/32`): K=8192→256 works, K=11008→344 **wedges the submit**. int8
-(`0x1044=ceil(K/64)`, 2× denser) is predicted to reach K=16384 (256 tiles) — so int8/w8a8 covers
-essentially all LLM K-dims in one submit, fp16 must K-split past 8192. This is a hardware limit the
-closed runtime obeys too (it is not an ork-driver encoding bug). See
-[Performance → Decode single-submit experiment](Performance#decode-single-submit-experiment--the-k-tile-ceiling-and-the-iova-blocker).
-*(int8 ceiling confirmation pending.)*
+**The single-op K ceiling is a raw contraction-length cap at K=10752 exactly** (= 21×512 = 336 fp16
+/ 168 int8 K-tiles) — *not* a tile count. Confirmed by `tools/ksubmit_probe` (RK3588): **K=10752
+correct, K=10784 wedges** the submit; **dtype-independent** (fp16 dies in the same raw band, 8192 OK
+/ 11008 wedge) and **N-independent** (K=10752 OK at N=512/2048/8192). Near but under `cbuf_elems/3`
+(32768/3 ≈ 10923; 3×10752 = 32256), though not an exact 3K≤cbuf rule. An earlier guess that the cap
+was 256 K-tiles (→ int8 reaching K=16384) was **refuted** by the probe: int8 K=11008 is only 172
+tiles yet wedges. This is a hardware limit the closed runtime obeys too (not an ork-driver encoding
+bug). See
+[Performance → Decode single-submit experiment](Performance#decode-single-submit-experiment--the-k-ceiling-and-the-iova-blocker).
 
 The single-op large-K scheduler for general M (M>R) follows a **nonlinear CBUF heuristic**
 (R: K=1024→48, 2048→32, 4096→24, 6144→16, 8192→9; base `0x1040`: 0x84,0x48,0x2a,0x39,0x48,0x66,0x84)

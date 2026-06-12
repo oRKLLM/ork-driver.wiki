@@ -70,7 +70,7 @@ count. Decode levers, re-ranked by this evidence:
 **Prefill is compute-bound** (each weight reused M times). The 4× gap to librkllmrt is mostly
 **multi-core** — librkllmrt uses all 3 NPU cores, ork-driver core 0 (≈3×) — plus CPU-op overlap.
 
-## Decode single-submit experiment — the K-tile ceiling and the IOVA blocker
+## Decode single-submit experiment — the K ceiling and the IOVA blocker
 
 **Idea:** decode (M=1) K-splits each matmul into 2–6 submits that accumulate in software, even
 though the NPU does any in-range K in one submit for M=1. Doing each matmul as **one full-K submit
@@ -79,18 +79,24 @@ per N-slice** cuts the token's submit count ~2.5× (540→215).
 **Result (Qwen3-1.7B int8, RK3588):** decode 2.34 → **2.87 tok/s** (432 → 348 ms/tok, **1.23×**,
 ~50% of librkllmrt). Correct (validated vs CPU). But two findings made it not shippable as built:
 
-**1. The single-submit K ceiling is a hardware limit at 256 K-tiles, not a bug.** The M=1 full-K
-submit works up to **K=8192 (fp16)** and wedges at K=11008. The boundary is exactly **256 K-tiles**
-(`0x1044 = K/32`: 8192→256 works, 11008→344 wedges) — a clean hardware number, i.e. the CNA's
-per-op K-pass / weight-CBUF depth. Because the limit tracks *tiles*, the int8 path (`0x1044 =
-ceil(K/64)`, 2× denser) is predicted to single-submit up to **K=16384**, and int8 K=11008 (172
-tiles) should work where fp16 K=11008 (344) fails — the decisive test that it's a hardware tile cap
-both stacks obey, *not* an ork-driver encoding bug. **Implication for "does rkllm do K>8192 in one
-submit?":** for **fp16, no** — even the closed runtime must K-split (or chain) past 8192. For
-**int8/w8a8 (the LLM quant), yes up to ~16384**, which covers essentially all LLM matmul K-dims
-(Qwen3-1.7B max 6144; only very large FFNs exceed it). K beyond the tile cap falls back to K-split
-in ork-driver (correct, just more submits). *(int8 ceiling confirmation pending: int8 single-submit
-at K=11008/16384 vs 16448, or a librknnrt large-K capture.)*
+**1. The single-submit K ceiling is a raw contraction-length cap: K=10752 exactly, not a tile
+count.** Confirmed by `tools/ksubmit_probe` (sweeps K, validates each single submit vs CPU). int8
+sweep on RK3588, pinned to 32-element steps: **K=10752 OK (correct), K=10784 wedges** (submit
+timeout). 10752 = 21×512 = **336 fp16 K-tiles = 168 int8 K-tiles** — i.e. the limit is on **raw K**,
+*dtype-independent* (fp16 dies in the same raw band: 8192 OK, 11008 wedge) **and N-independent**
+(K=10752 verified OK at N=512/2048/8192, the full N-slice range) — purely a contraction-length cap,
+**not** a 256-K-tile count and **not** denser for int8. (Near but under `cbuf_elems/3` = 32768/3 ≈ 10923; 3×10752 =
+32256. Not an exact 3K≤cbuf rule — 3×10784 = 32352 also fits cbuf yet wedges. Exact mechanism
+unconfirmed; the decisive test is whether the ceiling moves on **RK3576** with its different
+`cbuf_elems`.) **This refuted the earlier "256 tiles → int8 reaches K=16384" hypothesis** — int8
+K=11008 (172 tiles, well under 256) wedges, so it was the raw length, not tiles. Running the probe
+instead of trusting the hypothesis is what caught it.
+
+**Answer to "does rkllm do K>8192 in one submit?":** yes, up to **~10752 (both dtypes)** — a single
+op handles K in (8192, ~10752]; beyond ~10880 even the closed runtime must K-split or PC-chain. For
+decode, **K≤8192 is the conservatively-safe validated range** and covers every Qwen3-1.7B K-dim
+(max 6144); models with K>~10752 (very large FFNs) fall back to K-split in ork-driver (correct, more
+submits).
 
 **2. Keeping both layouts resident doubles NPU memory and exhausts the IOMMU IOVA range.** The
 experiment kept the K-split weights (for prefill, M>1) *and* a full-K layout (for decode), ~2× the
@@ -118,7 +124,7 @@ and per-submit DMA syncs. Prefill's gap is multi-core.
    - **CPU/NPU overlap** — run the next step's CPU ops while the NPU runs the current matmul.
    - **Decode single-submit, single-layout only** — 1.23× and validated, but must avoid the IOVA
      doubling (see "Decode single-submit experiment"): needs a full-K layout the prefill K-split
-     slices in place (stride register), not a second resident copy. int8 covers K≤16384 in one submit.
+     slices in place (stride register), not a second resident copy. Single submit covers K≤~10752.
    - **On-NPU ops** — move RMSNorm/softmax/etc off the CPU eventually.
 2. **3-core for prefill** — split a matmul's output columns (N) across cores 0/1/2; ~3× on the
    compute-bound prefill (the 4× gap). **Not a simple `core_mask` flip:** submitting with
