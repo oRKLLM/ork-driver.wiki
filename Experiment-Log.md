@@ -8,6 +8,19 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-13 — 🔬 Zero-copy DMA buffers — ceiling measured (+33%), buildout pending
+**[→ Optimization Roadmap, 1c-i](Optimization-Roadmap)** · commit `e433991` · `ORK_NOHOSTCOPY=1` (sim)
+
+The last residual prefill lever. ork copies the activation into a DMA buffer + writes the result back per matmul; RKNN keeps A/B/C in NPU-coherent memory (`rknn_create_mem`, zero-copy). Simulated the ceiling by skipping the host memcpys (keeping the `bsync`, which is only ~7µs/submit):
+
+| full-K 1-core M=512 | µs/matmul |
+|---|---|
+| normal | 4869 |
+| zero-copy (sim) | 3245 (**−33%**) |
+| RKNN | 2573 |
+
+So the host gather (~176µs/sub) + writeout (~173µs/sub) memcpys are the whole 33%; the `bsync` is noise. Zero-copy → ork single-core 1.26× of RKNN (from 1.9×), and could push end-to-end prefill (178) past RKNN (184). **Realizing it needs a ggml-ork DMA buffer type** (activations/outputs allocated in NPU-coherent memory so the matmul reads/writes them in place) — a real multi-file change, deferred pending go-ahead. Cleanly applies to single-N-slice matmuls (Qwen3 N=2048); wide-N (lm_head) needs the scatter kept.
+
 ### 2026-06-13 — ❌ Native-A layout — ruled out (prior-art dig + direct measurement)
 **[→ matmul page, prior-art](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN#prior-art)** · commit `bc8739b` · `rknn_vs_ork <n> a`
 
