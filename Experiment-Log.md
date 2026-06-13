@@ -8,6 +8,19 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-13 — ✅ Full-K prefill — open stack reaches 97% of librkllmrt on prefill
+**[→ full writeup](Exp-2026-06-13-FullK-Prefill)** · commit `c1bb9cc` · knob `ORK_FULLK_PREFILL` (default on)
+
+Prefill (M>1) now does one submit per M-tile over the **full K** (reusing the decode `Bf` layout + M-scheduler) instead of K-splitting — removing the second K-slice's host accumulate + result cache-sync. Validated correct vs the CPU reference (power-of-2 K; non-pow2 like 6144 falls back).
+
+| | full-K off | full-K on | librkllmrt |
+|---|---|---|---|
+| matmul M=512 1-core (µs) | 8567 | **4763 (1.8×)** | — |
+| pp512 `-t 4` (tok/s) | 156.0 | **178.5** | 183.9 |
+| tg128 `-t 4` (tok/s) | 12.82 | 12.80 | 11.71 |
+
+Combined with big-core threading, the open stack is now **prefill 178 (97% of closed) / decode 12.8 (109%, beats)** on the same model.
+
 ### 2026-06-13 — 🏆 Thread count & big-core scheduling — open stack beats librkllmrt on decode
 **[→ full writeup](Exp-2026-06-13-Thread-Count-Big-Cores)**
 

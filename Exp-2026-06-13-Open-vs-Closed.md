@@ -31,11 +31,11 @@ Standardized (`llama-bench -r 2`, DDR 2112 / CPU 2.4 GHz, 2026-06-13):
 | Path | pp512 (prefill) | tg128 (decode) |
 |---|---|---|
 | ggml-ork hybrid `-t 8` (default) | 135.3 / 136 | 9.5 |
-| **ggml-ork hybrid `-t 4` (big cores)** | **155.1** | **12.84** |
+| **ggml-ork hybrid `-t 4` + full-K** | **178.5** | **12.80** |
 | **librkllmrt (closed, same model, `rkllm_bench`)** | **183.9** | **11.71** |
-| → closed vs hybrid `-t 4` | 1.19× | **0.91× (open is faster!)** |
+| → closed vs ggml-ork | 1.03× | **0.91× (open is faster!)** |
 
-> **At `-t 4` the open stack BEATS librkllmrt on decode** (12.84 vs 11.71) and reaches 84% on prefill — see [Thread count & big cores](Exp-2026-06-13-Thread-Count-Big-Cores). The default `-t 8` (135/9.5) drags in the little A55 cores. The original llama-cli figures (prefill 46.8 / decode 4.49, "3.9× / 2.6×") were polluted by short prompts + the lazy weight-pack; ignore them.
+> **At `-t 4` with [full-K prefill](Exp-2026-06-13-FullK-Prefill), the open stack is at parity on prefill (178 = 97% of 184) and BEATS librkllmrt on decode** (12.8 vs 11.71). Two changes got it there from the original 136/9.5: [big-core thread count](Exp-2026-06-13-Thread-Count-Big-Cores) (`-t 4`) and full-K prefill. The original llama-cli figures (prefill 46.8 / decode 4.49, "3.9× / 2.6×") were polluted by short prompts + the lazy weight-pack; ignore them.
 
 ## Where the gap is — NOT the fp32↔int8 round-trip
 
