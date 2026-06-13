@@ -8,6 +8,19 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-13 — ✅ Decode submit teardown (Tier 2) — closed, no headroom
+**[→ Optimization Roadmap, Tier 2](Optimization-Roadmap)** · commit `0a25292`
+
+Split the M=1 decode submit to see if the per-matmul cost was trimmable. It isn't: **98% is the irreducible NPU ioctl/IRQ round-trip floor**; regcmd-prep is 2%, writeout 1%.
+
+| phase (decode submit, 3-core 2048²) | µs/submit | share |
+|---|---|---|
+| regcmd-prep (build+memcpy+bsync) | 3.3 | 2% |
+| ioctl + IRQ-wait + result-sync | 154 | 98% |
+| writeout | 0.9 | 1% |
+
+Resident regcmd / cache-sync / poll-vs-IRQ all chase ≤ a few µs (or a risky busy-spin). And ork's per-matmul decode is already at RKNN parity and **beats librkllmrt end-to-end** (12.8 vs 11.71). Tier 2 closed.
+
 ### 2026-06-13 — ✅ Full-K prefill — open stack reaches 97% of librkllmrt on prefill
 **[→ full writeup](Exp-2026-06-13-FullK-Prefill)** · commit `c1bb9cc` · knob `ORK_FULLK_PREFILL` (default on)
 
