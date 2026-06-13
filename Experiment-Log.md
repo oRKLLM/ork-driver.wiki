@@ -8,6 +8,19 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-13 — 🎯 Per-matmul apples-to-apples: ork-driver vs closed RKNN
+**[→ full writeup](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN)** · `tools/rknn_vs_ork.c`
+
+The same int8 (M,K,N) matmul run through `ork_mm_run_i8` (open) and `rknn_matmul_run` (closed `librknnrt`) — both on the same NPU. The true kernel-level comparison the full-model tables can't give. Splits the gap: **decode ≈ 1.24× (per-matmul kernel efficiency)**, **prefill ≈ 3× (large-M tiling)**. (RKNN matmul API is single-core; ork-1core is the clean comparison, ork-3core shown for context.)
+
+| M × K × N | ork 1-core | ork 3-core | rknn 1-core | ork1c/rknn |
+|---|---|---|---|---|
+| 1×2048×2048 (decode) | 495.9 | 280.7 | 398.8 | **1.24×** |
+| 1×6144×2048 (decode) | 1515.0 | 559.0 | 1178.7 | 1.29× |
+| 512×2048×2048 (prefill) | 8171.9 | 7685.2 | 2563.7 | **3.19×** |
+
+µs/matmul, 200 warm iters. The ~1.24× decode matches the end-to-end decode gap to librkllmrt; the 3× prefill gap pins ork's large-M tiling as the prefill lever.
+
 ### 2026-06-13 — ✅ Hybrid M-gate: decode on CPU, prefill on NPU
 **[→ full writeup](Exp-2026-06-13-Hybrid-M-Gate)** · commit `4956b054` · knob `ORK_MINM=32`
 

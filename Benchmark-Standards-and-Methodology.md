@@ -11,16 +11,23 @@ The rule was written after repeated over-optimistic claims that didn't survive a
 
 ## The standard
 
-1. **Same model on both runtimes.** ggml-ork: a GGUF (Q8_0). librkllmrt: the matching `.rkllm`. Same family + size + quant.
-2. **Use `llama-bench`, NOT short `llama-cli` prompts** — it warms with a real `pp512` batch and repeats. Short `llama-cli` prompts lie on prefill (unrepresentative M + lazy pack in the timed window).
-3. **Verify governors at max BEFORE timing.** Decode is memory-bandwidth-bound; a parked DDR governor ~halves it.
-4. **Report BOTH prefill and decode**, for every arm, with **≥2 repetitions** (`-r 2`, mean ± stddev).
-5. **State the model, the path (integration vs standalone), and warm vs cold** — never conflate.
+1. **Always compare against the closed runtime — rkllm *or* rknn, whichever is applicable.** This is mandatory, not optional: an open-stack number alone is meaningless without the closed reference on the *same* work. Pick the one that matches what you're measuring:
+   - **Full-model throughput** (tok/s, an end-to-end experiment) → **librkllmrt** on the matching `.rkllm` via `rkllm_bench`. Same family + size + quant.
+   - **A single matmul / kernel-level cost** (submit latency, tiling, a per-op question) → the **RKNN matmul API** (`librknnrt`, `rknn_matmul_*`) on the *same* (M,K,N) + dtype, via [`tools/rknn_vs_ork`](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN). rkllm has no matmul API, so this is the only true kernel-level apples-to-apples.
+   - If *neither* closed path can run the exact thing (e.g. a probe the closed runtime doesn't expose), say so explicitly and give the closest closed reference + why it's not exact.
+2. **Same model / same shape on both sides.** ggml-ork: a GGUF (Q8_0). librkllmrt: the matching `.rkllm`. RKNN: identical (M,K,N) + dtype to the ork matmul. Same family + size + quant. Never compare across model sizes or paths.
+3. **Use `llama-bench`, NOT short `llama-cli` prompts** — it warms with a real `pp512` batch and repeats. Short `llama-cli` prompts lie on prefill (unrepresentative M + lazy pack in the timed window). For matmul-level work use `rknn_vs_ork` (warm, N iterations).
+4. **Verify governors at max BEFORE timing.** Decode is memory-bandwidth-bound; a parked DDR governor ~halves it.
+5. **Report BOTH prefill and decode** (or, for matmul, the relevant M=1 *and* M≫1 shapes), for every arm, with **≥2 repetitions** (mean ± stddev).
+6. **Match the core count** when comparing kernels. The RKNN matmul API is single-core (rejects 3-core mask) — pin ork to 1 core for the clean comparison and show multi-core separately.
+7. **State the model, the path (integration vs standalone), and warm vs cold** — never conflate.
 
 ## Reference setup
 
-- **Board:** RK3588 @ `10.3.0.236`. **Model:** Qwen3-1.7B-w8a8 (`/tmp/gguf/qwen3_1.7b.gguf` Q8_0 for ggml-ork; matching `.rkllm` v1.2.3 for librkllmrt).
-- **Closed-runtime baseline:** librkllmrt **184** prefill / **11.58** decode tok/s.
+- **Board:** RK3588 @ `10.3.0.236`. **Model:** Qwen3-1.7B-w8a8 (`/tmp/gguf/qwen3_1.7b.gguf` Q8_0 for ggml-ork; matching `.rkllm` v1.2.3 for librkllmrt at `/var/lib/orkllm/models/...w8a8...`).
+- **Closed-runtime references (mandatory comparison):**
+  - **Full-model:** librkllmrt v1.2.3 — prefill **183.9** / decode **11.71** tok/s (`rkllm_bench`, same `.rkllm`, 2026-06-13).
+  - **Per-matmul:** RKNN matmul API (`librknnrt`, headers + lib in `/tmp/rknn`) — see [Matmul apples-to-apples](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN).
 
 ### Verify governors (must print `performance` + max freq)
 
@@ -44,10 +51,19 @@ for c in 4 5 6 7; do echo performance | sudo tee /sys/devices/system/cpu/cpu$c/c
 sudo build/bin/llama-bench -m /tmp/gguf/qwen3_1.7b.gguf -p 512 -n 128 -t 8 -r 2
 ```
 
-### Run (librkllmrt — closed baseline)
+### Run (librkllmrt — closed full-model baseline)
 
 ```bash
-sudo env LD_LIBRARY_PATH=/tmp/rknn /tmp/rknn/rkllm_bench <librkllmrt-vX.Y.Z.so> <model.rkllm> 64
+sudo /tmp/rknn/rkllm_bench /var/lib/orkllm/runtimes/librkllmrt-aarch64-v1.2.3.so \
+  /var/lib/orkllm/models/Qwen3-1.7B-Base-rk3588-w8a8-normal-v1.2.3-RKLLM/Qwen3-1.7B-Base-rk3588-w8a8-normal-v1.2.3-RKLLM.rkllm 128
+```
+
+### Run (RKNN matmul API — closed per-matmul baseline)
+
+```bash
+# ork-driver tools/rknn_vs_ork: same int8 (M,K,N) via ork_mm_run_i8 vs rknn_matmul_run
+make rknn_vs_ork RKNN_DIR=/tmp/rknn
+sudo env LD_LIBRARY_PATH=/tmp/rknn ./rknn_vs_ork 200
 ```
 
 ## Env knobs for A/B experiments

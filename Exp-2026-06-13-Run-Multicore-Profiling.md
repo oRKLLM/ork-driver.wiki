@@ -70,7 +70,7 @@ ork profile: run_multicore 9653 calls | setup 114ms (3%) submit 3531ms (97%) cop
 
 Machinery (setup 11.9 µs + copy 1.1 µs = **13 µs/call, 3%**) is unchanged from the first measurement; **97% is the genuine NPU submit**. The end-to-end consequence is documented in [Hybrid M-Gate](Exp-2026-06-13-Hybrid-M-Gate) (all-NPU decode 5.03 vs CPU 9.43 tok/s).
 
-**rkllm comparison:** librkllmrt is closed and exposes no per-call breakdown, but its decode of **11.71 tok/s** on the same model implies ~1 submit/matmul at a similar floor (see [Submit-floor profiling](Exp-2026-06-12-Submit-Floor-Profiling)). Since our `run()` machinery is only 3%, the open-vs-closed decode gap is **not** in `run()` — it's in per-submit latency + CPU/NPU overlap.
+**Closed-runtime baseline (per-matmul, RKNN matmul API):** the applicable apples-to-apples here is per-matmul, not full-model. Same isolated int8 2048² M=1 matmul: **ork 1-core 495.9 µs vs rknn 1-core 398.8 µs (1.24×)** — see [Matmul apples-to-apples](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN). Since our `run()` machinery is only 3% and RKNN's kernel is only 1.24× tighter, the open-vs-closed decode gap is **not** in `run()` machinery — it's in per-matmul kernel efficiency. (rkllm full-model cross-check: decode 11.71 tok/s ⇒ ~1 submit/matmul at a similar floor.)
 
 ## Verdict
 

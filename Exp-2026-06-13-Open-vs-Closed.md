@@ -39,7 +39,14 @@ Standardized (`llama-bench -r 2`, DDR 2112 / CPU 2.4 GHz, 2026-06-13):
 
 ## Where the gap is — NOT the fp32↔int8 round-trip
 
-Profiling (`ORK_PROFILE=1`): quant 2% + dequant 1% = only **3%** of decode. The remaining **97% is the per-node `ork_mm_run`** (NPU submit). The closed runtime almost certainly issues **fewer, bigger** NPU programs (a whole-graph / per-layer plan that amortizes the submit floor), where ggml fires ~197 separate per-node matmul submits/token.
+Profiling (`ORK_PROFILE=1`): quant 2% + dequant 1% = only **3%** of decode. The remaining **97% is the per-node `ork_mm_run`** (NPU submit). The per-matmul apples-to-apples vs the closed **RKNN matmul API** ([full writeup](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN)) splits it precisely:
+
+| | ork vs closed (same matmul, 1 core) |
+|---|---|
+| **decode** (M=1) | **~1.24×** — per-matmul kernel efficiency |
+| **prefill** (M=512) | **~3.2×** — ork's large-M tiling (multi-core barely helps) |
+
+So the decode gap is per-matmul kernel efficiency (not the fp32↔int8 round-trip, not `run()` machinery), and the prefill gap is ork's large-M tiling. Both are ork-driver kernel problems with concrete levers.
 
 ## Verdict
 

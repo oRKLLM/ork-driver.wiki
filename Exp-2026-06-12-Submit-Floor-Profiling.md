@@ -48,7 +48,14 @@ ork profile: prefill (M>1) 386 matmuls, avgM 6.0, run 859.8 us/matmul (143.30 us
 
 NPU run is **98%** of decode at ~386 µs/matmul on the reference model too — the floor is model-independent, exactly as predicted. End-to-end (standard `llama-bench`): all-NPU decode 5.03 tok/s, hybrid 9.52, CPU 9.43.
 
-**rkllm comparison (same matmul, closed runtime):** librkllmrt can't be instrumented per-matmul, but its decode of **11.71 tok/s** (`rkllm_bench`, same model) = ~86 ms/token ÷ ~197 matmuls ≈ **~440 µs effective/matmul** — same order as our 359–386 µs. The closed runtime hits the **identical submit floor**; it just trims the per-submit cost and overlaps CPU/NPU better. That confirms the floor is hardware (runtime-independent), and pins the remaining ~1.2× decode gap to per-submit latency + overlap, not to a missing trick.
+**Closed-runtime baseline (per-matmul, RKNN matmul API — the applicable apples-to-apples):** the same isolated int8 matmul through `librknnrt` vs `ork_mm_run_i8`, single core (RKNN matmul is single-core), 200 warm iters — see [Matmul apples-to-apples](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN):
+
+| matmul (M=1 decode) | ork 1-core | rknn 1-core | ork/rknn |
+|---|---|---|---|
+| 2048×2048 | 495.9 µs | 398.8 µs | 1.24× |
+| 6144×2048 | 1515.0 µs | 1178.7 µs | 1.29× |
+
+The closed RKNN kernel hits the **same submit floor** (~399 µs vs our 496 µs for a 2048² M=1 matmul) — confirming the floor is hardware, runtime-independent. It's just ~1.24× tighter per matmul, which is exactly the ~1.2× end-to-end decode gap. *rkllm full-model cross-check:* its decode 11.71 tok/s ≈ 86 ms/token ÷ ~197 matmuls ≈ ~440 µs effective/matmul — same order.
 
 ## Verdict
 
