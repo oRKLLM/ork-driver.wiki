@@ -36,6 +36,17 @@ Qwen3-1.7B-w8a8, `llama-bench`, warm, DDR 2112 / CPU 2.4 GHz. Sweeping `-t` (CPU
 3. The integration's prefill was **never NPU-matmul-bound** — it was CPU-thread contention + little-core drag. The affinity fix is necessary (workers must be on big cores) but insufficient while llama.cpp also spins 8 threads across all cores.
 4. `-t 8` is a poor default on big.LITTLE: the 4 slow A55 cores hold back the threadpool barrier and fight the NPU-driver threads for the big cores.
 
+## Can it be automatic? (Tier 1d — ❌ ruled out)
+
+Tried making it automatic: pin the calling/main thread to the big *cluster* at `ork_npu_init` (before llama.cpp spawns its threadpool, so the pool inherits the mask — the `taskset -c <big>` effect without the flag). Measured (no taskset):
+
+| `-t` | pp512 | tg128 |
+|---|---|---|
+| 4 | 156.6 | 12.72 (✓ unchanged — already optimal) |
+| 8 | 132.3 | **2.28** (✗ cratered) |
+
+It **doesn't help `-t 4`** (already optimal) and **craters `-t 8`** — restricting 8 threads onto 4 cores oversubscribes 2:1 and thrashes (taskset's freely-migratable set behaves differently from our inherited-mask + single-core-worker mix). **Reverted** (ork-driver `b9a5c4e`); the driver pins only its own dedicated NPU-driver threads, never the whole process. Thread count is the user's lever.
+
 ## Verdict
 
-🏆 **Run the open stack with `-t <big-core-count>` (4 on RK3588), not `-t 8`.** That alone makes decode beat librkllmrt and lifts prefill to 84%. The remaining prefill gap is ork's single-core large-M matmul kernel (3.3× slower than RKNN's per core — see [Matmul apples-to-apples](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN)), now the main lever. Proper fix beyond a thread-count flag: heterogeneous scheduling — the CPU threadpool should **sleep** (not spin) while the NPU matmul runs, and CPU-side ops should prefer the big cluster. See [Optimization Roadmap](Optimization-Roadmap).
+🏆 **Run the open stack with `-t <big-core-count>` (4 on RK3588), not `-t 8`.** That alone makes decode beat librkllmrt and lifts prefill to 84% — and forcing it from the driver backfires (above), so it stays a serving/CLI choice. The remaining prefill gap is ork's single-core large-M matmul kernel (3.3× slower than RKNN's per core — see [Matmul apples-to-apples](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN)), now the main lever. The proper automatic fix is heterogeneous scheduling — the CPU threadpool should **sleep** (not spin) while the NPU matmul runs, and the thread count should match the big cluster — but that belongs in the llama.cpp threadpool / serving layer, not a process-wide affinity hammer. See [Optimization Roadmap](Optimization-Roadmap).
