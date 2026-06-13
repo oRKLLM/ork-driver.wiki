@@ -8,6 +8,28 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-13 — ❌ Native-A layout — ruled out (prior-art dig + direct measurement)
+**[→ matmul page, prior-art](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN#prior-art)** · commit `bc8739b` · `rknn_vs_ork <n> a`
+
+Dug the closed RKNN matmul header (it documents its own native layouts) + RK3588 GEMM blogs to find the residual prefill lever. Two findings: ork **already uses RKNN's native int8 B layout** `(N/32,K/32,32,32)` (no native-B win exists), and the only unmatched layout — **native A** — is **14% *slower*** at the prefill shape, measured risk-free on RKNN itself:
+
+| A layout (M=512 2048² int8) | µs |
+|---|---|
+| normal (`AC_layout=0`) | 2801 |
+| native (`AC_layout=1`) | 3192 (14% slower) |
+
+The fp16 blog's "+20%" doesn't transfer to int8 large-M. So both layout levers (1c-i) are closed without touching ork's risky regcmd. Only residual = zero-copy DMA buffers (host copy/writeout).
+
+### 2026-06-13 — ⚖️ Tier 3 (architectural) — not viable / not needed
+**[→ Optimization Roadmap, Tier 3](Optimization-Roadmap)**
+
+Feasibility verdict. **3a persistent per-layer program: BLOCKED** — multi-matmul-per-`RKNPU_SUBMIT` times out (kernel rejects `task_number>1`, re-confirmed ntask 2&4 → rc=-1), and a layer's non-matmul ops (attn/softmax/RoPE/norm/SwiGLU) force CPU round-trips so intermediates can't stay on-NPU. **3b async overlap: net-negative** — all-NPU decode 213ms/token (NPU 72ms + CPU 141ms), perfect overlap → ~7 tok/s < shipped hybrid 12.8. Goal (beat rkllm decode) already met by Tiers 1–2; no Tier 3 work pursued.
+
+### 2026-06-13 — ⚖️ Tier 1d: auto big-core affinity — ruled out
+**[→ CPU-affinity page](Exp-2026-06-13-CPU-Affinity-Pinning)** · commit `b9a5c4e`
+
+Tried forcing process affinity to the big cluster at init (so llama.cpp's pool inherits it — the `taskset` effect, automatic). It **doesn't help `-t 4`** (already optimal) and **craters `-t 8` decode** (9.3 → 2.3, 8 threads oversubscribed on 4 cores). Reverted; the driver pins only its own NPU-driver threads. Big-core win stays a thread-count choice (`-t <big-core-count>`).
+
 ### 2026-06-13 — ✅ Decode submit teardown (Tier 2) — closed, no headroom
 **[→ Optimization Roadmap, Tier 2](Optimization-Roadmap)** · commit `0a25292`
 
