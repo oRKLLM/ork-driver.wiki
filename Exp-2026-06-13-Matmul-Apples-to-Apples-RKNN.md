@@ -55,7 +55,16 @@ The closed `rknn_matmul_api.h` (on-board `/tmp/rknn`) **documents its own native
 | **B** (weight) | `(N/32, K/32, 32, 32)` | `[Nt][Kt][32][32]` = `(N/32,K/32,32,32)` | ✅ **already native** |
 | **C** (out) | `(N/4, M, 4)` | row-major `[M][N]` | ✗ |
 
-**This corrects the original 1c-i premise:** ork already uses RKNN's native **B** layout, so there is *no* 2.5× native-B win to chase. External benchmark prior art ([clehaxze.tw, RK3588 NPU GEMM](https://clehaxze.tw/gemlog/2024/02-14-benchmarking-rk3588-npu-matrix-multiplcation-performance-ep2.gmi)) measured native vs normal **A** layout at **~900 vs ~750 GFLOPS fp16 (~20%)** — so native A is a **~20%** NPU-compute lever, not 2×. Also: RKNN exposes `rknn_B_normal_layout_to_native_layout()` (a converter we can call to dump exact native bytes), and splits K into 8192-segments for K>8192 (RK3588).
+**This corrects the original 1c-i premise:** ork already uses RKNN's native **B** layout, so there is *no* 2.5× native-B win to chase. External prior art ([clehaxze.tw, RK3588 NPU GEMM](https://clehaxze.tw/gemlog/2024/02-14-benchmarking-rk3588-npu-matrix-multiplcation-performance-ep2.gmi)) measured native vs normal **A** layout at ~900 vs ~750 GFLOPS *fp16* (~20%) — so native A *looked* like a lever.
+
+**Tested it directly (risk-free, on RKNN itself) → ruled out.** `rknn_vs_ork <iters> a` runs RKNN's matmul with `AC_layout=0` (normal A) vs `=1` (native A) at the prefill shape (M=512, 2048² int8):
+
+| A layout | µs |
+|---|---|
+| normal (`AC_layout=0`) | 2801 |
+| native (`AC_layout=1`) | **3192 (14% slower)** |
+
+So **native A is slower, not faster, for int8 prefill on this HW** — the fp16 blog result doesn't transfer (different dtype; its win is avoiding the runtime's A-rearrange, which amortizes away for a large-M batch). Reordering ork's A to native would not help — **1c-i native-A is dead**, and we confirmed it *without* the risky ork regcmd-RE. (RKNN also exposes `rknn_B_normal_layout_to_native_layout()` and splits K into 8192-segments for K>8192.)
 
 **Re-reading our own gap with this:** ork's full-K single-core M=512 = 4763 µs; of that the NPU *submit* phase is ~2904 µs ≈ RKNN's whole-matmul 2573 µs (≈1.13×, not 2.5×). The rest is host-side **activation copy + result writeout** (~1.4 ms) — and part of the apparent gap is a **benchmark artifact**: `rknn_vs_ork` sets RKNN's A once and reuses it across the timed loop, while ork re-copies A every call. A real model pays the A-copy on both sides.
 
