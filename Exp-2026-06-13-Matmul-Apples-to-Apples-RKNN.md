@@ -45,6 +45,20 @@ RK3588, int8→int32, 200 warm iterations, DDR 2112 / CPU 2.4 GHz. µs per matmu
 2. **ork 3-core beats RKNN 1-core on decode** (176 vs 432 µs at 2048², 2.45×) — the RKNN matmul API can't use 3 cores (rejects core mask 7).
 3. **Prefill (M=512): ork's single-core large-M kernel is 3.3× slower than RKNN's** (8427 vs 2573 µs). Multi-core (3 cores, post-affinity) narrows it to 1.7× (4365 vs 2573) but can't fully close it — RKNN's *single* core still beats ork's three. **ork's large-M tiling / MAC utilisation is the remaining prefill lever** (the end-to-end integration gap, by contrast, was CPU-thread contention — see [Thread count & big cores](Exp-2026-06-13-Thread-Count-Big-Cores)).
 
+## Prior art — what the closed RKNN API documents (2026-06-13 dig)
+
+The closed `rknn_matmul_api.h` (on-board `/tmp/rknn`) **documents its own native layouts** for RK3588/3576 int8 — the definitive prior art for the "native layout" lever:
+
+| operand | RKNN native | ork's layout | match? |
+|---|---|---|---|
+| **A** (act) | `(K/16, M, 16)` | row-major `[M][K]` | ✗ (but ork's regcmd reads A in K/16 groups via reg `0x107c`) |
+| **B** (weight) | `(N/32, K/32, 32, 32)` | `[Nt][Kt][32][32]` = `(N/32,K/32,32,32)` | ✅ **already native** |
+| **C** (out) | `(N/4, M, 4)` | row-major `[M][N]` | ✗ |
+
+**This corrects the original 1c-i premise:** ork already uses RKNN's native **B** layout, so there is *no* 2.5× native-B win to chase. External benchmark prior art ([clehaxze.tw, RK3588 NPU GEMM](https://clehaxze.tw/gemlog/2024/02-14-benchmarking-rk3588-npu-matrix-multiplcation-performance-ep2.gmi)) measured native vs normal **A** layout at **~900 vs ~750 GFLOPS fp16 (~20%)** — so native A is a **~20%** NPU-compute lever, not 2×. Also: RKNN exposes `rknn_B_normal_layout_to_native_layout()` (a converter we can call to dump exact native bytes), and splits K into 8192-segments for K>8192 (RK3588).
+
+**Re-reading our own gap with this:** ork's full-K single-core M=512 = 4763 µs; of that the NPU *submit* phase is ~2904 µs ≈ RKNN's whole-matmul 2573 µs (≈1.13×, not 2.5×). The rest is host-side **activation copy + result writeout** (~1.4 ms) — and part of the apparent gap is a **benchmark artifact**: `rknn_vs_ork` sets RKNN's A once and reuses it across the timed loop, while ork re-copies A every call. A real model pays the A-copy on both sides.
+
 ## Verdict
 
 🎯 This is the apples-to-apples that the full-model tables can't give. It splits the open-vs-closed gap cleanly: **decode ≈ 1.24× (per-matmul kernel efficiency)** and **prefill ≈ 3× (large-M tiling)**. Both are ork-driver kernel problems, not ggml-integration or framework-overhead problems — pointing optimization straight at the regcmd matmul kernel (per-submit cost for decode; M-tiling for prefill). See [Open vs Closed](Exp-2026-06-13-Open-vs-Closed) for the model-level view and [Benchmark Standards](Benchmark-Standards-and-Methodology) for the method.
