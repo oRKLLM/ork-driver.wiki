@@ -8,18 +8,18 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
-### 2026-06-13 — 🔬 Zero-copy DMA buffers — ceiling measured (+33%), buildout pending
-**[→ Optimization Roadmap, 1c-i](Optimization-Roadmap)** · commit `e433991` · `ORK_NOHOSTCOPY=1` (sim)
+### 2026-06-13 — ✅ Zero-copy DMA buffers — input zero-copy built + validated (+17% matmul)
+**[→ Optimization Roadmap, 1c-i](Optimization-Roadmap)** · commit `39d5369` · `ork_dma_alloc` / `ORK_TEST_DMA`
 
-The last residual prefill lever. ork copies the activation into a DMA buffer + writes the result back per matmul; RKNN keeps A/B/C in NPU-coherent memory (`rknn_create_mem`, zero-copy). Simulated the ceiling by skipping the host memcpys (keeping the `bsync`, which is only ~7µs/submit):
+ork copies the activation into a DMA buffer + writes the result back per matmul; RKNN keeps A/B/C in NPU-coherent memory (zero-copy). Built `ork_dma_alloc`/`ork_dma_free` (NPU-coherent CPU-mapped buffers + a registry); the matmul auto-detects when A/C are resident and points the regcmd at them in place — no host memcpy. No API change to `ork_mm_run_i8`.
 
-| full-K 1-core M=512 | µs/matmul |
-|---|---|
-| normal | 4869 |
-| zero-copy (sim) | 3245 (**−33%**) |
-| RKNN | 2573 |
+| full-K 1-core M=512 | µs/matmul | vs RKNN (2573) |
+|---|---|---|
+| normal | 4754 | 1.85× |
+| **input zero-copy (A in DMA)** | **3967 (−17%)** | **1.54×** |
+| ceiling sim (A+C, both memcpys gone) | 3245 | 1.26× |
 
-So the host gather (~176µs/sub) + writeout (~173µs/sub) memcpys are the whole 33%; the `bsync` is noise. Zero-copy → ork single-core 1.26× of RKNN (from 1.9×), and could push end-to-end prefill (178) past RKNN (184). **Realizing it needs a ggml-ork DMA buffer type** (activations/outputs allocated in NPU-coherent memory so the matmul reads/writes them in place) — a real multi-file change, deferred pending go-ahead. Cleanly applies to single-N-slice matmuls (Qwen3 N=2048); wide-N (lm_head) needs the scatter kept.
+**Input zero-copy: validated correct** vs the fp32 reference (`quant ORK_TEST_DMA`, RMS unchanged) — gather eliminated, default on. **Output zero-copy: buggy** — redirecting only the regcmd's `0x4020` result address gives single-tile ~90% wrong output (a 2nd output-address register needs RE); opt-in `ORK_ZC_OUT`, off by default, deferred. **End-to-end** still needs a ggml-ork DMA buffer type so the *activation* lands in a DMA buffer (it's produced by a CPU op into a host buffer; ggml-sched placement is the open question) — Stage 2, deferred (we're at 97% prefill, so this is push-past-parity).
 
 ### 2026-06-13 — ❌ Native-A layout — ruled out (prior-art dig + direct measurement)
 **[→ matmul page, prior-art](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN#prior-art)** · commit `bc8739b` · `rknn_vs_ork <n> a`
