@@ -1,5 +1,7 @@
 # Performance Optimization Roadmap
 
+> **STATUS (2026-06-13): performance target met.** On Qwen3-1.7B-w8a8 at `-t 4`, the open stack (ork-driver → ggml-ork → llama.cpp) reaches **prefill 178 tok/s = 97% of librkllmrt (184)** and **decode 12.8 = 109% (beats it)**. Got there via [big-core thread count](Exp-2026-06-13-Thread-Count-Big-Cores) + [full-K prefill](Exp-2026-06-13-FullK-Prefill) + [affinity pinning](Exp-2026-06-13-CPU-Affinity-Pinning). Tier 2 (decode submit) closed — no headroom. Tier 3 (architectural) not viable on this kernel. Only remaining lever: 1c-i native B layout (deferred, ~3% prefill, large RE).
+
 Next-steps for closing the open-vs-closed gap, derived from the [per-matmul apples-to-apples vs RKNN](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN). The gap splits cleanly into **two ork-driver kernel problems** (not integration / framework):
 
 | Phase | Gap vs closed | Root cause | Tier |
@@ -29,10 +31,14 @@ The anomaly: 3-core scaling is **backwards** — decode 2048² (M=1) scales 1.76
 - ❌ **2b–2d ruled out by 2a:** resident regcmd saves only ~3 µs; result cache-sync is already tiny (~KB for M=1); poll-vs-IRQ could shave only the IRQ wakeup (tens of µs of 150) at the cost of a busy-spun core. Not worth it.
 - **Bottom line:** ork's per-matmul decode is already at RKNN parity (1.02× at 2048², [matmul apples-to-apples](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN)) and **decode already beats librkllmrt end-to-end** (12.8 vs 11.71 at `-t 4`). Nothing to trim — Tier 2 is closed.
 
-## <a name="tier-3"></a>Tier 3 — Architectural (bigger bets, after Tier 1/2)
+## <a name="tier-3"></a>Tier 3 — Architectural ⚖️ NOT VIABLE / NOT NEEDED (feasibility 2026-06-13)
 
-- ⬜ **3a. Persistent per-layer program.** Chain QKV→O→gate→up→down as one regcmd sequence with intermediates kept on-NPU, submitted once/layer — amortizes the submit floor across 7 matmuls. The only path that lets decode *beat* rkllm, not just match it. (Distinct from the neutral [QKV fusion](Exp-2026-06-13-QKV-GateUp-Fusion): that *widened* a matmul; this *removes round-trips*.)
-- ⬜ **3b. Async submit + CPU/NPU overlap.** Issue matmul N+1 while the CPU runs attention for N. Hides the submit floor; needs a custom path (ggml's per-node scheduler is synchronous).
+Tier 3's stated goal was "the only path to *beat* rkllm decode." **That's already achieved** by Tiers 1–2 (decode 12.8 vs 11.71 at `-t 4`), so the motivation is gone — and both items are blocked or net-negative:
+
+- ❌ **3a. Persistent per-layer program — BLOCKED.** Needs either (a) multiple matmul programs per `RKNPU_SUBMIT`, or (b) intermediates kept on-NPU across the layer. (a) **times out** — the kernel rejects `task_number>1` (re-confirmed 2026-06-13, ntask 2 & 4 → rc=-1; see [Task-batching](Exp-2026-06-13-Task-Batching)). (b) is **impossible**: a layer interleaves matmuls with non-matmul ops (attention/softmax, RoPE, norm, SwiGLU) the NPU can't do, so intermediates must round-trip to the CPU. The only adjacent same-input matmuls (QKV, gate+up) are exactly what [fusion](Exp-2026-06-13-QKV-GateUp-Fusion) tried → neutral/slower.
+- ❌ **3b. Async submit + CPU/NPU overlap — net-negative.** All-NPU decode = 213 ms/token (NPU ~72 ms + CPU/scheduler ~141 ms); *perfect* overlap → max(72,141) = 141 ms → ~7 tok/s, **still worse than the shipped hybrid CPU decode (12.8)**. And it needs ggml's per-node-synchronous scheduler reworked (llama.cpp layer). Best case loses to what we already ship.
+
+**Verdict:** no Tier 3 work pursued — the architecture can't amortize the submit floor on this kernel, and the hybrid (NPU prefill + big-core CPU decode) already beats the closed runtime on decode and hits 97% on prefill. The one remaining theoretical lever is [1c-i (native B layout)](#tier-1) for the last ~3% of prefill — large RE, deferred.
 
 ---
 
@@ -40,6 +46,10 @@ The anomaly: 3-core scaling is **backwards** — decode 2048² (M=1) scales 1.76
 
 _(entries added as steps complete, newest first; each links to its experiment writeup)_
 
+- 2026-06-13 — **Tier 3 NOT VIABLE / NOT NEEDED:** 3a (persistent per-layer) blocked by the kernel's `task_number>1` timeout (re-confirmed) + non-matmul ops forcing CPU round-trips; 3b (async overlap) best case ~7 tok/s < shipped hybrid 12.8. Goal already met by Tiers 1–2.
+- 2026-06-13 — **Tier 2 CLOSED:** decode submit teardown — 98% irreducible NPU ioctl/IRQ floor; nothing to trim; decode already beats librkllmrt.
+- 2026-06-13 — **Tier 1c-ii DONE:** [full-K prefill](Exp-2026-06-13-FullK-Prefill) (`c1bb9cc`). Single-core matmul 1.8×; end-to-end pp512 `-t 4` 156→178 (97% of librkllmrt). 1c-i (native layout) deferred.
+- 2026-06-13 — **Tier 1d ruled out:** auto process big-core affinity craters `-t 8` (oversubscription); recommendation = run `-t <big-core-count>`.
 - 2026-06-13 — **Tier 1b RESOLVED:** [thread count & big-core scheduling](Exp-2026-06-13-Thread-Count-Big-Cores). Integration prefill was CPU-thread-contention + little-core drag, NOT the NPU matmul (the budget-3/`Bf` lead was a stale-binary artifact). **`-t 4` → pp512 155, tg128 12.84 — decode beats librkllmrt (11.71).** Remaining prefill gap = ork single-core large-M kernel (1c).
 - 2026-06-13 — **Tier 1a done:** [CPU-affinity pinning](Exp-2026-06-13-CPU-Affinity-Pinning) (ork-driver `34b539e`). Root cause = workers on little cores; `mc_prof` 3-core prefill scaling 1.11×→1.92×, int4 prefill 3.66→5.73.
 - 2026-06-13 — roadmap created from the [RKNN apples-to-apples](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN) findings.
