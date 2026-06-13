@@ -29,21 +29,21 @@ for (int i=0;i<iters;i++) ork_mm_run_i8(c, w, M, A, C);    // timed
 
 ## Benchmark (standardized — 2026-06-13)
 
-RK3588, int8→int32, 200 warm iterations, DDR 2112 / CPU 2.4 GHz. µs per matmul (lower = faster). Shapes are Qwen3-1.7B projections (M=1 decode; M=512 prefill).
+RK3588, int8→int32, 200 warm iterations, DDR 2112 / CPU 2.4 GHz. µs per matmul (lower = faster). Shapes are Qwen3-1.7B projections (M=1 decode; M=512 prefill). **Post-[affinity-fix](Exp-2026-06-13-CPU-Affinity-Pinning) numbers** (an earlier draft showed pre-affinity ork-3core figures from a stale binary — now corrected).
 
 | M × K × N | ork 1-core | ork 3-core | **rknn 1-core** | ork-1c / rknn |
 |---|---|---|---|---|
-| 1×2048×2048 (decode) | 495.9 | 280.7 | 398.8 | **1.24×** |
-| 1×2048×6144 (decode) | 1195.4 | 551.4 | 1180.8 | 1.01× |
-| 1×6144×2048 (decode) | 1515.0 | 559.0 | 1178.7 | 1.29× |
-| 1×2048×1536 (decode) | 413.8 | 219.1 | 338.0 | 1.22× |
-| 512×2048×2048 (prefill) | 8171.9 | 7685.2 | **2563.7** | 3.19× |
+| 1×2048×2048 (decode) | 438 | 176 | 432 | **1.02×** |
+| 1×2048×6144 (decode) | 1274 | 476 | 1160 | 1.10× |
+| 1×6144×2048 (decode) | 1525 | 478 | 1165 | 1.31× |
+| 1×2048×1536 (decode) | 420 | 182 | 338 | 1.24× |
+| 512×2048×2048 (prefill) | 8427 | 4365 | **2573** | 3.28× |
 
 ## Findings
 
-1. **Decode, same single core: closed RKNN is ~1.24× faster per matmul.** This is the pure per-submit/kernel-efficiency gap — and it **matches the ~1.2× end-to-end decode gap** to librkllmrt (11.71 vs our hybrid 9.5 / all-NPU ~5). The decode gap is *kernel efficiency*, not framework overhead (which we already showed is 3% — see [Submit-floor profiling](Exp-2026-06-12-Submit-Floor-Profiling)).
-2. **ork 3-core beats RKNN 1-core on decode** (280 vs 399 µs at 2048²) — the RKNN matmul API can't use 3 cores, so oRKLLM's multi-core decode per-matmul is already ahead of the *RKNN matmul API* (though librkllmrt, the LLM runtime, uses multi-core via its own path).
-3. **Prefill (M=512): RKNN is 3.2× faster, and ork multi-core barely helps large-M** (8172 → 7685 µs, only 6% from 3 cores). ork's large-M tiling does **not** parallelize the M dimension well and its per-element throughput is far below RKNN's. **This is the concrete prefill lever** — fix large-M tiling / multi-core M-parallelism in ork-driver to close the prefill gap.
+1. **Decode, same single core: ork ≈ RKNN** (1.0–1.3×, ~1.1× typical; the 2048² case is 1.02× once the calling thread is pinned to a big core). ork's per-matmul decode kernel is essentially at parity with the closed runtime. Framework overhead is only 3% (see [Submit-floor profiling](Exp-2026-06-12-Submit-Floor-Profiling)).
+2. **ork 3-core beats RKNN 1-core on decode** (176 vs 432 µs at 2048², 2.45×) — the RKNN matmul API can't use 3 cores (rejects core mask 7).
+3. **Prefill (M=512): ork's single-core large-M kernel is 3.3× slower than RKNN's** (8427 vs 2573 µs). Multi-core (3 cores, post-affinity) narrows it to 1.7× (4365 vs 2573) but can't fully close it — RKNN's *single* core still beats ork's three. **ork's large-M tiling / MAC utilisation is the remaining prefill lever** (the end-to-end integration gap, by contrast, was CPU-thread contention — see [Thread count & big cores](Exp-2026-06-13-Thread-Count-Big-Cores)).
 
 ## Verdict
 

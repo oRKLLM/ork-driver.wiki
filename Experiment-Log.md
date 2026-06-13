@@ -8,6 +8,19 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-13 — 🏆 Thread count & big-core scheduling — open stack beats librkllmrt on decode
+**[→ full writeup](Exp-2026-06-13-Thread-Count-Big-Cores)**
+
+Tier 1b answer: the integration's prefill was never NPU-matmul-bound. With `-t 8`, llama.cpp's CPU threadpool spins on all cores (starving the ork NPU-driver threads → matmul 7596 vs 4365 µs standalone) and the 4 little A55 cores drag the threadpool barrier. **Running `-t 4` (big A76 cluster only) fixes both** — and decode then **beats librkllmrt**.
+
+| Config | pp512 | tg128 |
+|---|---|---|
+| hybrid `-t 8` (default) | 136.2 | 9.24 |
+| **hybrid `-t 4` (big cores)** | **155.1** | **12.84** |
+| librkllmrt (closed, same model) | 183.9 | 11.71 |
+
+Decode 12.84 > 11.71 (110% of closed); prefill 84%. The remaining prefill gap is ork's single-core large-M kernel (3.3× vs RKNN per core).
+
 ### 2026-06-13 — ✅ Pin NPU-driver threads to big CPU cores (big.LITTLE affinity)
 **[→ full writeup](Exp-2026-06-13-CPU-Affinity-Pinning)** · commit `34b539e` · `tools/mc_prof.c` · knob `ORK_NO_AFFINITY=1`
 

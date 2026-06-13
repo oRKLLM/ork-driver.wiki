@@ -30,12 +30,12 @@ Standardized (`llama-bench -r 2`, DDR 2112 / CPU 2.4 GHz, 2026-06-13):
 
 | Path | pp512 (prefill) | tg128 (decode) |
 |---|---|---|
-| ggml-ork all-NPU (`ORK_MINM=1`) | 131.42 ± 2.29 | 5.03 ± 0.15 |
-| ggml-ork hybrid (`ORK_MINM=32`, shipped) | 135.28 ± 0.97 | 9.52 ± 0.04 |
+| ggml-ork hybrid `-t 8` (default) | 135.3 / 136 | 9.5 |
+| **ggml-ork hybrid `-t 4` (big cores)** | **155.1** | **12.84** |
 | **librkllmrt (closed, same model, `rkllm_bench`)** | **183.9** | **11.71** |
-| → closed vs the shipped hybrid | 1.36× | 1.23× |
+| → closed vs hybrid `-t 4` | 1.19× | **0.91× (open is faster!)** |
 
-> The original llama-cli figures (prefill 46.8 / decode 4.49, "3.9× / 2.6×") were measured **before** the [Hybrid M-Gate](Exp-2026-06-13-Hybrid-M-Gate) and **before** switching to `llama-bench` (those numbers were polluted by short prompts + the lazy weight-pack — see the lesson below). The clean standardized gap is **1.36× prefill / 1.22× decode**, not 3.9× / 2.6×.
+> **At `-t 4` the open stack BEATS librkllmrt on decode** (12.84 vs 11.71) and reaches 84% on prefill — see [Thread count & big cores](Exp-2026-06-13-Thread-Count-Big-Cores). The default `-t 8` (135/9.5) drags in the little A55 cores. The original llama-cli figures (prefill 46.8 / decode 4.49, "3.9× / 2.6×") were polluted by short prompts + the lazy weight-pack; ignore them.
 
 ## Where the gap is — NOT the fp32↔int8 round-trip
 
@@ -43,10 +43,10 @@ Profiling (`ORK_PROFILE=1`): quant 2% + dequant 1% = only **3%** of decode. The 
 
 | | ork vs closed (same matmul, 1 core) |
 |---|---|
-| **decode** (M=1) | **~1.24×** — per-matmul kernel efficiency |
-| **prefill** (M=512) | **~3.2×** — ork's large-M tiling (multi-core barely helps) |
+| **decode** (M=1) | **~1.0–1.3×** — at parity once the calling thread is pinned to a big core |
+| **prefill** (M=512) | **3.3× (1-core) / 1.7× (3-core)** — ork's large-M kernel is the gap |
 
-So the decode gap is per-matmul kernel efficiency (not the fp32↔int8 round-trip, not `run()` machinery), and the prefill gap is ork's large-M tiling. Both are ork-driver kernel problems with concrete levers.
+So per-matmul, decode is at parity and the only real kernel gap is ork's single-core large-M throughput (prefill). The **end-to-end** decode win at `-t 4` comes from running on the big cluster (the closed runtime's decode is bounded by the same NPU submit floor). Remaining work: ork's large-M tiling for prefill, and heterogeneous CPU-thread scheduling so `-t 4` isn't a manual flag.
 
 ## Verdict
 

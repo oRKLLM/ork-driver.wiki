@@ -16,9 +16,10 @@ Every step is validated with the standard ([Benchmark Standards](Benchmark-Stand
 The anomaly: 3-core scaling is **backwards** — decode 2048² (M=1) scales 1.76× across 3 cores, but prefill 2048² (M=512) scales only **1.06×**. Large M should parallelize *better*. So ork isn't actually splitting the work across cores at large M.
 
 - ✅ **1a. Diagnose.** Done — root cause was **CPU affinity**: the multi-core workers ran on the A55 little cores (~2× slower on every phase), not a tiling/barrier issue. Fixed by [pinning NPU-driver threads to big cores](Exp-2026-06-13-CPU-Affinity-Pinning) (ork-driver `34b539e`). `mc_prof` 3-core prefill scaling 1.11× → 1.92×; int4 prefill +57%.
-- 🔬 **1b. Why does int8 prefill stay flat end-to-end?** Pinning fixed the workers but `llama-bench` pp512 is unchanged (135→136). The integration packs at **budget=3**, which builds the full-K `Bf` layout and sits in a poorly-scaling regime (`mc_prof` packs at budget=1 → 1.92×; budget=3-pack → ~1.1× even pinned). **Find why the `Bf`/budget-3 pack defeats multi-core prefill scaling.** ← current focus.
-- ⬜ **1c. Larger M-tile per submit / split M across cores.** Amortize the submit floor over more rows; data-parallel rows across cores.
-- **Validate:** `rknn_vs_ork` M=512 (target: close the gap to ~2.5 ms), then `llama-bench` pp512 vs `rkllm_bench` (target: 135 → toward 184).
+- ✅ **1b. Why does int8 prefill stay flat end-to-end?** RESOLVED — **not the NPU matmul.** ([Thread count & big-core scheduling](Exp-2026-06-13-Thread-Count-Big-Cores).) The `Bf`/budget-3 hypothesis was wrong (ruled out via `ORK_FULLK_DEC=0`); the earlier "budget-3 scales 1.1×" was a **stale `/tmp/rknn_vs_ork` binary** (pre-affinity). The real cause: with `-t 8`, llama.cpp's CPU threadpool spins on all cores and starves the ork NPU-driver threads (integration matmul 7596 vs 4365 µs standalone), and the 4 little A55 cores drag the threadpool barrier. **`-t 4` (big cluster) → prefill 136→155, decode 9.2→12.8 (beats librkllmrt 11.71).**
+- ⬜ **1c. ork's single-core large-M matmul kernel** is 3.3× slower than RKNN's per core (8427 vs 2573 µs at M=512) — the remaining prefill gap (155 vs 184). Improve large-M tiling / MAC utilisation. ← current focus.
+- ⬜ **1d. Heterogeneous scheduling:** make the CPU threadpool **sleep** (not spin) during NPU matmuls, and prefer the big cluster for CPU-side ops — so the gains don't depend on a manual `-t` flag.
+- **Validate:** `rknn_vs_ork` M=512 (close the 3.3× single-core kernel gap), then `llama-bench` pp512 `-t 4` vs `rkllm_bench` (155 → toward 184).
 
 ## <a name="tier-2"></a>Tier 2 — Decode: trim the per-matmul submit (~100 µs/matmul)
 
@@ -41,5 +42,6 @@ Single-core ork is 496 µs vs RKNN 399 µs on 2048² M=1. Decode is already one 
 
 _(entries added as steps complete, newest first; each links to its experiment writeup)_
 
-- 2026-06-13 — **Tier 1a done:** [CPU-affinity pinning](Exp-2026-06-13-CPU-Affinity-Pinning) (ork-driver `34b539e`). Root cause = workers on little cores; `mc_prof` 3-core prefill scaling 1.11×→1.92×, int4 prefill 3.66→5.73. int8 end-to-end unchanged → opened 1b (budget-3/`Bf` regime).
+- 2026-06-13 — **Tier 1b RESOLVED:** [thread count & big-core scheduling](Exp-2026-06-13-Thread-Count-Big-Cores). Integration prefill was CPU-thread-contention + little-core drag, NOT the NPU matmul (the budget-3/`Bf` lead was a stale-binary artifact). **`-t 4` → pp512 155, tg128 12.84 — decode beats librkllmrt (11.71).** Remaining prefill gap = ork single-core large-M kernel (1c).
+- 2026-06-13 — **Tier 1a done:** [CPU-affinity pinning](Exp-2026-06-13-CPU-Affinity-Pinning) (ork-driver `34b539e`). Root cause = workers on little cores; `mc_prof` 3-core prefill scaling 1.11×→1.92×, int4 prefill 3.66→5.73.
 - 2026-06-13 — roadmap created from the [RKNN apples-to-apples](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN) findings.
