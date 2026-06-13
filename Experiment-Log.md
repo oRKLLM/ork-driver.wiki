@@ -8,6 +8,17 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-13 — ✅ Pin NPU-driver threads to big CPU cores (big.LITTLE affinity)
+**[→ full writeup](Exp-2026-06-13-CPU-Affinity-Pinning)** · commit `34b539e` · `tools/mc_prof.c` · knob `ORK_NO_AFFINITY=1`
+
+The multi-core pool workers were never CPU-affinity-pinned → the scheduler parked them on the A55 little cores, ~2× slower than the calling thread on every phase, collapsing prefill multi-core scaling. Pinning each NPU-driver thread to a big core fixes the worker imbalance. End-to-end int8 is unchanged (the integration's budget-3/`Bf` pack is a separate bottleneck — new Tier 1 follow-up), but int4 prefill improved 1.57×.
+
+| metric | before | after |
+|---|---|---|
+| `mc_prof` 3-core prefill scaling | 1.11× | **1.92×** |
+| int4 pp512 (`ORK_QUANT=4`) | 3.66 | **5.73** |
+| int8 hybrid pp512 / tg128 | 135.3 / 9.5 | 136.5 / 9.5 (unchanged) |
+
 ### 2026-06-13 — 🎯 Per-matmul apples-to-apples: ork-driver vs closed RKNN
 **[→ full writeup](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN)** · `tools/rknn_vs_ork.c`
 
@@ -130,11 +141,11 @@ Decode is **submit-latency-floor-bound**: a small projection costs the same ~ pe
 ### 2026-06-12 — 🧪 int4 W4A4 grouped path
 **[→ full writeup](Exp-2026-06-12-Int4-W4A4)** · commit `81533e27` · knob `ORK_QUANT=4`
 
-Per-group int4 weights + activations (same-precision MAC ⇒ no w4a16). Runs, but output is incoherent (~9.5% error, needs Hadamard) and ~36× slower on prefill — `K/G` submits multiply the floor. Strictly worse than int8 here.
+Per-group int4 weights + activations (same-precision MAC ⇒ no w4a16). Runs, but output is incoherent (~9.5% error, needs Hadamard) and ~23× slower on prefill — `K/G` submits multiply the floor. Strictly worse than int8 here. (int4 numbers are the post-affinity build; pinning lifted int4 prefill 3.66 → 5.73.)
 
 | Config | pp512 | tg128 |
 |---|---|---|
-| int4 W4A4 (`ORK_QUANT=4`) | 3.66 | 2.53 |
+| int4 W4A4 (`ORK_QUANT=4`) | 5.73 | 2.73 |
 | int8 W8A8 (`ORK_MINM=1`) | 131.4 | 5.03 |
 | librkllmrt w8a8 (closed ref) | 183.9 | 11.71 |
 
@@ -149,7 +160,7 @@ Per-channel int8 weights + per-row int8 activations, int32 accumulate, fp32 dequ
 |---|---|---|
 | int8 hybrid (shipped) | 135.3 | 9.52 |
 | int8 all-NPU | 131.4 | 5.03 |
-| int4 all-NPU | 3.66 | 2.53 |
+| int4 all-NPU | 5.73 | 2.73 |
 | pure CPU | 35.5 | 9.43 |
 | **librkllmrt W8A8 (closed)** | **183.9** | **11.71** |
 

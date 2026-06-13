@@ -15,10 +15,10 @@ Every step is validated with the standard ([Benchmark Standards](Benchmark-Stand
 
 The anomaly: 3-core scaling is **backwards** — decode 2048² (M=1) scales 1.76× across 3 cores, but prefill 2048² (M=512) scales only **1.06×**. Large M should parallelize *better*. So ork isn't actually splitting the work across cores at large M.
 
-- ⬜ **1a. Diagnose.** Instrument `run_multicore` at M=512 to log per-core wall time + tile count → confirm whether the 3 cores overlap, and find the serialization (per-M-tile barrier? weight reload per tile? CBUF contention?). **Do this first.**
-- ⬜ **1b. Split M across cores (data-parallel rows).** Each core does M/3 rows × full N — embarrassingly parallel; should approach 3× on prefill.
-- ⬜ **1c. Larger M-tile per submit.** Amortize the submit floor over more rows per program.
-- **Validate:** `rknn_vs_ork` M=512 (target: close the 3.2×), then `llama-bench` pp512 vs `rkllm_bench` (target: 135 → toward 184).
+- ✅ **1a. Diagnose.** Done — root cause was **CPU affinity**: the multi-core workers ran on the A55 little cores (~2× slower on every phase), not a tiling/barrier issue. Fixed by [pinning NPU-driver threads to big cores](Exp-2026-06-13-CPU-Affinity-Pinning) (ork-driver `34b539e`). `mc_prof` 3-core prefill scaling 1.11× → 1.92×; int4 prefill +57%.
+- 🔬 **1b. Why does int8 prefill stay flat end-to-end?** Pinning fixed the workers but `llama-bench` pp512 is unchanged (135→136). The integration packs at **budget=3**, which builds the full-K `Bf` layout and sits in a poorly-scaling regime (`mc_prof` packs at budget=1 → 1.92×; budget=3-pack → ~1.1× even pinned). **Find why the `Bf`/budget-3 pack defeats multi-core prefill scaling.** ← current focus.
+- ⬜ **1c. Larger M-tile per submit / split M across cores.** Amortize the submit floor over more rows; data-parallel rows across cores.
+- **Validate:** `rknn_vs_ork` M=512 (target: close the gap to ~2.5 ms), then `llama-bench` pp512 vs `rkllm_bench` (target: 135 → toward 184).
 
 ## <a name="tier-2"></a>Tier 2 — Decode: trim the per-matmul submit (~100 µs/matmul)
 
@@ -41,4 +41,5 @@ Single-core ork is 496 µs vs RKNN 399 µs on 2048² M=1. Decode is already one 
 
 _(entries added as steps complete, newest first; each links to its experiment writeup)_
 
+- 2026-06-13 — **Tier 1a done:** [CPU-affinity pinning](Exp-2026-06-13-CPU-Affinity-Pinning) (ork-driver `34b539e`). Root cause = workers on little cores; `mc_prof` 3-core prefill scaling 1.11×→1.92×, int4 prefill 3.66→5.73. int8 end-to-end unchanged → opened 1b (budget-3/`Bf` regime).
 - 2026-06-13 — roadmap created from the [RKNN apples-to-apples](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN) findings.
