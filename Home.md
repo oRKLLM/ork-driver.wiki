@@ -17,6 +17,12 @@ and why the driver is shaped this way*.
 - **[Performance](Performance)** — same-state tok/s vs `librkllmrt` (decode now ~96% via multi-core
   + full-K single-submit), the NPU/RAM-BW telemetry showing decode is idle/parallelism-bound (not
   memory-bound), and the optimization levers.
+- **[Experiment Log](Experiment-Log)** — a running blog of NPU experiments across the open stack
+  (ork-driver → ggml-ork → llama.cpp), most recent on top. Each entry has a benchmark table and links
+  to a full writeup with the actual code (commit + symbol + env-knob), method, and verdict.
+- **[Benchmark Standards & Methodology](Benchmark-Standards-and-Methodology)** — the canonical
+  procedure every perf number must follow (same model, `llama-bench` warm, governors verified,
+  prefill + decode, ≥2 runs, librkllmrt on the same `.rkllm`) and the env knobs for A/B arms.
 - **[Heterogeneous Serving & Scheduling](Heterogeneous-Serving-and-Scheduling)** — design for
   splitting prefill/decode across NPU/GPU/CPU and multiplexing workloads (mechanism vs policy).
 - **[Recording Investigation Notes](Recording-Investigation-Notes)** — how to add findings here.
