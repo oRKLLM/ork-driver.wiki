@@ -8,6 +8,19 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-13 — ✅ Output zero-copy FIXED — it was DMA cache coherency, not an address register
+**Commit:** `3fad74a` · validated vs the CPU reference (`examples/quant`)
+
+Attempt #3 (after [#2 was reverted](#2026-06-13--output-zero-copy-attempt-2--reverted-regressed-validated-path-39-slower)) cracked it with a **localized** fix — no global submit/scheduler changes. Root cause was **not** a second output-address register (my earlier hypothesis was wrong): the output DMA buffer's **dirty CPU cache lines evict over the NPU's DMA writes**, and stale lines are read back. Fix = the standard coherency dance on the zero-copy output buffer: `bsync(cbuf, TO_DEVICE)` before the matmul (clean dirty lines) + `bsync(cbuf, FROM_DEVICE)` after each submit (invalidate). That exactly explains the single-tile-~90%-wrong / multi-tile-mostly-right symptom (dirty-line eviction hits the first/only tile hardest).
+
+| check (governors pinned) | result |
+|---|---|
+| input zero-copy (default) | ALL OK (not regressed) |
+| **output zero-copy (`ORK_ZC_OUT=1`)** | **ALL OK — fixed** (M=128 was 93% wrong, M=64 83%) |
+| matmul perf (full-K 1-core M=512) | normal 4654 / input-zc 3951 (−15%) / full input+output ceiling ~3245 (−33%) µs |
+
+**Scope:** validated at the **matmul level** (single-N-slice, single-core), still **opt-in** (`ORK_ZC_OUT`, off by default) and **matmul-only** — output zero-copy fires only when the caller allocates C via `ork_dma_alloc`. The ggml integration doesn't yet, so `llama-bench` is unchanged (cbuf NULL → no-op). Wiring it in = **Stage 2** (a ggml-ork DMA buffer type), now in progress. (Lesson: the earlier reverted attempt failed by making global changes; the fix was localized coherency — diagnose the data path, don't perturb the scheduler.)
+
 ### 2026-06-13 — ❌ Output zero-copy attempt #2 — REVERTED (regressed validated path, 3.9× slower)
 **Commit:** `22887de` (local, **not pushed** — reverted) · evaluated against the CPU reference + `mc_prof`
 
