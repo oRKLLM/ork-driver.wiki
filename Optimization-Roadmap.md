@@ -1,6 +1,6 @@
 # Performance Optimization Roadmap
 
-> **STATUS (2026-06-13): performance target met.** On Qwen3-1.7B-w8a8 at `-t 4`, the open stack (ork-driver → ggml-ork → llama.cpp) reaches **prefill 178 tok/s = 97% of librkllmrt (184)** and **decode 12.8 = 109% (beats it)**. Got there via [big-core thread count](Exp-2026-06-13-Thread-Count-Big-Cores) + [full-K prefill](Exp-2026-06-13-FullK-Prefill) + [affinity pinning](Exp-2026-06-13-CPU-Affinity-Pinning). Tier 2 (decode submit) closed — no headroom. Tier 3 (architectural) not viable on this kernel. Only remaining lever: 1c-i zero-copy DMA buffers (deferred, ~3% prefill; native-A measured slower, native-B already used).
+> **STATUS (2026-06-13): performance target met.** On Qwen3-1.7B-w8a8 at `-t 4`, the open stack (ork-driver → ggml-ork → llama.cpp) reaches **prefill 178 tok/s = 97% of librkllmrt (184)** and **decode 12.8 = 109% (beats it)**. Got there via [big-core thread count](Exp-2026-06-13-Thread-Count-Big-Cores) + [full-K prefill](Exp-2026-06-13-FullK-Prefill) + [affinity pinning](Exp-2026-06-13-CPU-Affinity-Pinning). Tier 2 (decode submit) closed — no headroom. Tier 3 (architectural) not viable on this kernel. 1c-i zero-copy is implemented+measured at ~0 gain (closed). **Open work: [Tier 4 — int4/W4A4](#tier-4)** (Hadamard rotation for accuracy + submit-count reduction for speed; currently incoherent and ~30× slower than int8).
 
 Next-steps for closing the open-vs-closed gap, derived from the [per-matmul apples-to-apples vs RKNN](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN). The gap splits cleanly into **two ork-driver kernel problems** (not integration / framework):
 
@@ -42,6 +42,18 @@ Tier 3's stated goal was "the only path to *beat* rkllm decode." **That's alread
 - ❌ **3b. Async submit + CPU/NPU overlap — net-negative.** All-NPU decode = 213 ms/token (NPU ~72 ms + CPU/scheduler ~141 ms); *perfect* overlap → max(72,141) = 141 ms → ~7 tok/s, **still worse than the shipped hybrid CPU decode (12.8)**. And it needs ggml's per-node-synchronous scheduler reworked (llama.cpp layer). Best case loses to what we already ship.
 
 **Verdict:** no Tier 3 work pursued — the architecture can't amortize the submit floor on this kernel, and the hybrid (NPU prefill + big-core CPU decode) already beats the closed runtime on decode and hits 97% on prefill. The one remaining theoretical lever is [1c-i (zero-copy DMA buffers)](#tier-1) for the last ~3% of prefill — moderate, deferred (both layout levers are closed: ork already uses native B, and native A measured 14% *slower* at the prefill shape).
+
+## <a name="tier-4"></a>Tier 4 — int4 / W4A4 (open; currently experimental + ~30× slower than int8)
+
+int4 W4A4 is the only quant path that's both **wrong** (incoherent without a rotation) and **slow** (measured pp512 5.99 / tg128 3.21 — ~30× slower prefill than int8). Both are fixable; this tier is the open work. Root cause of the slowness: int4 is **submit-floor-bound** — the per-K-group scale scheme needs ~`K/G` submits/matmul (≈16 for K=2048, G=128) vs int8's ~1 (full-K single submit), and each pays the ~134 µs hardware floor. int8's byte savings don't matter because this NPU is submit-bound, not memory-bound.
+
+- ⬜ **4a. Hadamard rotation (accuracy — prerequisite).** W4A4 output is fluent-but-incoherent (~9.5% matmul error floor from outliers). A Hadamard/random-rotation pre-transform on the activations + weights flattens outliers so 4-bit quant is accurate (QuaRot/SpinQuant-style). Needed before int4 is usable at all — *and* it's what makes the cheaper, submit-light quant below viable.
+- ⬜ **4b. Submit-count reduction (the real perf lever).** int4 slowness = submit count, so attack that:
+  - **Per-channel int4** (one scale/output channel, like int8) instead of per-group → **full-K single submit** (reuse the int8 `Bf` path) → kills the ~16× submit explosion. Coarser quant — viable *with* 4a (Hadamard).
+  - **Graph fusion (QKV, gate+up)** — applies to int4 even though it was *neutral* for int8: int8 is work-bound (fusion broke even), int4 is submit-bound, so fusing 3→1 (QKV) / 2→1 (gate+up) cuts the submit count where it actually dominates. Reuses the [fusion code](Exp-2026-06-13-QKV-GateUp-Fusion) (`ORK_FUSE`), already correct.
+  - **int4-stored / int8-computed** (zero-extend/dequant int4 weights to int8, run the fast int8 path) — keeps the 4-bit download/storage benefit at int8 runtime speed; drops the runtime-memory saving (irrelevant on a submit-bound NPU). The pragmatic fallback if per-channel int4 accuracy is insufficient.
+  - **NOT viable:** packing two int4 matmuls into one int8 MAC — `a8·b8` of nibble-packed operands produces cross-terms (`a_hi·b_lo + a_lo·b_hi`) that contaminate the result; and it would target MAC throughput, which isn't the bottleneck here.
+- **Validate:** `examples/quant` (correctness, RMS) + `rknn_vs_ork`/`mc_prof` (submit count, perf) + end-to-end coherence. Goal: int4 coherent AND within ~2× of int8 (not 30×).
 
 ---
 
