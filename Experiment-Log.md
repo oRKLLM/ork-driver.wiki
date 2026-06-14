@@ -8,6 +8,13 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-13 — 🔬 Multi-M int4 RE: the captured int4 regcmd is single-row — no multi-M reference
+**Tools:** `ork_npu_probe_i4_mm` + `tools/i4_multim_probe.c` (RK3588)
+
+Pursuing the [full int4 path](Optimization-Roadmap#tier-4), the first sub-task is giving int4 the multi-row M-scheduler int8 has (to fix the 1-submit-per-row prefill wall). Attempt #1 — feed M rows and set int8's M-count regs (`0x4034=mc-1`, `0x4038=(N/4-1)`) — **corrupted even row 0**: those output-side M-regs don't apply to int4. Leaving the M-regs verbatim and laying A **per-row-contiguous** (`ORK_I4_ALAY=1`) makes **row 0 bit-exact** while rows 1–3 are uncomputed garbage.
+
+**Finding:** the captured int4 `task[0]` is **single-row (M=1)**; the "M=4" in `regcmd_i4.h` is the closed runtime's *12-task* program (M tiled across tasks). So — unlike int8, which had a multi-M capture to anchor its scheduler — **multi-M int4 has no capture reference**. It must be derived from scratch: graft the int4 precision regs (`0x100c=0x360`, `0x1080`, `0x3010=0x601`, `0x4010`, weight-bytes `(K*N)/2`, K-pass `ceil(K/128)`) onto int8's *validated* multi-M skeleton (`REGCMD_I8` + its `0x1010`/`0x1040` scheduler), reconciling the different A/B/C byte layouts (int4 B `(N/64,K/32,64,32)` 2-per-byte vs int8 `(N/32,K/32,32,32)`). Materially more than the "~day" first estimate — and the ceiling is still ~2× int8 (intrinsic per-submit cost), so the payoff remains *footprint, not speed*. RE tools landed (`ork-driver` main); the graft is the open work.
+
 ### 2026-06-13 — ✅ Per-channel int4 (single submit) — kills the grouped explosion, but int4 still can't beat int8
 **Tool:** `tools/int4_bench.c` (RK3588, warm, governors pinned)
 
