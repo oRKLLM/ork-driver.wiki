@@ -8,6 +8,19 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-13 — ❌ Output zero-copy attempt #2 — REVERTED (regressed validated path, 3.9× slower)
+**Commit:** `22887de` (local, **not pushed** — reverted) · evaluated against the CPU reference + `mc_prof`
+
+A follow-up attempt to fix output zero-copy changed three things globally instead of localizing to the output-address bug: `submit1`'s post-submit sync `bsync(Cc)` → `bsync(c->task)`; `synth_i8`'s `0x1010` row register `16*(mc+1)` → `16*mc`; and the int8 full-K chunk `4*R` → `R`. Measured (Qwen3-1.7B-w8a8, RK3588):
+
+| check | result |
+|---|---|
+| input zero-copy (default, **was correct**) | **M=512 WRONG 12.1% RMS** (regressed; M=128/64 ok) |
+| output zero-copy (`ORK_ZC_OUT=1`) | **M=128 93% / M=64 83% wrong** (still broken; M=512 coincidentally 2.2%) |
+| full-K 1-core M=512 perf | **18508 µs/matmul** (was 4869) — `chunk=R` → 16 submits vs 4, **3.9× slower** |
+
+The `bsync(c->task)` change is almost certainly wrong (the result is in `Cc`/the output buffer, not the task descriptor) and would break the K-split path + RE probes that read `Cc` after `submit1`. The `0x1010`/`chunk` edits touch *every* int8 matmul, regressing the already-validated input-zero-copy and non-zero-copy paths. The working tree was also left non-compiling (`TK` typo in `mcworker`) with scratch RE tools (`brute_ac.c`, `test_second_reg.c`, `print_dma*.c`) from an unfinished hunt for the output-address register. **Reverted to the validated state** (`fe47dcd`: input zero-copy default-on + correct, output zero-copy off). Output zero-copy remains open — the right fix is still localized regcmd debugging (dump where the result lands vs `0x4020`), not global submit/scheduler changes.
+
 ### 2026-06-13 — ✅ Zero-copy DMA buffers — input zero-copy built + validated (+17% matmul)
 **[→ Optimization Roadmap, 1c-i](Optimization-Roadmap)** · commit `39d5369` · `ork_dma_alloc` / `ORK_TEST_DMA`
 
