@@ -15,7 +15,7 @@ every number here, so all figures below are at DDR 2112 MHz, confirmed via
 ## Head-to-head vs `librkllmrt` — same model, same quant, same board
 
 Same-state run (DDR 2112 MHz, both runtimes back-to-back). librkllmrt ran the real
-`Qwen3-1.7B-Base-rk3588-w8a8-v1.2.3.rkllm` via a `dlopen` harness (`tools/rkllm_bench`, reading
+`Qwen3-1.7B-Base-rk3588-w8a8-v1.2.3.rkllm` via a `dlopen` harness (`tools/rknpu_bench`, reading
 `RKLLMResult.perf`); ork-driver ran `make bench` at Qwen3-1.7B's config (H=2048, 28 layers, GQA
 16/8, HD=128, FFN=6144, vocab=151936). **Utilization sampled during each run** (`tools/telemetry_sample.sh`):
 

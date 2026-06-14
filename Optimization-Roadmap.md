@@ -9,7 +9,7 @@ Next-steps for closing the open-vs-closed gap, derived from the [per-matmul appl
 | **Prefill** (M≫1) | **~3.2×** | large-M multi-core barely parallelizes (6% from 3 cores) | [Tier 1](#tier-1) |
 | **Decode** (M=1) | **~1.24×** | per-matmul submit kernel efficiency (~100 µs/matmul) | [Tier 2](#tier-2) |
 
-Every step is validated with the standard ([Benchmark Standards](Benchmark-Standards-and-Methodology)): `rknn_vs_ork` for matmul-level, `llama-bench` vs `rkllm_bench` for end-to-end. Status: ⬜ not started · 🔬 in progress · ✅ done · ❌ ruled out.
+Every step is validated with the standard ([Benchmark Standards](Benchmark-Standards-and-Methodology)): `rknn_vs_ork` for matmul-level, `llama-bench` vs `rknpu_bench` for end-to-end. Status: ⬜ not started · 🔬 in progress · ✅ done · ❌ ruled out.
 
 ---
 
@@ -26,7 +26,7 @@ The anomaly: 3-core scaling is **backwards** — decode 2048² (M=1) scales 1.76
   - **End-to-end (Stage 2): ⛔ IMPLEMENTED + measured → ~0 gain, CLOSED.** Built the DMA `is_host` buffer type on `feature/zerocopy-buft` (llama.cpp-rockchip, not merged) and measured (`ORK_BUFPROBE`): it *does* place the matmul **output** in ork DMA memory (`dst=ORK-DMA`, coherent), but the **input** (`src1`, a CPU-op output) stays CPU. Output zero-copy end-to-end (single-core + `ORK_ZC_OUT`) fires + coherent but **pp512 unchanged (143.11→142.85)** — the writeout it saves is negligible vs end-to-end prefill, and input zero-copy can't fire without a GPU device type (which cross-backend-copies inputs anyway + risks decode). Not "deferred" — *implemented and measured at no gain*. The matmul-level capability ships in `main`; the integration buffer type is the documented dead-end on the feature branch.
   - ✅ **1c-ii DONE — full-K prefill** ([writeup](Exp-2026-06-13-FullK-Prefill), ork-driver `c1bb9cc`, default on). One submit/M-tile over full K (M-scheduler), no K-split accumulate. Validated correct vs CPU ref (power-of-2 K; non-pow2 falls back). **Single-core matmul 8567→4763 µs (1.8×); end-to-end pp512 `-t 4` 156→178 (+14%) = 97% of librkllmrt.** Bigger than the ~15% estimate (the result cache-sync also halved).
 - ⚖️ **1d. Auto big-core scheduling.** Tried forcing process affinity to the big cluster at init → **ruled out** (ork-driver `b9a5c4e`): doesn't help `-t 4`, craters `-t 8` decode (9.3→2.3, oversubscription). For now the recommendation is **run `-t <big-core-count>`** (a serving/CLI choice). The real automatic fix — make the CPU threadpool **sleep** (not spin) during NPU matmuls + size it to the big cluster — belongs in the llama.cpp threadpool / serving layer, not a driver-side affinity hammer. Deferred.
-- **Validate:** `rknn_vs_ork` M=512 (close the 3.3× single-core kernel gap), then `llama-bench` pp512 `-t 4` vs `rkllm_bench` (155 → toward 184).
+- **Validate:** `rknn_vs_ork` M=512 (close the 3.3× single-core kernel gap), then `llama-bench` pp512 `-t 4` vs `rknpu_bench` (155 → toward 184).
 
 ## <a name="tier-2"></a>Tier 2 — Decode: trim the per-matmul submit ✅ CLOSED (no headroom)
 

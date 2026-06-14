@@ -4,7 +4,7 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 > **Ground rule:** every entry records the implementing code so a "ruled-out" approach can be re-run later (bigger model, new SoC, kernel update). Experiments are kept runnable behind env flags rather than deleted. All perf numbers come from the standardized **same-model, warm, governor-verified** benchmark — never extrapolated. See **[Benchmark Standards & Methodology](Benchmark-Standards-and-Methodology)** for the exact procedure and env knobs.
 
-**Reference model:** Qwen3-1.7B-w8a8 on RK3588 (10.3.0.236), DDR 2112 MHz / A76 2.4 GHz, `llama-bench -p 512 -n 128 -r 2`, warm. **Closed-runtime reference: librkllmrt v1.2.3 on the *same* `.rkllm` model — prefill 183.9 / decode 11.71 tok/s** (`rkllm_bench`, fresh 2026-06-13). Every applicable table carries that rkllm row; librkllmrt has no env knobs, so it is a single fixed point, not an A/B arm. All tables are tok/s (pp512 = prefill, tg128 = decode) unless noted.
+**Reference model:** Qwen3-1.7B-w8a8 on RK3588 (10.3.0.236), DDR 2112 MHz / A76 2.4 GHz, `llama-bench -p 512 -n 128 -r 2`, warm. **Closed-runtime reference: librkllmrt v1.2.3 on the *same* `.rkllm` model — prefill 183.9 / decode 11.71 tok/s** (`rknpu_bench`, fresh 2026-06-13). Every applicable table carries that rkllm row; librkllmrt has no env knobs, so it is a single fixed point, not an A/B arm. All tables are tok/s (pp512 = prefill, tg128 = decode) unless noted.
 
 ---
 
@@ -171,7 +171,7 @@ Tested whether the open-vs-closed gap was in `run()` CPU machinery. Hypothesis *
 ### 2026-06-13 — 📊 Apples-to-apples: open vs closed (same 1.7B)
 **[→ full writeup](Exp-2026-06-13-Open-vs-Closed)**
 
-Forced a fair comparison after earlier over-optimistic claims. Standardized (`llama-bench`/`rkllm_bench`, warm, same model) the gap is **1.36× prefill / 1.23× decode** — not the "3.9× / 2.6×" from the old `llama-cli` numbers (those were polluted by short prompts + the lazy weight-pack).
+Forced a fair comparison after earlier over-optimistic claims. Standardized (`llama-bench`/`rknpu_bench`, warm, same model) the gap is **1.36× prefill / 1.23× decode** — not the "3.9× / 2.6×" from the old `llama-cli` numbers (those were polluted by short prompts + the lazy weight-pack).
 
 | Path | pp512 | tg128 |
 |---|---|---|

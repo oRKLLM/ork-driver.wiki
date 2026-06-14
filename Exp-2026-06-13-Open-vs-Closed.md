@@ -9,7 +9,7 @@ Earlier notes claimed *"ggml-ork prefill 280 tok/s beats librkllmrt's 181, decod
 ## Method
 
 - Model: **Qwen3-1.7B-w8a8** — Q8_0 GGUF for `ggml-ork`, matching `.rkllm` (v1.2.3) for librkllmrt.
-- `ggml-ork`: llama.cpp integration, warmed up. librkllmrt: `tools/rkllm_bench` (dlopen's the runtime; packs at model load, outside the timed window).
+- `ggml-ork`: llama.cpp integration, warmed up. librkllmrt: `tools/rknpu_bench` (dlopen's the runtime; packs at model load, outside the timed window).
 - RK3588, governors verified (DDR 2112 / A76 2.4 GHz).
 
 ```bash
@@ -20,8 +20,8 @@ cat /sys/devices/system/cpu/cpu4/cpufreq/scaling_governor  # -> performance
 # ggml-ork integration (warm; ORK_OFF=1 for CPU baseline, ORK_PROFILE=1 for the breakdown)
 sudo build/bin/llama-cli -m /tmp/gguf/qwen3_1.7b.gguf -p '<prompt>' -n 64 -t 8 -no-cnv
 
-# closed librkllmrt (tools/rkllm_bench dlopen's the runtime; packs at model load)
-sudo env LD_LIBRARY_PATH=/tmp/rknn /tmp/rknn/rkllm_bench <librkllmrt-v1.2.3.so> <model.rkllm> 64
+# closed librkllmrt (tools/rknpu_bench dlopen's the runtime; packs at model load)
+sudo env LD_LIBRARY_PATH=/tmp/rknn /tmp/rknn/rknpu_bench <librkllmrt-v1.2.3.so> <model.rkllm> 64
 ```
 
 ## Results
@@ -32,7 +32,7 @@ Standardized (`llama-bench -r 2`, DDR 2112 / CPU 2.4 GHz, 2026-06-13):
 |---|---|---|
 | ggml-ork hybrid `-t 8` (default) | 135.3 / 136 | 9.5 |
 | **ggml-ork hybrid `-t 4` + full-K** | **178.5** | **12.80** |
-| **librkllmrt (closed, same model, `rkllm_bench`)** | **183.9** | **11.71** |
+| **librkllmrt (closed, same model, `rknpu_bench`)** | **183.9** | **11.71** |
 | → closed vs ggml-ork | 1.03× | **0.91× (open is faster!)** |
 
 > **At `-t 4` with [full-K prefill](Exp-2026-06-13-FullK-Prefill), the open stack is at parity on prefill (178 = 97% of 184) and BEATS librkllmrt on decode** (12.8 vs 11.71). Two changes got it there from the original 136/9.5: [big-core thread count](Exp-2026-06-13-Thread-Count-Big-Cores) (`-t 4`) and full-K prefill. The original llama-cli figures (prefill 46.8 / decode 4.49, "3.9× / 2.6×") were polluted by short prompts + the lazy weight-pack; ignore them.
