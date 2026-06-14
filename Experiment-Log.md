@@ -8,6 +8,23 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-13 — ✅ Hadamard rotation for int4 (W4A4) — mechanism confirmed; perplexity is the real test
+**Tools:** `hadamard_int4.c` (synthetic) + `hadamard_real.c` (real GGUF Q4_K weights) · CPU math, no NPU
+
+Started [Tier 4](Optimization-Roadmap#tier-4). Before wiring a Hadamard pre-rotation into the model pipeline, two CPU probes measure whether it actually reduces W4A4 matmul error — synthetic Gaussian, and a **real Q4_K weight dequantized from a GGUF** (random data is worst-case for quant, so the real-weight run removes that artifact).
+
+| quant (real wt, M16 K512 N512) | outliers ×20 | outliers ×4 |
+|---|---|---|
+| W8A8 (sanity) | 3.1% | 1.4% |
+| W4A4 plain | 46.8% | 22.9% |
+| **W4A4 + Hadamard** | **18.8%** | **13.5%** |
+| W4A8 plain (act8/wt4, *not HW*) | 20.7% | 15.0% |
+| librkllmrt W8A8 (closed ref, e2e) | 183.9 / 11.71 tok/s | — |
+
+Three robust facts (synthetic ↔ real agree): **(1)** Hadamard cuts W4A4 error 40–60%; **(2)** the benefit **scales with outlier severity** (×20: 46→19; ×4: 23→13.5) — the QuaRot signature; **(3)** it's the **activations** — Hadamard helps W4A4 far more than W4A8 (int8 acts already absorb outliers), confirming activation-int4 is the dominant error source, and W4A8 would be far better but **the NPU can't do it** (same-precision MAC).
+
+**Verdict:** ✅ mechanism confirmed — but matmul RMS is a *diagnostic*, not the verdict. int4 error is unbiased and averages out across the matmul + residual layers (why QuaRot int4 LLMs work despite double-digit per-matmul RMS), so go/no-go needs **end-to-end perplexity** from a Hadamard-wired path. **Sequencing call: 4b (speed) gates 4a (accuracy)** — int4 is still ~23×/1.8× slower than int8, so it's only worth the Hadamard integration if [submit-count reduction](Optimization-Roadmap#tier-4) lands first. Full writeup → **[Hadamard int4 accuracy](Exp-2026-06-13-Hadamard-Int4-Accuracy)**.
+
 ### 2026-06-13 — ⛔ Stage 2 (end-to-end zero-copy) — IMPLEMENTED on a feature branch, ~0 gain → closed
 **Branch:** `feature/zerocopy-buft` (llama.cpp-rockchip, **not merged**) · evidence `ORK_BUFPROBE`
 
