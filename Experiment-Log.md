@@ -8,22 +8,16 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
-### 2026-06-13 — ⛔ Stage 2 (end-to-end zero-copy) BLOCKED by the ACCEL device type
-**Evidence:** `ORK_BUFPROBE` (llama.cpp-rockchip `2c1d7983`)
+### 2026-06-13 — ⛔ Stage 2 (end-to-end zero-copy) — IMPLEMENTED on a feature branch, ~0 gain → closed
+**Branch:** `feature/zerocopy-buft` (llama.cpp-rockchip, **not merged**) · evidence `ORK_BUFPROBE`
 
-Zero-copy is validated at the matmul level (input + output), but wiring it into the ggml integration needs the activation/output tensors to live in ork DMA buffers. A one-shot probe of the real prefill run settles it:
+Pressed past the "blocked" hypothesis by actually building the DMA buffer type and measuring. Result: it works *partially*, but delivers no practical end-to-end benefit.
 
-```
-[ork bufprobe] src1(act) buft=CPU | dst(out) buft=CPU
-```
+1. **Baseline ACCEL placement** (`get_buffer_type` = CPU): `ORK_BUFPROBE` → `src1=CPU | dst=CPU` — both matmul operands in CPU buffers, so zero-copy can't fire.
+2. **DMA-backed `is_host` buffer type** (`get_buffer_type` = ORK-DMA): `ORK_BUFPROBE` → **`src1=CPU | dst=ORK-DMA`**. So ggml-gallocr *does* place the matmul **output** in ork's buffer (even for ACCEL), and `is_host=true` means no cross-backend copies; generation stays **coherent**. But the **input** (`src1`, a CPU-op output) stays in a CPU buffer → input zero-copy still can't fire.
+3. **Output zero-copy end-to-end** (single-core + `ORK_ZC_OUT=1`, since the multicore `mcworker` path has no zero-copy and would need a strided write): fires + coherent, but **pp512 unchanged: 143.11 → 142.85 tok/s** — the writeout it saves is a negligible fraction of end-to-end prefill.
 
-**Both matmul operands are in CPU buffers.** ggml-ork is a `GGML_BACKEND_DEVICE_TYPE_ACCEL` backend, and ggml-backend-sched keeps compute tensors in the CPU buffer for ACCEL backends — it only *dispatches the op* to the accelerator, never allocating compute tensors in the accel backend's buffer type. So a DMA-backed `get_buffer_type` would go unused; `dma_find` never hits. **A buffer type cannot deliver end-to-end zero-copy here.**
-
-Two viable-but-bigger paths, both deemed not worth it now (we're at 97% prefill / 109% decode):
-- **GPU device type** (instead of ACCEL): ggml-sched would allocate ork-op `dst` in ork's buffer → *output* zero-copy could fire, but *inputs* (CPU-op outputs) get **cross-backend-copied** into ork's buffer by ggml (the same memcpy, just moved), and GPU type changes offload heuristics — risks pulling decode (M=1) onto the NPU and destabilizing the validated `-t 4` config. High risk, ~½ the win.
-- **Patch llama.cpp's compute buffer to be DMA-backed** — invasive, fragile across llama.cpp versions.
-
-**Verdict:** the ork-driver zero-copy *capability* (input+output, both validated) ships and is ready; realizing it end-to-end is gated on a device-type/scheduler change that isn't justified at parity. Deferred.
+**Verdict:** zero-copy is **conclusively closed** for this integration — not "deferred, might help" but *implemented and measured at ~0 gain*. The input half (the bigger one) is unreachable without a GPU device type (which would cross-backend-copy inputs anyway + risk the decode path), and the output half saves too little to matter. The validated matmul-level capability (`ork_dma_alloc`, input+output zero-copy correct) ships in `main`; the integration buffer type lives on `feature/zerocopy-buft` as the documented dead-end. **The open stack stays at prefill 178 (97%) / decode 12.8 (109%) — parity, and there is no remaining lever worth pulling.**
 
 ### 2026-06-13 — ✅ Output zero-copy FIXED — it was DMA cache coherency, not an address register
 **Commit:** `3fad74a` · validated vs the CPU reference (`examples/quant`)
