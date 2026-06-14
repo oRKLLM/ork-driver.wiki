@@ -8,6 +8,21 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-13 — ✅ Per-channel int4 (single submit) — kills the grouped explosion, but int4 still can't beat int8
+**Tool:** `tools/int4_bench.c` (RK3588, warm, governors pinned)
+
+[Tier 4b](Optimization-Roadmap#tier-4): does **per-channel** int4 (one scale/output channel → `ork_mm_run_i4`, a full-K **single** submit like int8) kill the grouped path's `K/G`-submit explosion and reach int8 speed? Timed per-channel int4 vs grouped (G=128) vs int8 on the same shapes.
+
+| M,K,N | pc-i4 ms | grp-i4 ms | i8 ms | i4/i8 | grp/pc-i4 |
+|---|---|---|---|---|---|
+| 512,2048,512 | 23.16 | 181.10 | 1.74 | **13.3×** | 7.8× |
+| 128,2048,512 | 6.83 | 47.14 | 0.45 | 15.1× | 6.9× |
+| 1,2048,512 (decode) | 0.148 | 0.489 | 0.072 | **2.05×** | 3.3× |
+
+**Per-channel beats grouped 7–8×** ✅ — but int4 is **still 2–13× slower than int8**, for two independent reasons: **(1)** pc-i4 scales *linearly* with M (~0.05 ms/row) — it does **one submit per row** (the captured int4 regcmd is M=1; int8's multi-row M-scheduler regs are unset); **(2)** even at M=1/one-submit, int4 is **2× int8** (the int4 `ceil(K/128)` K-pass + int16 accumulate). So porting the M-scheduler would only get int4 to ~2× int8 — never parity, because the NPU is *submit-bound* (int4's half-size weights buy nothing) and int4's per-submit cost is intrinsically higher.
+
+**Verdict:** **there is no int4 path that beats int8 speed on this NPU.** int4's only value is memory footprint, which forks into: *int4-stored / int8-computed* (smaller download, free, = int8 speed+accuracy) or the *full int4 matmul* (fit a bigger model in NPU RAM, ~days of regcmd RE + Hadamard, ~2× int8). Full writeup → **[Per-channel int4 submit](Exp-2026-06-13-Int4-PerChannel-Submit)**.
+
 ### 2026-06-13 — ✅ Hadamard rotation for int4 (W4A4) — mechanism confirmed; perplexity is the real test
 **Tools:** `hadamard_int4.c` (synthetic) + `hadamard_real.c` (real GGUF Q4_K weights) · CPU math, no NPU
 
