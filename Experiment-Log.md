@@ -8,6 +8,25 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-16 — ✅ Perplexity Validation of Hadamard Rotation on Int4 (W4A4)
+**Tools:** `examples/perplexity_i4.c` (RK3588, 32 tokens, stories15M.bin)
+
+[Rank 2](reinvestigation_targets.md) of the reinvestigation list: Does the Hadamard rotation proven in pure-CPU diagnostics (Tier 4a) actually improve perplexity when routed through the NPU's physical W4A4 int4 math?
+
+Built a standalone `perplexity_i4.c` to evaluate the Karpathy 15M model natively. It pads the `dim=288` dimension to `dim=512` to satisfy the power-of-2 requirement for Fast Walsh-Hadamard Transform (FWHT), quantizes to int4, and runs autoregressive generation, comparing the NPU's probability outputs against the pure-CPU FP32 ground truth token.
+
+| Configuration (stories15M.bin, 32 tokens) | Total Perplexity Ratio |
+|---|---|
+| Baseline W4A4 (No Hadamard) | 1.6926 |
+| **W4A4 + Hadamard Rotation** | **1.4630** |
+
+*Note: 1.00 is a perfect match with the FP32 unquantized probabilities.*
+
+**Implementation Architecture (Option 2):** 
+Instead of embedding the FWHT math inside the low-level `ork_mm_pack_i4` and `ork_mm_run_i4` driver calls (which would hide massive memory padding bloat and silently block the NPU submit threads on heavy CPU matrix math), we exposed `void ork_fwht_norm(float* v, int n)` as a public API utility. 
+
+**Verdict:** ✅ The Hadamard rotation successfully stabilizes W4A4 probability retention natively on the NPU, particularly saving outlier steps (e.g. at step 23, the baseline W4A4 probability for the correct token was 0.18; Hadamard restored it to 0.99). Exposing it as an independent API utility preserves `ork-driver`'s philosophy as a raw, asynchronous submitter while enabling the higher-level framework (`ggml-ork`) to fuse the operation into its own compute graph (e.g., merging it with RMSNorm) or apply it offline during GGUF conversion.
+
 ### 2026-06-16 — ✅ Multi-Task PC-Chaining for native int4 — M=1 hardware wall bypassed
 **Tool:** `ork_mm_run_chain_i4` API (RK3588)
 
