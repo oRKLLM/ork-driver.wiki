@@ -387,3 +387,17 @@ Two register/template corrections (all-ones had masked them):
 **Nested-tiling (K>32 AND N>16) — RESOLVED ✅:** it was a weights **layout** bug, not the node/IOMMU issue first hypothesized (that wrong guess came from comparing only the first 16 buffer words — they matched; a *full* 4 KB byte-compare showed the tile-1 region diverging). The correct weights layout is **`[Ntile][Ktile][16][32]`**: N tiles by 16, K tiles by 32, transposed within a tile (`buf[nt*KT*16*32 + kt*16*32 + nl*32 + kk] = B[kt*32+kk][nt*16+nl]`). This reduces to the earlier layouts when NT=1 or KT=1 — which is exactly why single-K-tile and single-N-tile both worked and only the doubly-tiled case broke. Feature stays flat `[M][K]`. **M2.2 is now complete: from-scratch fp16 GEMM synthesis correct for arbitrary M/K/N (validated vs CPU through 32×512×128).**
 
 **Tooling:** `rknpu_synth.c` (synth+validate), `layout_probe*.c` (operand-layout derivation via librknnrt + dump shim).
+
+## Future Investigations
+
+### Fuzzing for the Undocumented int4 Multi-M Scheduler
+**The Goal:** Discover the undocumented register(s) that enable the NPU to natively process multiple rows ($M>1$) in a single hardware int4 pass, bypassing the need for PC-chaining or separate ioctls.
+
+**The Method:**
+1. **The Scaffold:** Use `tools/i4_multim_probe.c` as the base. It computes an exact bit-for-bit CPU reference for an $M=4$ int4 matmul and sweeps the NPU output buffer to detect if rows 1-3 were computed.
+2. **The Target:** The regcmd uses 16-bit register addresses. Sweep the "empty" spaces in the `0x1000` (MAC core config/precision) and `0x4000` (Output DMA/features) blocks of the captured int4 regcmd payload.
+3. **The Execution Loop:**
+   - For each candidate register address, inject the target M-count value (e.g., $M-1 = 3$).
+   - Submit the mutated regcmd via `DRM_IOCTL_RKNPU_SUBMIT`.
+   - Check the output buffer. If rows 1-3 suddenly contain computed data (even if placed at the wrong stride or memory layout), the undocumented row-count register has been found.
+4. **Layout Resolution:** Once the hardware computes all rows, brute-force the memory stride registers (the int4 equivalent of `0x4058`/`0x405c`) by sweeping candidate stride values until the output layout perfectly matches the CPU reference.
