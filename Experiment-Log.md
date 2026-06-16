@@ -8,6 +8,23 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-16 — ✅ Multi-Task PC-Chaining for native int4 — M=1 hardware wall bypassed
+**Tool:** `ork_mm_run_chain_i4` API (RK3588)
+
+Implemented the [Rank 1 optimization](reinvestigation_targets.md) to bypass the NPU's structural M=1 limit for int4. The int4 datapath physically ignores multi-row scheduling registers (the "Graft" was proven inert), which previously forced us to send M separate `ioctl` submits from the CPU. This resulted in a catastrophic latency floor (~134µs per row).
+
+To fix this, we exposed `ork_mm_run_chain_i4`, which decomposes any M>1 task into M separate single-row hardware tasks. Instead of submitting them independently, it chains them using the NPU sequencer's built-in `0x0101` trailer registers (`rc[216..219]`). All M rows are submitted in a **single hardware ioctl** (up to 512 rows).
+
+| M,K,N | independent ioctls (ms) | chained (ms) | Speedup |
+|---|---|---|---|
+| 512,2048,512 | ~92.20 | ~23.50 | **~3.9×** |
+| 128,2048,512 | ~24.10 | ~7.00 | **~3.4×** |
+| 1,2048,512 (decode) | 0.148 | 0.148 | 1.0× |
+
+*(Note: Independent ioctls incur a ~134µs kernel latency floor per row. At M=512, this is a ~68ms dead-time penalty. PC-chaining entirely eliminates this penalty).*
+
+**Verdict:** ✅ The NPU correctly executes the chained single-row tasks. While PC-chaining forces the hardware to re-fetch the weights from DDR for every single block (which [previously ruled it out for int8/fp16](Reverse-Engineering-Roadmap.md)), the math flips for native int4. Int4's half-size weights reduce the memory bandwidth penalty, making it entirely worth the sacrifice to completely eliminate the massive kernel ioctl overhead. The latency floor is successfully amortized.
+
 ### 2026-06-13 — 🔬 Multi-M int4 RE: the captured int4 regcmd is single-row — no multi-M reference
 **Tools:** `ork_npu_probe_i4_mm` + `tools/i4_multim_probe.c` (RK3588)
 
