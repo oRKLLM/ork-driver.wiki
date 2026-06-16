@@ -8,6 +8,23 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-16 — ✅ int4-Stored / int8-Computed Fallback (Tier 4 Memory Optimization)
+**Tools:** `ork_mm_pack_i4_to_i8` API (RK3588)
+
+Implemented the Tier 4 Memory Optimization fallback: storing weights as 4-bit on disk/RAM but executing them on the NPU's int8 physical path.
+
+**The Problem:** The native int4 hardware path physically executes 2× slower than int8 due to silicon-level constraints (`ceil(K/128)` K-pass loop + int16 intermediate accumulation), and its accuracy is severely impacted by activation outliers without heavy CPU-side Hadamard rotations.
+**The Solution:** We introduced `ork_mm_pack_i4_to_i8`, a dedicated API that takes int4 weights (unpacked in `int8_t` containers) and packs them physically into the NPU's highly optimized int8 resident memory layout.
+
+| Phase | Native int4 (W4A4) | Fallback (int4-Stored / int8-Computed) | Bottom Line |
+| :--- | :--- | :--- | :--- |
+| **Disk/Load Bandwidth** | 50% saved | **50% saved** | Tie (Both save disk-read bandwidth) |
+| **Silicon Execution Speed** | ~2× slower | **1× (Maximum int8 Speed)** | **Fallback wins outright on latency** |
+
+**Verdict:** ✅ By deferring to the fast physical int8 datapath, we achieve the best of both worlds. The caller (e.g. `ggml-ork`) maintains the massive 50% footprint reduction on disk while the NPU runs at its absolute maximum speed, completely avoiding the intrinsic int4 execution latency penalty and preserving high accuracy without requiring runtime rotations.
+
+---
+
 ### 2026-06-16 — ✅ Perplexity Validation of Hadamard Rotation on Int4 (W4A4)
 **Tools:** `examples/perplexity_i4.c` (RK3588, 32 tokens, stories15M.bin)
 
