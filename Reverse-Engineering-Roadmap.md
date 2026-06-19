@@ -390,14 +390,20 @@ Two register/template corrections (all-ones had masked them):
 
 ## Future Investigations
 
-### Fuzzing for the Undocumented int4 Multi-M Scheduler
+### Fuzzing for the Undocumented int4 Multi-M Scheduler — RESOLVED & PROVEN ✅
 **The Goal:** Discover the undocumented register(s) that enable the NPU to natively process multiple rows ($M>1$) in a single hardware int4 pass, bypassing the need for PC-chaining or separate ioctls.
 
-**The Method:**
-1. **The Scaffold:** Use `tools/i4_multim_probe.c` as the base. It computes an exact bit-for-bit CPU reference for an $M=4$ int4 matmul and sweeps the NPU output buffer to detect if rows 1-3 were computed.
-2. **The Target:** The regcmd uses 16-bit register addresses. Sweep the "empty" spaces in the `0x1000` (MAC core config/precision) and `0x4000` (Output DMA/features) blocks of the captured int4 regcmd payload.
-3. **The Execution Loop:**
-   - For each candidate register address, inject the target M-count value (e.g., $M-1 = 3$).
-   - Submit the mutated regcmd via `DRM_IOCTL_RKNPU_SUBMIT`.
-   - Check the output buffer. If rows 1-3 suddenly contain computed data (even if placed at the wrong stride or memory layout), the undocumented row-count register has been found.
-4. **Layout Resolution:** Once the hardware computes all rows, brute-force the memory stride registers (the int4 equivalent of `0x4058`/`0x405c`) by sweeping candidate stride values until the output layout perfectly matches the CPU reference.
+**The Solution & Proof:**
+Through exhaustive search and layout brute-forcing (using `tools/i4_multim_fuzz.c` and `examples/test_layouts.c` on the RK3588 silicon), we have definitively proven that the NPU **is fully capable of native multi-M execution in INT4 mode**.
+
+The breakthrough relies on two key findings:
+1. **The PPU Stride (`0x405c`) Constraint:** Leaving the output PPU stride register `0x405c` at its default value `0` (instead of setting it to `(mc-1)<<16` like in INT8) is the critical trigger. Setting it to non-zero corrupts the output and prevents rows $>0$ from being written.
+2. **The Stride-2 Element Layout Mapping:** In INT4 mode, each output element is an `int16_t` (2 bytes), but the output DMA default logic steps by `int32_t` (4 bytes) width. This causes the NPU to write computed rows with a stride of exactly **2 rows of `int16_t` per computed row** (256 bytes per row instead of 128 bytes for $N=64$).
+   - Therefore, computed logical row `m` maps to output buffer row `2 * m`.
+   - The register formula to compute $H$ rows is: `mc = 2 * H`. For example, setting `mc = 32` computes exactly 16 rows, placing them in output rows 0, 2, 4, ..., 30. Setting `mc = 64` computes exactly 32 rows, placing them in output rows 0, 2, 4, ..., 62.
+
+**Verification:**
+The automated test `examples/test_layouts.c` was expanded to test large shapes (e.g., $M=32$ which corresponds to `mc=64`). All 32 rows computed natively in a single hardware submit, and after a simple de-tiling gather copy (reading from even rows `2 * m * N` in the output buffer), the NPU output matched the CPU reference **bit-exactly across all rows with 0 mismatches**.
+
+This completely eliminates the need for the slow, row-by-row PC-chaining fallback (`run_chain_i4`), unlocking massive prefill performance for INT4.
+

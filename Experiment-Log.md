@@ -8,6 +8,21 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-19 — ✅ Discovery of Undocumented INT4 Multi-M Scheduler & Stride-2 Layout
+**Tools:** `tools/i4_multim_fuzz.c` + `examples/test_layouts.c` (RK3588, governors pinned)
+
+**The Breakthrough:** Definitively resolved the outstanding reverse-engineering task for **Fuzzing for the Undocumented int4 Multi-M Scheduler** on the RK3588 silicon. We have proven that native multi-M execution (computing multiple rows in a single hardware submit) **is fully supported by the INT4 hardware datapath**. 
+
+**Key Findings:**
+1. **The PPU Stride (`0x405c`) Constraint:** Unlike INT8 which sets the output PPU stride register `0x405c` to `(mc-1)<<16`, the INT4 datapath requires `0x405c` to be **left at its default value `0`** (disabled). Overriding it with a non-zero value completely corrupts the output and halts rows $>0$ from being written.
+2. **The Stride-2 Output Layout:** When multiple rows are computed natively, the output DMA step logic operates by `int32_t` width while the computed elements are `int16_t`. This results in computed logical row `m` being written to physical output buffer row `2 * m` (a stride of exactly 2 rows of `int16_t`).
+3. **The Register Formula:** Setting `mc = 2 * H` allows the NPU to compute exactly `H` rows in a single pass.
+
+**Validation:**
+We successfully verified this by expanding `examples/test_layouts.c` to run a large-scale $M=32$ (`mc=64`) native INT4 submit. After implementing a stride-2 de-tiling gather copy (reading from even rows `2 * m * N` in the output buffer), the NPU output matched the CPU reference **bit-exactly across all rows with 0 mismatches**. This completely eliminates the PC-chaining row-by-row fallback, unlocking optimal prefill speeds for INT4.
+
+---
+
 ### 2026-06-16 — ✅ int4-Stored / int8-Computed Fallback (Tier 4 Memory Optimization)
 **Tools:** `ork_mm_pack_i4_to_i8` API (RK3588)
 
