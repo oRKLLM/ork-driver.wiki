@@ -29,6 +29,7 @@ and why the driver is shaped this way*.
 - **[Heterogeneous Serving & Scheduling](Heterogeneous-Serving-and-Scheduling)** — design for
   splitting prefill/decode across NPU/GPU/CPU and multiplexing workloads (mechanism vs policy).
 - **[Recording Investigation Notes](Recording-Investigation-Notes)** — how to add findings here.
+- **[Robustness & Defensive Guards](Robustness-and-Defensive-Guards)** — userspace protection layers (memory overlap, register sanitization) to prevent IOMMU page faults and hardware wedges.
 
 ## Status
 
