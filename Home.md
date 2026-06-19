@@ -1,9 +1,24 @@
 # ork-driver Wiki
 
 Reverse-engineering record and research notes for **[ork-driver](https://github.com/oRKLLM/ork-driver)**
-— the clean-room userspace regcmd matmul library for the Rockchip NPU. The repo documents *how
-the code works* (README, `docs/`); this wiki documents *what we discovered about the hardware
-and why the driver is shaped this way*.
+— the clean-room userspace `regcmd` matmul library for the Rockchip NPU. The main repository documents *how the code works* (README, `docs/`); this wiki documents *what we discovered about the hardware and why the driver is shaped this way*.
+
+## Project Summary
+
+The **ork-driver** project is an open-source, clean-room userspace implementation of a `regcmd` (register-command) matrix multiplication engine for the Rockchip NPU. By bypassing the proprietary, closed-source Rockchip runtime stack (`librknnrt` and `librkllmrt`), **ork-driver** provides deep hardware-level control, enabling highly-optimized execution directly on the NPU's custom compute cores.
+
+### Technical Architecture & Achievements
+* **Direct Userspace Control**: Avoids runtime overhead by compiling, preparing, and submitting raw register-command (`regcmd`) packets to the NPU's kernel driver.
+* **Accuracy Alignment**: Verified end-to-end on real transformer architectures (e.g., Llama-2 `stories15M` loaded from FP16 weights), achieving near-perfect agreement with a worst-case logits discrepancy of $|Δ| \le 0.01$ compared to a pure CPU FP16 reference.
+* **Quantization & Scheduling**: Features native multi-core execution scheduling, unified rolling ccache support for builds, and highly optimized weight-packing algorithms for `INT4` and `INT8` quantization.
+* **Heterogeneous Hybrid Execution**: Prefills large batch matrices on NPU cores and dynamically delegates single-token decodes to CPU NEON cores, maximizing performance across distinct computation phases.
+
+### Landmark Insights & Key Fixes
+* **Weight-Residency Decode Bypass Bug**: Resolved a critical performance bottleneck where Turn 2+ cached resident weights bypassed the $M \ge \text{min\_m}$ gate, routing single-token decode ($M=1$) to the NPU. This triggered severe submission overhead (~$365\,\mu\text{s}$ floor per submit) and plummeted speeds to $0.5\text{--}1$ tok/s. Restoring strict $M \ge \text{min\_m}$ CPU NEON routing keeps decodes on CPU (fast, $15+$ tok/s).
+  > [!TIP]
+  > You can read the detailed milestone-by-milestone analysis of this fix in the [Reverse-Engineering Roadmap (Bug #4)](Reverse-Engineering-Roadmap#weight-residency-bug).
+
+---
 
 ## Pages
 
