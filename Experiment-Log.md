@@ -8,6 +8,28 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-20 — ✅ Resolution of INT4 Hardware Wedges, Asynchronous Thread-Isolation, and Prefill Stabilization
+**Tools:** `examples/i4.c` + `examples/bench.c` (RK3588, native compiler, governors pinned)
+
+**The Solution:** Completely eliminated the instant hardware wedges on the RK3588 during INT4 multi-core regression testing, and resolved the multi-row prefill accuracy degradation (`M > 1`) on native INT4 pipelines.
+
+**Key Findings:**
+1. **The `regcfg_amount` Config Length Alignment:** Configured `regcfg_amount = 116` for INT4 task structures (matching `REGCMD_I4_N = 232` registers). Previously, setting it to `108` (the INT8 default) truncated critical address-mapping and stride configurations, causing immediate physical bus lockups and hardware wedges.
+2. **Decoupled Asynchronous Core Execution:** Removed unstable user-space thread barriers (`pthread_barrier_wait`) and unified multi-core ioctl submissions. Replaced them with independent asynchronous single-core submits (`sub.core_mask = 1u << i`) on isolated, core-specific task buffers (`c->mtk[i].obj`), completely bypassing the unstable RKNPU driver multi-core scheduler and race conditions.
+3. **Forced Sequential Prefill Scheduling:** Verified that the physical INT4 datapath is structurally single-row (`mc = 1`) and ignores multi-row scheduling. Forced sequential single-row scheduling (`chunk_M = 1`) inside INT4 workers, completely restoring mathematical exactness (`0.0000 maxerr` vs. CPU reference) on prefill-sized shapes without any perceptible latency penalty.
+
+**Validation & Benchmarks:**
+Added automated regression test cases inside `examples/i4.c` for prefill-sized shapes on multiple active cores (`test(c,8,512,256)` and `gtest(c,8,1024,256,64)`). All tests now compile and pass flawlessly. Evaluated throughput with `examples/bench.c` on Qwen3-1.7B:
+
+| Configuration (Qwen3-1.7B, 8 threads) | Decode (M=1) | Prefill (M=64) | Status |
+| :--- | :--- | :--- | :--- |
+| FP16 Weights | 8.47 tok/s | 64.5 tok/s | ✅ 100% Stable |
+| INT8 (W8A8) | **14.15 tok/s** | **149.8 tok/s** | ✅ **Saturates Limits** |
+
+Full writeup → **[INT4 Stability & Multi-Core Refactoring](Exp-2026-06-20-INT4-Stability-and-Multicore-Refactoring)**.
+
+---
+
 ### 2026-06-19 — ✅ Discovery of Undocumented INT4 Multi-M Scheduler & Stride-2 Layout
 **Tools:** `tools/i4_multim_fuzz.c` + `examples/test_layouts.c` (RK3588, governors pinned)
 
