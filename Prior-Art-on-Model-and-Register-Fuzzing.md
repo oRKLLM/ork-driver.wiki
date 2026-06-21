@@ -6,7 +6,18 @@ This document surveys the state-of-the-art prior art across three distinct abstr
 
 ---
 
-## 1. Prior Art at Three Abstraction Levels
+## 1. Core Motivation & Objectives
+
+Reverse-engineering proprietary NPU hardware is not just a quest for technical documentation; it is driven by critical performance bottlenecks and architectural limitations of closed-source vendor solutions. Our primary motivations for performing structure-aware fuzzing on the RKNPU2 / RK3588 platform include:
+
+*   **Closing the Prefill Performance Gap:** Currently, the closed-source `librkllmrt` and `librknnrt` runtimes prefill models significantly faster than our open-source implementation. They achieve this through highly optimized, proprietary hardware scheduling that remains undocumented.
+*   **Enabling High-Performance Mixture-of-Experts (MoE):** Edge NPUs enforce static tensor shape compilation, which clashes with the dynamic, sparse routing of MoE models. By fuzzing NPU registers, we aim to uncover the low-level equations required to trigger multi-batch/3D-tensor operations (like a native hardware-accelerated `BatchMatMul`) in a single hardware submission, avoiding slow, fragmented CPU-driven expert dispatches.
+*   **Resolving Memory Roundtrips (Output Zero-Copy):** Currently, input zero-copy is functional, but output zero-copy (`ORK_ZC_OUT=1`) returns corrupted activations. Fuzzing the Post-Processing Unit (PPU) allows us to map the output stride and base address registers (`0x4020` and `0x4024`) under multi-core dispatches, eliminating redundant host-to-device memory copy bottlenecks.
+*   **Achieving a Fully Open, Autonomic NPU Stack:** By replacing closed, proprietary user-space binary blobs with `ork-driver` (a clean-room, C-based userspace library communicating directly over the kernel's DRM interfaces), we guarantee a fully transparent, highly maintainable compiler/runtime path that integrates seamlessly with open ecosystems (such as `llama.cpp` and `ggml-ork`).
+
+---
+
+## 2. Prior Art at Three Abstraction Levels
 
 ### A. Graph-Level Fuzzing (The Logical Topology)
 Compilers for deep learning accelerators are highly sensitive to graph topology. If a computational graph contains disconnected nodes, cycles, or dimension mismatches, the compiler's early verification passes will reject the input before it reaches the optimization and register-lowering stages.
@@ -42,7 +53,7 @@ At the lowest level, the user-space runtime translates the model's graph structu
 
 ---
 
-## 2. Applying the Prior Art to RKNPU2 / RK3588
+## 3. Applying the Prior Art to RKNPU2 / RK3588
 
 Within `ork-driver`, we utilize a hybrid strategy that combines elements from all three tiers to reverse-engineer undocumented features (like **INT4 Multi-M** matrix operations) and optimize memory layouts (like **Output Zero-Copy**).
 
