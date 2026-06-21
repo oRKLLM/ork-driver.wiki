@@ -8,6 +8,23 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-21 — ✅ Exhaustive Register Fuzzing and Hardware Quantization Mapping
+**Tools:** `tools/i4_multim_fuzz.c` + `examples/test_layouts.c` (RK3588, governors pinned)
+
+Conducted an exhaustive userspace register sweep (836 runs, 29 hits) mapping unmapped and inactive register ranges across the CNA, DPU, and PPU blocks.
+
+**Key Findings:**
+1. **The Quantization Engine Formula**: Mapped the exact PPU fixed-point scale-and-shift quantization math done in hardware before committing results to DRAM:
+   $$\text{Output}_{ij} = \left( \text{Accumulator}_{ij} \cdot \text{Multiplier} \gg \text{RightShift} \right) + \text{Bias}$$
+2. **Quantization Control Registers**: Identified bias `0x4080`, integer scale multiplier `0x4084`, and right shift scale `0x4088` (with duplicate/alias `0x301c` in DPU) as the primary tuning knobs.
+3. **Stride & Shape Registers**: Identified CNA `0x1014` (activation row stride) and CNA `0x1028` (logical macro-row bounds) as the registers dictating the multi-batch dimension traversal.
+
+**Verdict:** ✅ Success. The mapped registers enable a direct architectural path to perform 100% hardware-accelerated quantization and dequantization, bypassing CPU loops completely.
+
+Full writeup → **[Exhaustive Register Fuzzing and Quantization Mapping](Exp-2026-06-21-Exhaustive-Register-Fuzzing-and-Quantization-Mapping)**
+
+---
+
 ### 2026-06-21 — ✅ Output Zero-Copy and Strided Tiling for Wide Matrix Multiplications
 **Tools:** `tools/stride_test.c` + `test_matmul` + `quant` (RK3588, governors pinned)
 
