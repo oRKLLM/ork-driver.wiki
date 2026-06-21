@@ -30,6 +30,8 @@ and why the driver is shaped this way*.
   splitting prefill/decode across NPU/GPU/CPU and multiplexing workloads (mechanism vs policy).
 - **[Recording Investigation Notes](Recording-Investigation-Notes)** — how to add findings here.
 - **[Robustness & Defensive Guards](Robustness-and-Defensive-Guards)** — userspace protection layers (memory overlap, register sanitization) to prevent IOMMU page faults and hardware wedges.
+- **[Fuzzing & Dynamic Tracing](Fuzzing-and-Dynamic-Tracing)** — our structural exploration framework: dynamic tracing, memory mappings, and automated differential testing on the NPU silicon.
+- **[Prior Art on Model and Register Fuzzing](Prior-Art-on-Model-and-Register-Fuzzing)** — academic and industry methodologies (such as constraint-guided graph synthesis and structure-aware register sweeps) and how they apply to the RK3588 NPU.
 
 ## Status
 
