@@ -8,6 +8,24 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-21 — ✅ Output Zero-Copy and Strided Tiling for Wide Matrix Multiplications
+**Tools:** `tools/stride_test.c` + `test_matmul` + `quant` (RK3588, governors pinned)
+
+Successfully reverse-engineered the output row-stride configuration in NPU registers `0x403c` and `0x4038`, enabling robust **Output Zero-Copy (`ORK_ZC_OUT=1`)** support on wide matrices with multiple column slices ($S_n > 1$).
+
+**Key Findings:**
+1. **The Row-0 Constraint**: Overriding the Row 0 gap settings in register `0x405c` causes pipeline mismatches in the CNA/DPU engine and wedges the physical NPU (`errno=110`).
+2. **Offset-Stride Output Layout**: The physical NPU writes outputs using a deterministic formula where Row 0 has a gap of exactly the active slice width $N_c$ elements, and all subsequent rows have a pitch of $N_s$ (total stride) elements:
+   $$\text{Row\_m\_start} = \begin{cases} 0 & m = 0 \\ N_c + (m - 1) \times N_s & m \geq 1 \end{cases}$$
+3. **Zero-Allocation In-Place De-Tiling**: To reconstruct a standard contiguous layout for CPU reference buffers from the strided outputs, we perform a back-to-front CPU gather copy (`memmove` looping row $M-1$ down to $1$ and column slices right to left). This avoids overwriting uncopied data and requires exactly zero extra memory allocation.
+
+**Validation:**
+Verified first via a standalone hardware diagnostic probe in `tools/stride_test.c` (`STRIDE TEST PASSED BIT-EXACTLY WITH OFFSET STRIDE!`). Followed up with native compilation and test runs of the complete driver regression suite on the RK3588 target board under active `ORK_ZC_OUT=1`, passing all FP16 and Int8 checks with zero mismatches (`mism=0, maxerr=0.0000 EXACT`).
+
+Full writeup → **[Output Zero-Copy and Strided Tiling](Exp-2026-06-21-Output-Zero-Copy-and-Strided-Tiling)**
+
+---
+
 ### 2026-06-21 — ✅ CPU-side ARM NEON SIMD Optimizations (Dequant, Packing, Accumulation)
 **Tools:** `tools/int4_bench.c` + `make test` (RK3588, governors pinned)
 
