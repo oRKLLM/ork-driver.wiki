@@ -8,6 +8,23 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-21 — ✅ Mixture of Experts (MoE) Sequencer Programming and PC-Chaining Validation
+**Tools:** `tools/chain_probe.c` + `src/npu.c` (RK3588, governors pinned)
+
+Programmed the NPU's internal Program Control (PC) sequencer directly via Block `0x0101` trailer registers (`0x0010` and `0x0014`), bypassing the CPU-to-NPU submission latency floor (~134 µs per submit) and avoiding kernel multi-task limitations.
+
+**Key Findings:**
+1. **Direct Sequencer Jumps**: Programmed register `0x0101:0x0010` (Next PC Pointer) with the next query's DMA address, and register `0x0101:0x0014` with trigger flag `0x0037` to instruct the hardware sequencer to jump natively from query to query in physical memory.
+2. **Halt Signal**: Marked the terminal task by clearing the Next Pointer and writing `0` to register `0x0014` to stop execution and fire a single completion interrupt back to the host CPU.
+3. **Core Binding Constraint**: Chained tasks must be explicitly pinned to a single physical core (`RKNPU_CORE0_MASK`) to avoid cache and execution pipeline desynchronization.
+
+**Verification Benchmark:**
+Executing `chain_probe 8 200` natively on the RK3588 target board yielded an **11.21× speedup**, slashing the average latency of executing an expert matrix multiplication from **464.6 µs down to 41.4 µs**.
+
+Full writeup → **[Mixture of Experts (MoE) Sequencer Programming and PC-Chaining Validation](Exp-2026-06-21-Mixture-of-Experts-PC-Chaining-and-Scheduler-Programming)**
+
+---
+
 ### 2026-06-21 — ✅ Exhaustive Register Fuzzing and Hardware Quantization Mapping
 **Tools:** `tools/i4_multim_fuzz.c` + `examples/test_layouts.c` (RK3588, governors pinned)
 
