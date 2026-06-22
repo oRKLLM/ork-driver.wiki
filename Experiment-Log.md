@@ -8,6 +8,21 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-22 — ✅ INT4 Scheduler Emulation and INT8 State Leakage Regressions
+**Tools:** `examples/i4.c` + `examples/test_matmul.c` + `examples/test_speed.c` (RK3588, governors pinned)
+
+Resolved regressions involving bounds calculation errors during manual `M`-dimension slicing in the INT4 emulated scheduler, and physical context state leakage when switching between disjoint and chained submissions in INT8. 
+
+**Key Findings:**
+1. **Explicit NPU Reset Required:** Context leakage during NPU mode switching causes corrupt results. We instituted a self-healing `RKNPU_ACT_RESET` ioctl intercept when switching to multi-submissions on dirty context handles.
+2. **Strict Metric Gatekeeping:** We augmented the validation suite to strictly catch these artifacts. `test_matmul.c` actively tests disjoint-to-chain leakage, `i4.c` exercises exact manual loop bound allocations, and the new `test_speed.c` enforces absolute speed requirements ($<9000 \mu s$ prefill latency and $\ge 1.4\times$ multi-core scaling) to detect performance regressions immediately.
+
+**Verdict:** ✅ Success. The fixes definitively resolve the regressions while erecting new testing guardrails that mathematically and performance-wise bound future degradation.
+
+Full writeup → **[INT4 Scheduler Emulation and INT8 State Leakage](Exp-2026-06-22-INT4-Scheduler-Emulation-and-INT8-State-Leakage)**
+
+---
+
 ### 2026-06-21 — ✅ Mixture of Experts (MoE) Sequencer Programming and PC-Chaining Validation
 **Tools:** `tools/chain_probe.c` + `src/npu.c` (RK3588, governors pinned)
 
