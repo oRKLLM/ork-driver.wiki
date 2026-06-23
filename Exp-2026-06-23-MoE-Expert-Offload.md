@@ -28,10 +28,25 @@ Disabling repack globally (`GGML_NO_REPACK=1`) **backfired**: broke the working 
 ioctl failures, decode → 0.77 t/s), experts still didn't route. Repack is load-bearing; the fix must
 be **surgical** (exclude only the expert weights from repack).
 
-## Surgical fix (current work)
-Make the repack buffer type **not claim the MoE expert (3D / `MUL_MAT_ID`) weights**, so only those
-fall back to the standard host buffer (attn repack untouched) → ork claims experts via
-`supports_buft(host) && supports_op(MUL_MAT_ID)`.
+## Surgical fix — DONE; experts now run on NPU, but hit the IOMMU wall
+The full routing chain was solved:
+1. **Repack exclusion** (the fix): gate the `MUL_MAT_ID` branch of repack.cpp's buft `supports_op`
+   behind `!getenv("ORK_NO_EXPERT_REPACK")`. With `ORK_NO_EXPERT_REPACK=1` experts land in the
+   standard host buffer → ork claims them. (Global `GGML_NO_REPACK` was wrong — broke attn.)
+2. `supports_op` must accept `MUL_MAT_ID` for **all n_tokens** — the graph split is planned with a
+   worst-case multi-token batch; the decode-only gate left experts on CPU. Handler loops over tokens.
+3. Handler uses **per-expert `ork_mm_run_i8`** (not `run_chain_i8`): `pack_i8` splits K at 1024, so
+   K=2048 gate/up experts are 2-slice (`Sk=2`), which the chain path rejects; `run_i8` handles K-split.
+
+**Result:** `mul_mat_id_i8` fires (345×) — experts genuinely run on the NPU. **But decode fails on NPU
+IOMMU exhaustion:** the handler keeps every touched expert packed NPU-resident in `wcache`; at
+**~2067 resident packed weights** `bcreate` returns `CREATE: Bad address` → decode `res=-3` + soft-resets.
+~18k expert weights, no eviction → all-resident doesn't scale.
+
+## ⛔ Current blocker: packed-expert cache needs eviction under the IOMMU budget
+Next: an **LRU eviction** for the packed-expert `wcache` bounded by the NPU IOMMU budget (evict +
+re-pack least-recent), or pack-per-use + free (slower). Until then, MoE expert offload can't complete
+a full decode. All changes are env-gated/inert by default (board default = ~6.3 t/s baseline).
 
 ## TODO — Prefill MoE offload (the bigger win)
 The decode handler is `n_tokens==1` only; **prefill (`MUL_MAT_ID` with `n_tokens>1`) still falls to CPU.**
