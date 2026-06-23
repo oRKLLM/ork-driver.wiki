@@ -48,6 +48,7 @@ later copy, so first-match-only leaves a stale value (only shows up on multi-M-t
 | `0x4020` (1001) | output (C) IOVA | dma |
 | `0x4034 / 0x405c` (1001), `0x3014` (0801) | output M dims | `M-1`, `(M-1)<<16` |
 | `0x403c / 0x4058 / 0x4038` (1001), `0x3018` (0801) | output N dims | `N-1`, `(N/4)-1` |
+| `0x000d / 0x000f` (1001), `0x00810000` | **CORE_CTRL (execution start)** | `0x000d` (start), `0x000f` (start and **WAIT** for MAC array to finish) |
 | `0x0101:0x10` (0101) | PC-chain: next regcmd addr | dma / 0 to end |
 | `0x0101:0x14` (0101) | PC-chain amount | `0x37` (non-last) / `0` (last) |
 
@@ -132,8 +133,8 @@ random data.
 
 ## Dead-ends (don't re-walk these)
 
-- **Multi-task per submit without a PC-chain** → timeout. The kernel task list alone doesn't
-  advance the sequencer; each regcmd must set `0x0101:0x10` to the next regcmd addr.
+- **Kernel driver task batching (`task_number > 1`)** → `-EINVAL` or timeout. The upstream driver's `subcore_task` array management and IRQ masks are broken for multi-task queueing.
+- **Hardware Chaining via `PC_DATA_ADDR`** → Stack corruption or race conditions. Jumping between completely separate blocks of `108` pairs without pausing the parser causes the MAC array to get out of sync. **Solution:** Concatenate all tasks into a *single* `regcmd` array and write `CORE_CTRL = 0x000f` between tasks. This starts the MAC array *and* instructs the parser to wait for completion before proceeding, achieving zero-overhead chaining as a single `task_number = 1` job.
 - **Cross-submit accumulation via the `0x2000` bit** → wrong (yields last-slice-only). The
   on-chip accumulator resets between submits; accumulation only works within one chained submit.
 - **"PC_DATA accumulation buffer" theory** → disproved. A full regcmd diff of librknnrt's two

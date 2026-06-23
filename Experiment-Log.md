@@ -523,3 +523,4 @@ Pack+quantize each weight once, keyed by host pointer, NPU-resident. Standardize
 | librkllmrt (closed ref) | 183.9 | 11.71 |
 
 *rkllm comparison:* librkllmrt packs weights once at model-load (resident for the session) — the same strategy this experiment introduced; it never re-packs per matmul.
+- [[Exp 2026-06-23 Hardware Chaining Zero Overhead|Exp-2026-06-23-Hardware-Chaining-Zero-Overhead]]: Zero-overhead pure hardware chaining bypassing kernel driver queueing via `CORE_CTRL=0x000f` and regcmd concatenation.
