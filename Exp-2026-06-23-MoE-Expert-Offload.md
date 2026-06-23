@@ -43,10 +43,19 @@ IOMMU exhaustion:** the handler keeps every touched expert packed NPU-resident i
 **~2067 resident packed weights** `bcreate` returns `CREATE: Bad address` → decode `res=-3` + soft-resets.
 ~18k expert weights, no eviction → all-resident doesn't scale.
 
-## ⛔ Current blocker: packed-expert cache needs eviction under the IOMMU budget
-Next: an **LRU eviction** for the packed-expert `wcache` bounded by the NPU IOMMU budget (evict +
-re-pack least-recent), or pack-per-use + free (slower). Until then, MoE expert offload can't complete
-a full decode. All changes are env-gated/inert by default (board default = ~6.3 t/s baseline).
+## ⛔ Current blocker: NPU IOMMU memory management for experts
+Keeping all touched experts resident exhausts the IOMMU (~2067 packed weights → `CREATE: Bad address`).
+**LRU eviction (free + re-pack) was tried and made it WORSE** — cap=1024 PACK-failed at wcache=1064
+(vs 2067 with no eviction): `ork_w_free`+re-pack **fragments the IOMMU** (freed slots aren't reused),
+so it exhausts sooner; smaller caps churn more = worse.
+
+**Proper fix:** a **fixed, pre-allocated pool of reusable expert-weight DMA buffers** — allocate a
+budgeted count once and **repack in place** round-robin (zero free/realloc → no fragmentation). Needs a
+new ork-driver API (e.g. `ork_mm_repack_i8(ork_w*, K, N, B)` that overwrites an existing packed weight's
+buffer instead of `bcreate`-ing a new one). Substantial ork-driver work — the next task.
+
+**Status:** experts genuinely run on NPU (`mul_mat_id_i8` 339×); blocked on the IOMMU buffer pool. All
+changes env-gated/inert by default (board default = ~6.3 t/s baseline). WIP at `~/ggml-ork.moe-wip.cpp`.
 
 ## TODO — Prefill MoE offload (the bigger win)
 The decode handler is `n_tokens==1` only; **prefill (`MUL_MAT_ID` with `n_tokens>1`) still falls to CPU.**
