@@ -43,7 +43,26 @@ IOMMU exhaustion:** the handler keeps every touched expert packed NPU-resident i
 **~2067 resident packed weights** `bcreate` returns `CREATE: Bad address` → decode `res=-3` + soft-resets.
 ~18k expert weights, no eviction → all-resident doesn't scale.
 
-## ⛔ Current blocker: NPU IOMMU memory management for experts
+## ✅ Pool fix works (IOMMU solved) — but ❌ decode offload is a net LOSS
+Added `ork_mm_repack_i8` (ork-driver `main`, commit `ork_mm_repack_i8 …`) — re-tiles int8 into an
+existing `ork_w`'s DMA (no alloc/free). The handler now uses a **fixed per-shape pool** (`ORK_MOE_CACHE`
+slots/shape, default 384) reused round-robin via repack-in-place. Result: `mul_mat_id_i8` fires 1936×,
+**PACK FAIL 0, decode-fail 0** — the IOMMU exhaustion is GONE; MoE experts run on the NPU correctly.
+
+**BUT decode speed = `tg4 = 0.11 t/s`** vs the **6.3 t/s CPU baseline** — ~60× slower. Cause: per-expert
+`run_i8` is ~1152 submits/token (8 experts × 3 projs × 48 layers; the submit floor dominates) + repack
+churn for cold experts. **Conclusion: MoE expert offload to the NPU is a net LOSS for DECODE** (which is
+bandwidth-bound regardless) — confirming the design intent that decode belongs on CPU. The infra
+(routing, repack, pool) is built and correct; it just shouldn't drive decode.
+
+## Where the value actually is: PREFILL (group-by-expert) — see TODO above
+Per-expert decode offload can't win (submit overhead). The win needs **prefill** (M>1 amortizes the
+submit floor across the batch) with the **group-tokens-by-expert** path (one `M=n_tok` matmul per
+expert, not per-token chaining). The `mul_mat_id_i8` handler + pool + `ork_mm_repack_i8` are the
+groundwork; the prefill grouping is the next real task. For now experts default to CPU
+(`ORK_NO_EXPERT_REPACK` off), which is correct and faster for decode.
+
+## Original blocker (now resolved by the pool): NPU IOMMU memory management for experts
 Keeping all touched experts resident exhausts the IOMMU (~2067 packed weights → `CREATE: Bad address`).
 **LRU eviction (free + re-pack) was tried and made it WORSE** — cap=1024 PACK-failed at wcache=1064
 (vs 2067 with no eviction): `ork_w_free`+re-pack **fragments the IOMMU** (freed slots aren't reused),
