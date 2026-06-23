@@ -532,4 +532,5 @@ Pack+quantize each weight once, keyed by host pointer, NPU-resident. Standardize
 | librkllmrt (closed ref) | 183.9 | 11.71 |
 
 *rkllm comparison:* librkllmrt packs weights once at model-load (resident for the session) — the same strategy this experiment introduced; it never re-packs per matmul.
-- [[Exp 2026-06-23 Hardware Chaining Zero Overhead|Exp-2026-06-23-Hardware-Chaining-Zero-Overhead]]: Zero-overhead pure hardware chaining bypassing kernel driver queueing via `CORE_CTRL=0x000f` and regcmd concatenation.
+- [[Exp 2026-06-23 Hardware Chaining Zero Overhead|Exp-2026-06-23-Hardware-Chaining-Zero-Overhead]]: Zero-overhead pure hardware chaining bypassing kernel driver queueing via `CORE_CTRL=0x000f` and regcmd concatenation. ⚠️ **Superseded — not reproducible in integration; see Resolution below.**
+- [[Exp 2026-06-23 Chaining Resolution|Exp-2026-06-23-Chaining-Resolution]]: ✅ run_chain_i4/i8 fixed by mirroring the validated `i4_mcworker` PC-chaining recipe (per-task entries, `task_number=S`, `timeout=60000`, warmup). Different-weight S=4 verifies; full `make test` green. Corrects the concatenation "breakthrough" (it timed out in `run_chain_i8`). Includes the kernel `rknpu_job_subcore_commit_pc` mechanism + RK3588 PC constants.
