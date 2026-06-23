@@ -1,7 +1,7 @@
 # MoE Expert Offload to NPU (GGML_OP_MUL_MAT_ID) — Qwen3-35B-A3B
 
 **Date:** 2026-06-23
-**Status:** 🚧 In progress — decode handler built; blocked on the CPU-repack buffer; surgical fix underway.
+**Status:** ✅ Closed — handler built & routing solved; offload measured a NET LOSS for **both decode and prefill** (submit floor is per-expert, ~80× slower). Experts stay on CPU (board default). See verdict below.
 **Model:** `Qwen3.6-35B-A3B` (Q4_K_XL GGUF, ~21GB) on RK3588. Baseline MoE decode ~**6.3 t/s**.
 
 ## Problem
@@ -55,12 +55,38 @@ churn for cold experts. **Conclusion: MoE expert offload to the NPU is a net LOS
 bandwidth-bound regardless) — confirming the design intent that decode belongs on CPU. The infra
 (routing, repack, pool) is built and correct; it just shouldn't drive decode.
 
-## Where the value actually is: PREFILL (group-by-expert) — see TODO above
-Per-expert decode offload can't win (submit overhead). The win needs **prefill** (M>1 amortizes the
-submit floor across the batch) with the **group-tokens-by-expert** path (one `M=n_tok` matmul per
-expert, not per-token chaining). The `mul_mat_id_i8` handler + pool + `ork_mm_repack_i8` are the
-groundwork; the prefill grouping is the next real task. For now experts default to CPU
-(`ORK_NO_EXPERT_REPACK` off), which is correct and faster for decode.
+## ❌ Prefill group-by-expert measured — also a net LOSS (the submit floor is per-expert, not per-token)
+Implemented the **group-tokens-by-expert** prefill path in `ggml_backend_ork_mul_mat_id_i8`: bucket every
+`(token t, slot j)` pair by expert id `ids[j,t]`, then run ONE `M=count` matmul per active expert
+(M-padded to 32 like the dense path, zero-padded gather rows), dequant-scatter back to
+`dst[N,n_used,n_tokens]`. Pre-quantize each token's input once (broadcast `n_b1==1`). Handler now
+accepts any `n_tokens`; decode (M=1) degenerates to one matmul per selected expert.
+
+**Measured (RK3588, `10.3.0.236`, `-t 4`, governors pinned, Qwen3.6-35B-A3B Q4_K_XL):**
+
+| path | pp128 |
+|---|---|
+| CPU baseline (experts on CPU, default) | **22.59 t/s** |
+| NPU expert offload (`ORK_NO_EXPERT_REPACK=1`, group-by-expert) | **~0.28 t/s** (≈80× slower) |
+
+Offloading is *correct* (302 `mul_mat_id_i8` calls, **0 PACK/run failures**) — it's just ~80× slower.
+
+**Why grouping can't rescue it:** the submit count is bounded by **active experts**, not tokens. A MoE
+forward touches ≈ all 128 experts × 3 projections × 48 layers ≈ **18k expert-matmul submits per batch**,
+roughly **batch-size-independent** once every expert is hit (which happens by ~pp64). At the ~365µs
+submit floor that's ~6.7s of pure submit overhead per batch, before compute — plus Q4_K→int8 **repack
+churn** (cap=384/shape, but each layer routes 128 distinct experts so the pool recycles constantly).
+Grouping cut submits ~8× vs per-token (147k→18k for pp128) but 18k is still far too many. The only lever
+that could help is **chaining experts within a layer into one submit** — blocked today because `pack_i8`
+splits K=2048 experts at 1024 (`Sk=2`) and the chain path requires `Sk==1`; even then cross-core
+fan-out (the ~3× lever) is unimplemented. Neither closes an 80× gap.
+
+## VERDICT: MoE-on-NPU is a dead end on RK3588 (both decode AND prefill)
+The submit floor × (n_experts × n_proj × n_layers) dominates regardless of phase. **Experts belong on
+CPU**, which is the board default (`ORK_NO_EXPERT_REPACK` off). The infra (routing, `ork_mm_repack_i8`
+pool, group-by-expert handler) is built, correct, and preserved at `~/ggml-ork.moe-wip.cpp` + scratchpad
+— but should not drive either decode or prefill. The NPU's real value remains **dense prefill matmuls**
+(attn), which already offload and win. Closing this line of investigation.
 
 ## Original blocker (now resolved by the pool): NPU IOMMU memory management for experts
 Keeping all touched experts resident exhausts the IOMMU (~2067 packed weights → `CREATE: Bad address`).
@@ -76,13 +102,11 @@ buffer instead of `bcreate`-ing a new one). Substantial ork-driver work — the 
 **Status:** experts genuinely run on NPU (`mul_mat_id_i8` 339×); blocked on the IOMMU buffer pool. All
 changes env-gated/inert by default (board default = ~6.3 t/s baseline). WIP at `~/ggml-ork.moe-wip.cpp`.
 
-## TODO — Prefill MoE offload (the bigger win)
-The decode handler is `n_tokens==1` only; **prefill (`MUL_MAT_ID` with `n_tokens>1`) still falls to CPU.**
-Prefill is where NPU offload actually pays off (compute-bound, weights reused across the batch — NOT
-bandwidth-capped like decode). The efficient prefill path is **group-the-batch's-tokens-by-expert**:
-for each expert, gather the tokens routed to it and run ONE `M=n_tok_for_expert` matmul (not per-token
-chaining). This is a separate, larger implementation than the decode handler. **Priority: high — this
-is the real MoE speedup; dense MoE *decode* is bandwidth-bound (~10–15% ceiling).**
+## ~~TODO — Prefill MoE offload~~ — DONE & MEASURED (net loss, see verdict above)
+The prefill group-by-expert path was implemented (`n_tokens>1`, `M=count` matmul per active expert) and
+benchmarked: **~0.28 t/s vs 22.59 CPU**. It does NOT pay off — the submit floor scales with the number
+of *active experts* (≈ all of them per batch), not the batch size, so prefill hits the same ~18k-submit
+wall as decode. Closed; experts stay on CPU.
 
 ## ROI note
 Decode (dense or MoE) on RK3588 is **DDR-bandwidth-bound** — the NPU shares the same DDR, so offloading
