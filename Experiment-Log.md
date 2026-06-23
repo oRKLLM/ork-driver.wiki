@@ -8,6 +8,15 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-23 — 🚧 Hardware Chaining Debug (INT4/INT8)
+**Tools:** `test_chain_i4_s1.c` + `examples/test_matmul.c` (RK3588, governors pinned)
+
+Investigating `errno=110` (Timeout) and `errno=22` (Invalid argument) during chained/multi-task submissions in `ork_mm_run_chain_i4` and `ork_mm_run_chain_i8`. Progress, methodologies, and next steps documented.
+
+Full writeup → **[Hardware Chaining Debug (INT4/INT8)](Exp-2026-06-23-Hardware-Chaining-Debug)**
+
+---
+
 ### 2026-06-22 — ✅ INT4 Scheduler Emulation and INT8 State Leakage Regressions
 **Tools:** `examples/i4.c` + `examples/test_matmul.c` + `examples/test_speed.c` (RK3588, governors pinned)
 
