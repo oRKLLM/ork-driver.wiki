@@ -26,6 +26,10 @@ and why the driver is shaped this way*.
 - **[Benchmark Standards & Methodology](Benchmark-Standards-and-Methodology)** — the canonical
   procedure every perf number must follow (same model, `llama-bench` warm, governors verified,
   prefill + decode, ≥2 runs, librkllmrt on the same `.rkllm`) and the env knobs for A/B arms.
+- **[Quantization Paths & Baselines](Quantization-Paths-and-Baselines)** — the w8a8/.rkllm vs GGUF-Q8
+  vs int4 ceilings and the "never compare across paths" rule (the 178/12.8 figures are w8a8, NOT GGUF-Q8 ~83/4).
+- **[CPU Big-Core Contention](CPU-Big-Core-Contention)** — why a co-resident *idle* server (e.g. oRKLLM)
+  craters ork-driver decode ~40× via CPU big-core scheduling (NOT NPU contention), and the affinity fix.
 - **[Heterogeneous Serving & Scheduling](Heterogeneous-Serving-and-Scheduling)** — design for
   splitting prefill/decode across NPU/GPU/CPU and multiplexing workloads (mechanism vs policy).
 - **[Recording Investigation Notes](Recording-Investigation-Notes)** — how to add findings here.
