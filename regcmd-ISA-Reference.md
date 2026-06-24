@@ -64,7 +64,7 @@ The NPU iterates M in internal tiles of **R rows** within one submit. `R = cbuf_
 - **Decode (M=1): `0x1010=0x20`, `0x1040=0xb1`** — one submit for any K **up to ≈10752 elements**
   (raw, dtype-independent; see below). Larger K still needs K-split.
 - The `0x2000` bit in `0x1040` is a **"subsequent M-tile" flag** (used when PC-chaining M-tiles),
-  **not** a K-accumulate — see dead-ends.
+  **not** a K-accumulate — see ruled-out interpretations.
 
 ## Operand tile layouts
 
@@ -131,7 +131,7 @@ identical random data**, localize the first divergence, decode that register/lay
 Uniform-data probes hide layout bugs (they pass while random data diverges) — always diff with
 random data.
 
-## Dead-ends (don't re-walk these)
+## Ruled out (don't re-walk these)
 
 - **Kernel driver task batching (`task_number > 1`)** → `-EINVAL` or timeout. The upstream driver's `subcore_task` array management and IRQ masks are broken for multi-task queueing.
 - **Hardware Chaining via `PC_DATA_ADDR`** → Stack corruption or race conditions. Jumping between completely separate blocks of `108` pairs without pausing the parser causes the MAC array to get out of sync. **Solution:** Concatenate all tasks into a *single* `regcmd` array and write `CORE_CTRL = 0x000f` between tasks. This starts the MAC array *and* instructs the parser to wait for completion before proceeding, achieving zero-overhead chaining as a single `task_number = 1` job.

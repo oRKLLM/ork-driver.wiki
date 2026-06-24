@@ -1,7 +1,7 @@
 # MoE Expert Offload to NPU (GGML_OP_MUL_MAT_ID) — Qwen3-35B-A3B
 
-**Date:** 2026-06-23
-**Status:** ✅ Closed — handler built & routing solved; offload measured a NET LOSS for **both decode and prefill** (submit floor is per-expert, ~80× slower). Experts stay on CPU (board default). See verdict below.
+**Date:** 2026-06-23 (updated 2026-06-24)
+**Status:** ⚖️ Not yet viable, but closing — handler built & routing solved; offload was a heavy net loss as first built (~80× prefill, ~60× decode), since narrowed to **~7.2× under CPU on prefill** by chaining + a NEON repack + a fused Q4_K→int8 dequant (see the 2026-06-24 follow-up at the bottom). Experts stay on CPU (board default, `ORK_MOE_NPU` off). Not closed — the gap is still closing.
 **Model:** `Qwen3.6-35B-A3B` (Q4_K_XL GGUF, ~21GB) on RK3588. Baseline MoE decode ~**6.3 t/s**.
 
 ## Problem
@@ -76,17 +76,17 @@ forward touches ≈ all 128 experts × 3 projections × 48 layers ≈ **18k expe
 roughly **batch-size-independent** once every expert is hit (which happens by ~pp64). At the ~365µs
 submit floor that's ~6.7s of pure submit overhead per batch, before compute — plus Q4_K→int8 **repack
 churn** (cap=384/shape, but each layer routes 128 distinct experts so the pool recycles constantly).
-Grouping cut submits ~8× vs per-token (147k→18k for pp128) but 18k is still far too many. The only lever
-that could help is **chaining experts within a layer into one submit** — blocked today because `pack_i8`
-splits K=2048 experts at 1024 (`Sk=2`) and the chain path requires `Sk==1`; even then cross-core
-fan-out (the ~3× lever) is unimplemented. Neither closes an 80× gap.
+Grouping cut submits ~8× vs per-token (147k→18k for pp128) but 18k is still far too many at this point. The
+lever that helps is **chaining experts within a layer into one submit** — which was subsequently built (see
+the 2026-06-24 follow-up below); this initial group-by-expert measurement was ~80× off CPU.
 
-## VERDICT: MoE-on-NPU is a dead end on RK3588 (both decode AND prefill)
-The submit floor × (n_experts × n_proj × n_layers) dominates regardless of phase. **Experts belong on
-CPU**, which is the board default (`ORK_NO_EXPERT_REPACK` off). The infra (routing, `ork_mm_repack_i8`
-pool, group-by-expert handler) is built, correct, and preserved at `~/ggml-ork.moe-wip.cpp` + scratchpad
-— but should not drive either decode or prefill. The NPU's real value remains **dense prefill matmuls**
-(attn), which already offload and win. Closing this line of investigation.
+## VERDICT (2026-06-23, since revised — see follow-up): not yet viable as first built
+As initially built (group-by-expert, per-expert submit), MoE-on-NPU was ~80× under CPU on prefill / ~60×
+on decode — the submit floor × (n_experts × n_proj × n_layers) dominated. **Experts stay on CPU** (board
+default, `ORK_MOE_NPU` off). The infra (routing, `ork_mm_repack_i8` pool, group-by-expert handler) is built,
+correct, and preserved at `~/ggml-ork.moe-wip.cpp` + scratchpad. The NPU's real value remains **dense prefill
+matmuls** (attn), which already offload and win. **This was NOT the end of the line** — the 2026-06-24 work
+below (chaining + NEON repack + fused dequant) closed the prefill gap to ~7.2×.
 
 ## Original blocker (now resolved by the pool): NPU IOMMU memory management for experts
 Keeping all touched experts resident exhausts the IOMMU (~2067 packed weights → `CREATE: Bad address`).
@@ -113,3 +113,34 @@ Decode (dense or MoE) on RK3588 is **DDR-bandwidth-bound** — the NPU shares th
 matmuls doesn't break the wall (~10–15% decode ceiling). The NPU's real value is **prefill**. See
 [[Exp 2026-06-23 Decode Profiling|Exp-2026-06-23-Decode-Profiling]] and
 [[Exp 2026-06-23 Chaining Resolution|Exp-2026-06-23-Chaining-Resolution]] (the `run_chain` primitive).
+
+---
+
+## FOLLOW-UP (2026-06-24): chaining + repack work closed prefill from ~80× to ~7.2× under CPU
+
+The "~80× net loss, closing this line" verdict above was for the *first* implementation. Three subsequent
+levers (all gated `ORK_MOE_NPU`, experts still CPU-default) walked the prefill deficit down by >10×. All on
+Qwen3.6-35B-A3B Q4_K, RK3588, `-t 4`, pp128:
+
+| step | pp128 (NPU MoE) | vs CPU | what changed |
+|---|---|---|---|
+| group-by-expert (per-expert submit) | 0.28 t/s | ~80× | initial |
+| **+ expert chaining** (`run_chain_i8` Sk=2 via `Bf`, `1bfeed3`/`3f5ae01`; ggml-ork chains a projection's experts in one submit) | 0.97 t/s | ~23× | submit floor 18k→144 ioctls/fwd |
+| **+ NEON-fused repack** (`ork_mm_pack_i8_f32`/`repack_i8_f32`, `2b0ee20`) | 2.90 t/s | ~7.9× | repack 95%→84%; the cache-hostile strided transpose store was the bulk |
+| **+ fused Q4_K→int8 dequant** (`ork_mm_pack_i8_dequant`/`repack_i8_dequant`, `b520ee7`; ggml-ork `b5bc5ce8b`) | **3.13 t/s** | **~7.2×** | eliminates the full `f32[N][K]` staging round-trip (per-channel callback dequants into a reused K-scratch + NEON quant+tile in place) |
+
+(`run_stream_i8` in the MoE path adds a further +5% → 3.28; kept in scratchpad, not committed.)
+
+**Key correction to the original verdict:** 5b had concluded "even a *free* repack still loses" — that was
+based on the old strided repack and is now obsolete. A faster repack *did* close the gap substantially.
+**New wall (profiled after the fused dequant):** the Q4_K→f32 dequant is now **0 ms** (folded into the pack),
+and pack/repack is still **77%** of MoE-chain time but *entirely* the **NEON f32→int8 quant+tile** (~84 s).
+So the next lever is a cheaper int8 quant+tile (or keeping weights int8-resident to skip re-quant), NOT more
+dequant work. The earlier "repack→0 ⇒ CPU parity" extrapolation was too optimistic: the dequant was cheap;
+the quant+tile is the real cost. **Verdict: still a net loss (experts stay on CPU), but not closed —
+the gap is ~7× and closing.** The chain + repack primitives are general wins on `main` regardless.
+
+**Benchmark gotcha (cost two bench rounds):** `ORK_MOE_NPU=0` still *enables* NPU MoE — the gate is a
+`getenv`-presence check, not a value check. For a CPU baseline, **unset** the var (`env -u ORK_MOE_NPU`); use
+`ORK_OFF=1` to force everything to CPU. Setting it to `0` silently ran NPU MoE in all configs (~3.1 t/s across
+the board) until the profile counters revealed MoE-chain was firing.

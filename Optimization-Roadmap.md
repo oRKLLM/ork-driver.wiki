@@ -23,7 +23,7 @@ The anomaly: 3-core scaling is **backwards** — decode 2048² (M=1) scales 1.76
   - ⬜ **1c-i — zero-copy buffers only (DEFERRED). Native-A RULED OUT; native-B already used.** Prior-art dig + direct measurement closed both layout levers: ork **already uses RKNN's native B** `(N/32,K/32,32,32)`; and **native A is 14% *slower*** at the prefill shape — measured risk-free on RKNN itself (`rknn_vs_ork <n> a`: normal 2801µs vs native 3192µs; the [clehaxze.tw](https://clehaxze.tw/gemlog/2024/02-14-benchmarking-rk3588-npu-matrix-multiplcation-performance-ep2.gmi) +20% was fp16 and doesn't transfer to int8 large-M). So the *only* residual lever is **host copy/writeout → zero-copy**. **BUILT (`ork_dma_alloc`, `39d5369`):** NPU-coherent CPU-mapped buffers + a registry; the matmul auto-detects DMA-resident A/C and reads/writes them in place. Results (full-K 1-core M=512):
   - **Input zero-copy (A in DMA): VALIDATED + default on, −17%** (4754→3967 µs → 1.54× of RKNN, from 1.9×). Correct vs the fp32 ref (`quant ORK_TEST_DMA`).
   - **Output zero-copy (C in DMA): FIXED** (`3fad74a`) — it was **DMA cache coherency**, not an address register (my "2nd register" guess was wrong): the output buffer's dirty CPU lines evicted over the NPU's writes. Fix = `bsync(cbuf, TO_DEVICE)` before + `bsync(cbuf, FROM_DEVICE)` after. Validated ALL OK. Opt-in `ORK_ZC_OUT`. Full input+output ≈ −33% (ceiling, 1.26× of RKNN).
-  - **End-to-end (Stage 2): ⛔ IMPLEMENTED + measured → ~0 gain, CLOSED.** Built the DMA `is_host` buffer type on `feature/zerocopy-buft` (llama.cpp-rockchip, not merged) and measured (`ORK_BUFPROBE`): it *does* place the matmul **output** in ork DMA memory (`dst=ORK-DMA`, coherent), but the **input** (`src1`, a CPU-op output) stays CPU. Output zero-copy end-to-end (single-core + `ORK_ZC_OUT`) fires + coherent but **pp512 unchanged (143.11→142.85)** — the writeout it saves is negligible vs end-to-end prefill, and input zero-copy can't fire without a GPU device type (which cross-backend-copies inputs anyway + risks decode). Not "deferred" — *implemented and measured at no gain*. The matmul-level capability ships in `main`; the integration buffer type is the documented dead-end on the feature branch.
+  - **End-to-end (Stage 2): ⛔ IMPLEMENTED + measured → ~0 gain, CLOSED.** Built the DMA `is_host` buffer type on `feature/zerocopy-buft` (llama.cpp-rockchip, not merged) and measured (`ORK_BUFPROBE`): it *does* place the matmul **output** in ork DMA memory (`dst=ORK-DMA`, coherent), but the **input** (`src1`, a CPU-op output) stays CPU. Output zero-copy end-to-end (single-core + `ORK_ZC_OUT`) fires + coherent but **pp512 unchanged (143.11→142.85)** — the writeout it saves is negligible vs end-to-end prefill, and input zero-copy can't fire without a GPU device type (which cross-backend-copies inputs anyway + risks decode). Not "deferred" — *implemented and measured at no gain*. The matmul-level capability ships in `main`; the integration buffer type is the documented no-gain result on the feature branch (parked, revisitable with a future GPU-input device type).
   - ✅ **1c-ii DONE — full-K prefill** ([writeup](Exp-2026-06-13-FullK-Prefill), ork-driver `c1bb9cc`, default on). One submit/M-tile over full K (M-scheduler), no K-split accumulate. Validated correct vs CPU ref (power-of-2 K; non-pow2 falls back). **Single-core matmul 8567→4763 µs (1.8×); end-to-end pp512 `-t 4` 156→178 (+14%) = 97% of librkllmrt.** Bigger than the ~15% estimate (the result cache-sync also halved).
 - ⚖️ **1d. Auto big-core scheduling.** Tried forcing process affinity to the big cluster at init → **ruled out** (ork-driver `b9a5c4e`): doesn't help `-t 4`, craters `-t 8` decode (9.3→2.3, oversubscription). For now the recommendation is **run `-t <big-core-count>`** (a serving/CLI choice). The real automatic fix — make the CPU threadpool **sleep** (not spin) during NPU matmuls + size it to the big cluster — belongs in the llama.cpp threadpool / serving layer, not a driver-side affinity hammer. Deferred.
 - **Validate:** `rknn_vs_ork` M=512 (close the 3.3× single-core kernel gap), then `llama-bench` pp512 `-t 4` vs `rknpu_bench` (155 → toward 184).
@@ -57,7 +57,7 @@ int4 W4A4 is now fully optimized for native multi-row M execution, resolving the
 | grouped G=128 | **23.92** ✓ | 33.74 | 16 (slow) |
 | per-channel | 24758 💀 | 103.79 | 1 (fast) |
 
-    **Hadamard's value is granularity-dependent and the rotation works as designed** — it rescues the coarse per-channel path ~240× (24758→104, the QuaRot effect) but *hurts* the fine grouped path (24→34, it just mixes already-well-conditioned groups). **As of today no config is both fast and coherent:** per-channel (1 submit) tops out at PPL 104 ≈ 5× baseline even with this block-Hadamard (4-bit struggles to span a 2048-wide row); grouped (PPL 24 ≈ baseline) needs ~16 submits/matmul = **~16× int8's submit count**, so it loses to int8 which is already coherent AND fast. So **w8a8 is the production path today and int4-on-NPU stays an open research track** — NOT a dead end. **What would flip it:** a stronger rotation (SpinQuant / learned / paired K-and-hidden Hadamard) that makes *per-channel* int4 coherent → 1 submit/matmul + accuracy, beating int8; or a HW/layout trick that folds per-group scales into one submit. The ggml-ork int4 path is now correct + measurable (flags `ORK_QUANT=4`, `ORK_HADAMARD=1`, `ORK_PERCHAN=1`) so any future rotation experiment can be A/B'd end-to-end immediately. The Tier 4b "within ~2× of int8" bar is the target to clear.
+    **Hadamard's value is granularity-dependent and the rotation works as designed** — it rescues the coarse per-channel path ~240× (24758→104, the QuaRot effect) but *hurts* the fine grouped path (24→34, it just mixes already-well-conditioned groups). **As of today no config is both fast and coherent:** per-channel (1 submit) tops out at PPL 104 ≈ 5× baseline even with this block-Hadamard (4-bit struggles to span a 2048-wide row); grouped (PPL 24 ≈ baseline) needs ~16 submits/matmul = **~16× int8's submit count**, so it loses to int8 which is already coherent AND fast. So **w8a8 is the production path today and int4-on-NPU stays an open research track** — not yet viable, but actively open (a breakthrough rotation could flip it). **What would flip it:** a stronger rotation (SpinQuant / learned / paired K-and-hidden Hadamard) that makes *per-channel* int4 coherent → 1 submit/matmul + accuracy, beating int8; or a HW/layout trick that folds per-group scales into one submit. The ggml-ork int4 path is now correct + measurable (flags `ORK_QUANT=4`, `ORK_HADAMARD=1`, `ORK_PERCHAN=1`) so any future rotation experiment can be A/B'd end-to-end immediately. The Tier 4b "within ~2× of int8" bar is the target to clear.
 - ✅ **4b. Submit-count reduction (RESOLVED & PROVEN ✅ — [Discovery of INT4 Multi-M](Exp-2026-06-19-Discovery-of-INT4-Multi-M), `tools/i4_multim_fuzz.c` + `examples/test_layouts.c`).** Native multi-M execution is fully supported on the RK3588 INT4 physical path. By leaving the PPU stride `0x405c` register at `0` (disabled) and setting the M-count register setting to `mc = 2 * H`, the NPU natively computes $H$ rows in a single hardware submit, writing them with a stride-2 mapping (`Ref Row m` to `Row 2 * m`). This completely eliminates the PC-chaining fallback, unlocking optimal prefill speeds for INT4.
   - **Per-channel int4** (one scale/output channel, like int8) instead of per-group → **full-K single submit** — done in the driver (`ork_mm_run_i4`); confirmed to kill the K/G explosion but capped at ~2× int8 by the M=1 regcmd + intrinsic per-submit cost (above). Coarser quant — needs 4a (Hadamard) for coherence.
   - **Graph fusion (QKV, gate+up)** — applies to int4 even though it was *neutral* for int8: int8 is work-bound (fusion broke even), int4 is submit-bound, so fusing 3→1 (QKV) / 2→1 (gate+up) cuts the submit count where it actually dominates. Reuses the [fusion code](Exp-2026-06-13-QKV-GateUp-Fusion) (`ORK_FUSE`), already correct.
@@ -66,7 +66,7 @@ int4 W4A4 is now fully optimized for native multi-row M execution, resolving the
 - **Validate:** `examples/quant` (correctness, RMS) + `rknn_vs_ork`/`mc_prof` (submit count, perf) + end-to-end coherence. Goal: int4 coherent AND within ~2× of int8 (not 30×).
 - **Sequencing (2026-06-13): 4b gates 4a.** With 4a's mechanism now de-risked, the open question is *speed*: int4 is only worth the Hadamard-pipeline integration if 4b gets it within ~2× of int8. Do 4b first (per-channel int4 → full-K single submit, the cheapest big win), measure, and only then invest in wiring Hadamard + a perplexity eval to settle 4a's go/no-go.
 
-## <a name="tier-5"></a>Tier 5 — MoE expert offload (MUL_MAT_ID) ❌ net loss as-is; chaining is the only path
+## <a name="tier-5"></a>Tier 5 — MoE expert offload (MUL_MAT_ID) ⚖️ not yet viable, but closing (now ~7× under CPU, was ~80×)
 
 Target: Qwen3-35B-A3B (Q4_K, 128 experts top-8). Built the full path end-to-end — `MUL_MAT_ID` handler
 (`ggml_backend_ork_mul_mat_id_i8`, group-tokens-by-expert), a fixed resident expert pool reused via
@@ -76,8 +76,13 @@ to route experts to ork. **It works (offload is correct, 0 fails) but is a NET L
 
 | phase | CPU (default) | NPU experts (`ORK_MOE_NPU=1`) | |
 |---|---|---|---|
-| decode `tg` | ~6.3 t/s | ~0.11 t/s | ~60× slower |
-| prefill `pp128` | 22.59 t/s | ~0.28 t/s | ~80× slower |
+| prefill `pp128` — group-by-expert (2026-06-23) | 22.59 t/s | ~0.28 t/s | ~80× slower |
+| prefill `pp128` — + chaining (2026-06-24) | 22.59 t/s | 0.97 t/s | ~23× slower |
+| prefill `pp128` — + NEON repack (2026-06-24) | 22.87 t/s | 2.90 t/s | ~7.9× slower |
+| **prefill `pp128` — + fused Q4_K→int8 dequant (2026-06-24, current)** | **22.58 t/s** | **3.13 t/s** | **~7.2× slower** |
+| decode `tg` (group-by-expert) | ~6.3 t/s | ~0.11 t/s | ~60× slower |
+
+(All Qwen3.6-35B-A3B Q4_K, RK3588, `-t 4`. **Benchmark gotcha:** `ORK_MOE_NPU=0` still *enables* NPU MoE — the gate is a `getenv`-presence check, not a value check; **unset** the var for a CPU baseline, or use `ORK_OFF=1` to force all-CPU.)
 
 - ❌ **5a. Per-token / group-by-expert offload — RULED OUT.** The submit count is bounded by **active
   experts, not tokens**: a forward touches ≈ all 128 experts × 3 projections × 48 layers ≈ **18k
@@ -100,8 +105,24 @@ to route experts to ork. **It works (offload is correct, 0 fails) but is a NET L
   parity not a win. **int4 doesn't change this**: it makes the repack ~2× cheaper (4-bit output) and helps
   residency, but still requires a Q4_K→NPU-int4 dequant+requant (not the same format), can't keep all 18k
   experts resident (IOMMU ~2067 int8 / ~4000 int4 ≪ 18k), and can't touch the NPU-floor-above-CPU problem.
-  **VERDICT: MoE-on-NPU prefill is a dead end on RK3588** — neither chaining, int4, nor GPU-repack makes it
-  beat CPU. The chaining primitive (Steps A/B) is a general win on `main` regardless. Original design notes:
+  **Verdict at the time (since revised — see 5c): repack-bound; even a free repack looked unable to win.**
+  The chaining primitive (Steps A/B) is a general win on `main` regardless.
+- ⚖️ **5c. Faster repack — NEON quant+tile, then fused dequant (2026-06-24): closed the gap from ~23× to ~7.2×.**
+  The "even a free repack still loses" claim in 5b was based on the OLD cache-hostile strided-transpose repack
+  and is now obsolete. Two levers landed: (i) **NEON-fused `ork_mm_pack_i8_f32`/`repack_i8_f32`** (n-major
+  quant+tile in one pass, no strided store) cut the repack ~4.4× → **pp128 0.97 → 2.90 t/s (~7.9× under CPU)**;
+  (ii) **fused Q4_K→int8 dequant** (`ork_mm_pack_i8_dequant`/`repack_i8_dequant`, ork-driver `b520ee7`; per-channel
+  `ork_dequant_row_fn` callback dequants one output channel into a reused K-scratch + NEON quant+tile in place,
+  so the full `f32[N][K]` staging buffer is never materialized — kills its DRAM round-trip; wired into ggml-ork
+  `b5bc5ce8b`) → **pp128 2.90 → 3.13 t/s (+8%, ~7.2× under CPU)**. Bit-identical to the f32-buffer path
+  (`pack_f32_probe`, mism=0). **Key profile finding:** after fusion the Q4_K→f32 dequant profiles at **0 ms**
+  (folded in) and pack/repack is still **77%** of MoE-chain time but now *entirely* the **NEON f32→int8 quant+tile**
+  (~84 s) — so the next wall is the int8 quant+tile itself, NOT the dequant and NOT the submit. The earlier
+  "repack→~0 ⇒ near CPU parity" extrapolation was too optimistic (the dequant was cheap; the quant+tile is the
+  real cost). Closing further needs a cheaper quant+tile or keeping weights int8-resident, not more dequant work.
+  (`run_stream_i8` in the MoE path adds a further +5% → 3.28, kept in scratchpad, not committed.)
+  **VERDICT: MoE-on-NPU is not yet viable on RK3588 (still ~7× under CPU, experts stay CPU-default) — but it is
+  closing fast — no longer the clean net-loss the early numbers implied.** Original design notes:
 - ~~Collapse the per-expert submits with~~
   the validated [PC-chaining primitive](Exp-2026-06-23-Chaining-Resolution) (`run_chain_i8`: S independent
   matmuls, **different weights**, one submit). Per (layer, projection): decode chains the 8 selected
@@ -160,17 +181,24 @@ and dense prefill batches.** (Not MoE — there the chain is only 6%, repack 94%
   (one submit; fan-out removed), the full-K **envelope correctness fix** (K%512==0 && K≤4096, else -3 →
   caller K-splits via `run_i8`; was silently wrong for M>1 at e.g. down_proj K=768), caller-configurable
   cores (budget/`ORK_NPU_MC`, 1/2/3-core scaling), `tools/chain_bench`, and `regcmd_capture ORK_SUBMIT_ONLY`.
-- ✅ **MoE handler → `run_stream_i8` (validated, but MoE stays a dead end):** integrated end-to-end; output
-  **coherent** ("…red, blue, and yellow…"); pp128 = **0.98** (CPU 22.3). The stream cut the NPU slice
-  (16→11.8 s) but it's only ~5%; the **95% Q4_K→int8 repack dominates**, so no end-to-end gain — confirming
-  Tier 5's verdict. This integration is an experiment on the board/scratchpad, gated `ORK_MOE_NPU` (off);
-  **not committed** (it serves the MoE dead-end). 
-- ✅ **NEON SIMD repack (to attack the 95%): landed & validated** (`ork_mm_pack_i8_f32`/`repack_i8_f32`,
+- ✅ **MoE handler → `run_stream_i8` (validated; MoE not yet viable but closing):** integrated end-to-end;
+  output **coherent** ("…red, blue, and yellow…"); the stream cut the NPU slice (16→11.8 s, ~5%) but the
+  Q4_K→int8 repack still dominated. Experiment on the board/scratchpad, gated `ORK_MOE_NPU` (off); the
+  stream variant of the MoE path **not committed** (run_chain is the committed MoE path).
+- ✅ **NEON SIMD repack: landed, validated, and it DID move the needle** (`ork_mm_pack_i8_f32`/`repack_i8_f32`,
   ork-driver `2b0ee20`). Fused f32→int8 quant+tile in one cache-friendly pass (no transpose scratch).
   An earlier attempt looked like a `run_i8` -22 abort, but that was an inherited **dirty-NPU** state
   (power-cycle first — see [[CPU-Big-Core-Contention]] sibling lesson in board-ops), NOT a pack bug:
-  validated **bit-identical to `pack_i8`** (`tools/pack_f32_probe.c`, mism=0). NOTE: even free, this
-  doesn't flip MoE (repack-bound regardless; would need residency/int4, not just a faster repack).
+  validated **bit-identical to `pack_i8`** (`tools/pack_f32_probe.c`, mism=0). **Measured: pp128 0.97 → 2.90
+  t/s (3.26×), repack 95%→84%; deficit ~23× → ~7.9× under CPU** — so the old "even free, can't flip MoE"
+  caveat was wrong; a faster repack genuinely closes the gap.
+- ✅ **Fused Q4_K→int8 dequant: landed & committed** (`ork_mm_pack_i8_dequant`/`repack_i8_dequant`, ork-driver
+  `b520ee7`; ggml-ork `b5bc5ce8b`). Per-channel `ork_dequant_row_fn` callback dequants one output channel into
+  a reused K-scratch + NEON quant+tile in place — the full `f32[N][K]` staging buffer is never materialized
+  (kills its DRAM round-trip). Bit-identical (`pack_f32_probe`, mism=0). **Measured: pp128 2.90 → 3.13 t/s
+  (+8%); deficit ~7.2× under CPU 22.58.** Profile: Q4_K→f32 dequant now **0 ms** (folded in); pack/repack still
+  **77%** but *entirely* the NEON f32→int8 **quant+tile** (~84 s) — that quant+tile is the next wall, not the
+  dequant and not the submit. (`run_stream_i8` in the MoE path adds a further +5% → 3.28; scratchpad, uncommitted.)
 - 🔬 **The real open direction: EAGLE-3 verification** — multi-token target forwards (repack-free, the
   NPU's sweet spot) are where the stream's ~3× lands end-to-end. Not yet built.
 - ⚖️ **DMA-in-chain coherency** (multi-core ZC race) — now moot for `run_chain_i8` (single-core) and the
@@ -210,11 +238,12 @@ then this is the enabling fix. See the `ORK_ZC_OUT` note in AGENTS.md.
 _(entries added as steps complete, newest first; each links to its experiment writeup)_
 
 - 2026-06-24 — **int4 push: NEON repack fixed, `run_stream_i4` built, Hadamard validated on-NPU.** Three landed (ork-driver `2b0ee20`, `64c2ec4`, `1654064`): (1) **NEON-fused f32→int8 pack/repack** (`ork_mm_pack_i8_f32`/`repack_i8_f32`) — quantize+tile directly from f32[N][K] in one cache-friendly pass (no transpose scratch, was ~69% of the MoE repack); validated bit-identical to `pack_i8` (`tools/pack_f32_probe.c`, mism=0) — the earlier "wedge" was an inherited dirty-NPU state, not a pack bug (power-cycle to a clean NPU before diagnosing any wedge). (2) **`ork_mm_run_stream_i4`** — int4 analog of the async round-robin stream: a task's M rows become M single-row regcmds PC-chained on its core, round-robined across cores; `test_chain_i4` S=4 varying M verified vs CPU, full `make test` green. (3) **Tier 4a Hadamard validated end-to-end on NPU** (`tools/hadamard_i4_npu.c`): per-group block-Hadamard composes exactly with grouped int4 (mechanism err 1e-4), quant RMS 27.18%→14.75% (−46%) with outliers. Remaining for int4: fold the per-group rotate into ggml-ork's int4 quant + run a perplexity eval (4a's true go/no-go).
-- 2026-06-24 — **Cross-core stream lands (~3×); multi-core mechanism settled.** Captured how librkllmrt uses the 3 cores ([RKLLM Multicore Capture](Exp-2026-06-24-RKLLM-Multicore-Capture)): round-robin single-core submits, 3–6 chained tasks each, **never `core_mask=0x7`**. Confirmed Option A (single multi-core submit) hard-wedges and is unused; built the async round-robin **`run_stream_i8`** = **~3×** (vs the barrier fan-out's 1.3×, now deprecated). Fixed a `run_chain_i8` full-K-envelope correctness bug (K%512==0 && K≤4096; -3 + fallback otherwise). Cores caller-configurable (1/2/3 scaling). All committed (ork-driver `bcb8266`). MoE handler→stream wired + coherent but **repack-bound** (pp128 0.98 vs CPU 22.3 — MoE-on-NPU stays a dead end); a NEON repack to attack the 95% repack was buggy and reverted. Open high-ROI direction: **EAGLE-3 verification** (where the stream's ~3× pays off). int4 Hadamard + `run_stream_i4` deferred (serve the dead-end path; gated on Tier 4a coherence).
+- 2026-06-24 — **Cross-core stream lands (~3×); multi-core mechanism settled.** Captured how librkllmrt uses the 3 cores ([RKLLM Multicore Capture](Exp-2026-06-24-RKLLM-Multicore-Capture)): round-robin single-core submits, 3–6 chained tasks each, **never `core_mask=0x7`**. Confirmed Option A (single multi-core submit) hard-wedges and is unused; built the async round-robin **`run_stream_i8`** = **~3×** (vs the barrier fan-out's 1.3×, now deprecated). Fixed a `run_chain_i8` full-K-envelope correctness bug (K%512==0 && K≤4096; -3 + fallback otherwise). Cores caller-configurable (1/2/3 scaling). All committed (ork-driver `bcb8266`). MoE handler→stream wired + coherent but **repack-bound** (pp128 0.98 vs CPU 22.3 at the time — since improved by the NEON repack + fused dequant to 3.13, see below). Open high-ROI direction: **EAGLE-3 verification** (where the stream's ~3× pays off). int4 Hadamard + `run_stream_i4` gated on Tier 4a coherence.
 
 - 2026-06-24 — **Tier 6 cross-core chain fan-out LANDED (correct, perf TBD).** Option A (single `core_mask=0x7` submit) hard-wedged the board (power-cycle); Option B (concurrent per-core single-core submits, mirroring `run_multicore`) works — ork-driver `dc4038b`, gated `ORK_CHAIN_MC`, mism=0 across 3 cores, no wedge. ~nc× speedup still unmeasured (needs a real batched workload, e.g. EAGLE-3 verification). DMA-buffer tasks fall back to single-core (coherency race, deferred). Also corrected the stale `ORK_ZC_OUT` docs (`6d7bc2c`): output zero-copy was fixed in `3fad74a` (cache coherency), off for ~0 gain not bugs.
 
-- 2026-06-24 — **Tier 5b chaining BUILT & MEASURED — 3.5×, still a net loss.** ork-driver `run_chain_i8` now chains Sk=2 experts via `Bf` + auto-M-tiles (`1bfeed3`,`3f5ae01`, bit-exact); ggml-ork chains a projection's experts in one submit (`ORK_MOE_NPU=1`). pp128 0.28→0.97 t/s (3.5×, 0 fails) but ~23× under CPU 22.59. **Profiled:** repack 94% (CPU-fixable), NPU chain 6% — but the single-core NPU chain alone (~9.5s/forward) exceeds the CPU's whole forward (5.7s), so even a free repack (or int4, or GPU-repack) can't beat CPU. MoE-on-NPU is a confirmed dead end; the chain primitive is a general win on `main`.
+- 2026-06-24 — **Tier 5c repack optimization — closed MoE from ~23× to ~7.2× under CPU (still not yet viable, but closing fast).** After 5b chaining (pp128 0.28→0.97, 3.5×) the path was repack-bound (94%). Two repack levers then landed: **NEON-fused quant+tile** (`ork_mm_pack_i8_f32`, `2b0ee20`) → 0.97→2.90 t/s (~7.9×); **fused Q4_K→int8 dequant** (`ork_mm_pack_i8_dequant`, `b520ee7`; ggml-ork `b5bc5ce8b`) eliminating the f32[N][K] staging round-trip → 2.90→3.13 t/s (+8%, ~7.2×). The "even a free repack can't beat CPU" claim from 5b was based on the old strided repack and is now obsolete. **New wall:** the NEON f32→int8 quant+tile itself (77% of MoE-chain time; the Q4_K→f32 dequant is now 0 ms, folded in) — closing further needs a cheaper quant+tile or int8-resident weights, not more dequant work. Experts still CPU-default. Chain + repack primitives are general wins on `main`.
+- 2026-06-24 — **Tier 5b chaining BUILT & MEASURED — 3.5× (superseded by 5c above).** ork-driver `run_chain_i8` now chains Sk=2 experts via `Bf` + auto-M-tiles (`1bfeed3`,`3f5ae01`, bit-exact); ggml-ork chains a projection's experts in one submit (`ORK_MOE_NPU=1`). pp128 0.28→0.97 t/s (3.5×, 0 fails). The chain primitive is a general win on `main`.
 - 2026-06-23 — **Tier 5 (MoE) — offload built, measured a NET LOSS, chaining scoped.** Group-by-expert `MUL_MAT_ID` handler + resident pool ([`ork_mm_repack_i8`](Exp-2026-06-23-MoE-Expert-Offload)) work correctly but lose ~60× (decode) / ~80× (prefill) — submit count is per-expert (~18k/batch), not per-token. Gated OFF behind `ORK_MOE_NPU`. Only viable path = chain experts within a layer (needs `Sk==1` expert packing + grouped chain API + cross-core fan-out); prefill-only. rkllm has no MoE path, so no closed baseline. Also: dense prefill A/B confirmed NPU = **8.8×** CPU (pp512 9.48→83.42, Qwen3-1.7B Q8).
 - 2026-06-19 — **Tier 4b RESOLVED & PROVEN:** Native Multi-M execution is fully supported in INT4 mode. Verified bit-exactly up to $M=32$ (`mc=64`) native submits with 0 mismatches using a stride-2 layout gather de-tiling (`Row m` to output `Row 2 * m`) and leaving PPU stride `0x405c` at `0`.
 - 2026-06-13 — **Tier 3 NOT VIABLE / NOT NEEDED:** 3a (persistent per-layer) blocked by the kernel's `task_number>1` timeout (re-confirmed) + non-matmul ops forcing CPU round-trips; 3b (async overlap) best case ~7 tok/s < shipped hybrid 12.8. Goal already met by Tiers 1–2.

@@ -214,7 +214,7 @@ three NPU cores.
    `available_frequencies` still tops at 2112.)*
    Remaining: **long-prefill O(M²)** still grows (M=256 attention 1252 ms even pooled).
 
-**Attention-on-NPU — tried, doesn't pay off (kept as a documented dead-end).** Score (Q·Kᵀ) and
+**Attention-on-NPU — tried, doesn't pay off yet (kept as a documented not-yet-viable result).** Score (Q·Kᵀ) and
 context (softmax·V) are matmuls, so they *can* run on the NPU. `tools/attn_cost` de-risked the raw
 matmul floor and it looked great — 492 ms vs 1252 ms CPU at M=256 (~2.5×). But the **integration
 loses**: wiring it into the bench regressed prefill (M=256: 36→24 tok/s with multi-core, 27→20

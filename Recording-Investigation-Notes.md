@@ -9,8 +9,8 @@ conclusion, record it here so the next person (or agent) doesn't re-derive it.
   [regcmd ISA Reference](regcmd-ISA-Reference) (the durable reference).
 - **A milestone, result, or a path that did/didn't work** → append a dated entry to the
   [Reverse-Engineering Roadmap](Reverse-Engineering-Roadmap).
-- **A dead-end** → add it to the "Dead-ends" section of the ISA Reference with *why* it failed,
-  so it isn't re-walked.
+- **A ruled-out interpretation** → add it to the "Ruled out" section of the ISA Reference with *why* it
+  failed, so it isn't re-walked.
 - **An operational how-to** (build, add an SoC) → that belongs in the **repo** (`README.md`,
   `docs/`), not the wiki.
 

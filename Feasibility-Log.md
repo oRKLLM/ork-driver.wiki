@@ -262,13 +262,13 @@ A from-scratch `ggml_backend_rknpu` is **real, correct, and works** (Milestones 
 2. Decode is bandwidth-bound on shared LPDDR; the CPU has the least overhead.
 3. The single-matmul/sustained microbenchmarks were misleading vs end-to-end.
 
-**For NPU-accelerated LLMs on RK3588, Rockchip's full-model `librkllmrt` remains the only path that delivers** — it stages the whole model on the NPU once and pipelines it, exactly avoiding the per-op upload problem. A per-op ggml backend is a validated dead end for *speed* on this chip; its only remaining value would be running *open* llama.cpp features the closed runtime lacks, accepting CPU-class speed.
+**For NPU-accelerated LLMs on RK3588, Rockchip's full-model `librkllmrt` remains the only path that delivers** — it stages the whole model on the NPU once and pipelines it, exactly avoiding the per-op upload problem. A per-op ggml backend is, as measured here, not yet viable for *speed* on this chip (a validated net loss vs full-model offload); its near-term value is running *open* llama.cpp features the closed runtime lacks, accepting CPU-class speed — and the gap has since narrowed as the matmul path matured.
 
 **Lesson (for the wiki): benchmark the real workload.** Burst → sustained → single-matmul → full-model each flipped the conclusion; only the real-model `llama-bench` is ground truth.
 
 ## Milestone 14 (2026-06-12): can we *replace* the closed runtime? — head-to-head ✅
 
-The per-op backend is a dead end, and the closed `librkllmrt` does full-model NPU offload. So the real question: is the closed runtime even worth keeping? Apples-to-apples, **same model (Qwen3-1.7B), same board**:
+The per-op backend was not yet viable for raw speed at this point, and the closed `librkllmrt` does full-model NPU offload. So the real question: is the closed runtime even worth keeping? Apples-to-apples, **same model (Qwen3-1.7B), same board**:
 
 | | `librkllmrt` (w8a8, NPU) | **open llama.cpp (q4_0, CPU)** |
 |---|---|---|
