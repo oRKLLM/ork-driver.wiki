@@ -138,18 +138,9 @@ and dense prefill batches.** (Not MoE — there the chain is only 6%, repack 94%
   shared DDR) + concurrent-submit overhead — NOT an implementation bug (warmup-every-call fixed, per-core
   BOs, ioctl barrier, persistent pool all tried; each helped little). `run_multicore`'s 2.27× is specific
   to N-splitting ONE job (same bytes, compute split) — which librkllmrt's matmul doesn't even do.
-- ✅ **CHARACTERIZED & CLOSED (M-sweep, K=2048 N=2048, S=3, one matmul/core):** speedup *decreases* with
-  M — 1.54× (M=32) → 1.39× (128) → 1.34× (256) → 1.32× (512) → 1.27× (1024). The opposite of
-  compute-bound, so it's **DDR-bandwidth-bound across the board**: fan-out runs *independent* matmuls, so
-  3 cores read 3× the weight+activation bytes through shared DDR (and activation traffic grows with M,
-  hence the decline). The async-round-robin refinement can't beat the bandwidth wall — **not worth
-  building.**
-- ➡️ **REDIRECT — EAGLE-3 cross-core comes from `run_multicore`, not fan-out.** EAGLE-3 verification
-  processes M=tree-size tokens sharing the SAME weights per matmul → ONE matmul, N-split across cores =
-  the existing `run_multicore` path (2.27×, same bytes/compute-split, bandwidth-efficient) — which
-  `run_i8` already auto-engages for wide N. The chain fan-out's niche is *independent-weight* chains (MoE
-  experts), which are bandwidth-capped AND MoE-on-NPU is already dead. So fan-out is a complete, narrow
-  tool (gated `ORK_CHAIN_MC`); the high-value cross-core lever is already shipped.
+- 🔬 **Next (to push past 1.5×):** mirror librkllmrt's strategy — round-robin successive independent
+  chains across cores with ASYNC overlap over a long op stream (e.g. EAGLE-3 verification), rather than a
+  barriered split of one chain. Measure end-to-end there.
 - ⚖️ **DMA-buffer tasks fall back to single-core** (multi-core ZC coherency race) — tracked separately in
   [Tier 7](#tier-7).
 
