@@ -135,12 +135,32 @@ and dense prefill batches.** (Not MoE — there the chain is only 6%, repack 94%
 - 🔬 **OPEN — the ~nc× speedup is UNMEASURED.** Only correctness + no-wedge are validated; the test
   matmuls are too small to show the win. **Next: time a real batched chain (single-core vs `ORK_CHAIN_MC`)
   — e.g. an EAGLE-3 verification batch — before relying on it.** Default stays off until perf-confirmed.
-- ⚖️ **DEFERRED — DMA-buffer tasks fall back to single-core.** ZC-output + concurrent cores hits the
-  cache-coherency race (the per-core bsyncs aren't serialized; see the `ORK_ZC_OUT` note in AGENTS.md).
-  Low ROI: the fan-out targets use malloc'd gather buffers (no per-task DMA), output-ZC is ~0 gain, and
-  input-ZC saves a <1% memcpy. **Revisit only if** a future EAGLE-3/dense path keeps activations in DMA
-  buffers end-to-end (Stage-2 buffer type) AND wants multi-core — then bracket the whole concurrent
-  window (one flush-before-all / invalidate-after-all) instead of per-task bsyncs.
+- ⚖️ **DMA-buffer tasks fall back to single-core** (multi-core ZC coherency race) — tracked separately in
+  [Tier 7](#tier-7).
+
+## <a name="tier-7"></a>Tier 7 — Multi-core DMA cache coherency ⚖️ DEFERRED (low ROI; tracked)
+
+**Problem.** In a cross-core chain ([Tier 6](#tier-6)), if a task's A/C live in a zero-copy `ork_dma_alloc`
+buffer, concurrent per-core execution corrupts the output — observed in `test_matmul` (a DMA-output task
+in a 3-core chain was ~all wrong; the same chain single-core is correct). Currently **guarded** by falling
+back to single-core when `any_dma` (so it's safe, just not parallel for DMA chains).
+
+**Root cause.** Same class as the single-core output-ZC bug that `3fad74a` fixed (CPU dirty/stale cache
+lines racing the NPU's writes to the shared coherent buffer) — but the single-core fix's `bsync`
+clean-before / invalidate-after is **not serialized across concurrent cores**, and the per-core warmup rep
+also writes the real ZC buffer. So the coherency window races.
+
+**Fix approach (when pursued).** Bracket the *entire* multi-core window, not per task: one
+`bsync(TO_DEVICE)` over all DMA buffers **before launching any core**, one `bsync(FROM_DEVICE)` **after
+joining all cores**, with no CPU touch of the buffers in between; and remove the warmup rep's writes to the
+real ZC output (warm into scratch, or skip warmup for ZC). **Validate:** the `test_matmul` DMA-task case
+passes multi-core (mism=0) with the `any_dma` fallback removed; full make test green; no wedge.
+
+**ROI = low → deferred.** The Tier-6 beneficiaries (MoE / EAGLE-3 / dense) feed the chain from malloc'd
+gather buffers (no per-task DMA → fallback never fires); output-ZC measured ~0 end-to-end gain; input-ZC
+saves a <1% memcpy. **Revisit only if** a future EAGLE-3/dense path keeps activations in DMA buffers
+end-to-end (the Stage-2 ggml-ork DMA buffer type, [Tier 1c-i](#tier-1)) **and** wants cross-core fan-out —
+then this is the enabling fix. See the `ORK_ZC_OUT` note in AGENTS.md.
 
 ---
 
