@@ -116,7 +116,7 @@ to route experts to ork. **It works (offload is correct, 0 fails) but is a NET L
 - **Validate:** `examples/quant` (correctness) + `mc_prof`/`llama-bench` pp512 on the 35B-A3B vs the CPU
   baseline (22.59). Go/no-go: prefill must beat CPU after chaining + cross-core.
 
-## <a name="tier-6"></a>Tier 6 — Cross-core chain fan-out 🔬 LANDED (correct); perf unmeasured
+## <a name="tier-6"></a>Tier 6 — Cross-core: async round-robin stream ✅ ~3× (`run_stream_i8`)
 
 A general primitive (not MoE-specific): spread an `ork_mm_run_chain_i8` chain's independent matmul
 programs across the 3 NPU cores for ~nc× on the chain compute. **Target beneficiaries: repack-free
@@ -146,19 +146,33 @@ and dense prefill batches.** (Not MoE — there the chain is only 6%, repack 94%
   giant-per-core-chain structure, NOT DDR bandwidth** (earlier conclusion was wrong). Correct cold+warm (cold
   double-passes to prime fresh NPU output buffers). Envelope: K%512==0 && K≤4096 && Bf (full-K schedule-valid
   range; -3 otherwise). The barrier fan-out (`ORK_CHAIN_MC`) is now SUPERSEDED for independent matmuls.
-- 🔬 **Next:** (1) switch the MoE expert handler from `run_chain_i8` to `run_stream_i8` (3× the expert
-  compute — though MoE stays repack-bound until the int4/repack fix); (2) **latent-bug fix:** `run_chain_i8`
-  also uses full-K Bf for M>1 at any K≤10752 — add the same K%512==0/K≤4096 guard (down_proj K=768 would be
-  wrong); (3) EAGLE-3 verification as the end-to-end target.
-- ⚖️ **DMA-buffer tasks fall back to single-core** (multi-core ZC coherency race) — tracked separately in
-  [Tier 7](#tier-7).
+- ✅ **Committed (ork-driver `bcb8266`):** `run_stream_i8` (~3×), `run_chain_i8` deprecated to single-core
+  (one submit; fan-out removed), the full-K **envelope correctness fix** (K%512==0 && K≤4096, else -3 →
+  caller K-splits via `run_i8`; was silently wrong for M>1 at e.g. down_proj K=768), caller-configurable
+  cores (budget/`ORK_NPU_MC`, 1/2/3-core scaling), `tools/chain_bench`, and `regcmd_capture ORK_SUBMIT_ONLY`.
+- ✅ **MoE handler → `run_stream_i8` (validated, but MoE stays a dead end):** integrated end-to-end; output
+  **coherent** ("…red, blue, and yellow…"); pp128 = **0.98** (CPU 22.3). The stream cut the NPU slice
+  (16→11.8 s) but it's only ~5%; the **95% Q4_K→int8 repack dominates**, so no end-to-end gain — confirming
+  Tier 5's verdict. This integration is an experiment on the board/scratchpad, gated `ORK_MOE_NPU` (off);
+  **not committed** (it serves the MoE dead-end). 
+- ❌ **NEON SIMD repack attempt (to attack the 95%): reverted.** A fused f32→int8 NEON pack
+  (`ork_mm_pack_i8_f32`) built but `run_i8` job-aborted (-22) on its weight — buggy; reverted to keep the
+  tree clean. Even working it wouldn't flip MoE (repack-bound regardless; needs residency/int4, not just
+  a faster repack).
+- 🔬 **The real open direction: EAGLE-3 verification** — multi-token target forwards (repack-free, the
+  NPU's sweet spot) are where the stream's ~3× lands end-to-end. Not yet built.
+- ⚖️ **DMA-in-chain coherency** (multi-core ZC race) — now moot for `run_chain_i8` (single-core) and the
+  stream copies via per-core staging (no per-task DMA); the underlying ZC-output cold-coherency issue is
+  still [Tier 7](#tier-7).
 
 ## <a name="tier-7"></a>Tier 7 — Multi-core DMA cache coherency ⚖️ DEFERRED (low ROI; tracked)
 
-**Problem.** In a cross-core chain ([Tier 6](#tier-6)), if a task's A/C live in a zero-copy `ork_dma_alloc`
-buffer, concurrent per-core execution corrupts the output — observed in `test_matmul` (a DMA-output task
-in a 3-core chain was ~all wrong; the same chain single-core is correct). Currently **guarded** by falling
-back to single-core when `any_dma` (so it's safe, just not parallel for DMA chains).
+**Problem.** Concurrent per-core execution with a zero-copy `ork_dma_alloc` output buffer corrupts the
+output (the single-core ZC-output cold-coherency bug, racing across cores). **Now moot in practice:**
+`run_chain_i8` is single-core (the barrier fan-out was removed), and `run_stream_i8` copies through
+per-core staging buffers (no per-task DMA), so neither exposes it. It would only resurface if a future
+path fed DMA-resident A/C into the stream. The root single-core ZC-output coherency bug remains the
+underlying issue (off by default; see the `ORK_ZC_OUT` note in AGENTS.md).
 
 **Root cause.** Same class as the single-core output-ZC bug that `3fad74a` fixed (CPU dirty/stale cache
 lines racing the NPU's writes to the shared coherent buffer) — but the single-core fix's `bsync`
@@ -182,6 +196,8 @@ then this is the enabling fix. See the `ORK_ZC_OUT` note in AGENTS.md.
 ## Progress log
 
 _(entries added as steps complete, newest first; each links to its experiment writeup)_
+
+- 2026-06-24 — **Cross-core stream lands (~3×); multi-core mechanism settled.** Captured how librkllmrt uses the 3 cores ([RKLLM Multicore Capture](Exp-2026-06-24-RKLLM-Multicore-Capture)): round-robin single-core submits, 3–6 chained tasks each, **never `core_mask=0x7`**. Confirmed Option A (single multi-core submit) hard-wedges and is unused; built the async round-robin **`run_stream_i8`** = **~3×** (vs the barrier fan-out's 1.3×, now deprecated). Fixed a `run_chain_i8` full-K-envelope correctness bug (K%512==0 && K≤4096; -3 + fallback otherwise). Cores caller-configurable (1/2/3 scaling). All committed (ork-driver `bcb8266`). MoE handler→stream wired + coherent but **repack-bound** (pp128 0.98 vs CPU 22.3 — MoE-on-NPU stays a dead end); a NEON repack to attack the 95% repack was buggy and reverted. Open high-ROI direction: **EAGLE-3 verification** (where the stream's ~3× pays off). int4 Hadamard + `run_stream_i4` deferred (serve the dead-end path; gated on Tier 4a coherence).
 
 - 2026-06-24 — **Tier 6 cross-core chain fan-out LANDED (correct, perf TBD).** Option A (single `core_mask=0x7` submit) hard-wedged the board (power-cycle); Option B (concurrent per-core single-core submits, mirroring `run_multicore`) works — ork-driver `dc4038b`, gated `ORK_CHAIN_MC`, mism=0 across 3 cores, no wedge. ~nc× speedup still unmeasured (needs a real batched workload, e.g. EAGLE-3 verification). DMA-buffer tasks fall back to single-core (coherency race, deferred). Also corrected the stale `ORK_ZC_OUT` docs (`6d7bc2c`): output zero-copy was fixed in `3fad74a` (cache coherency), off for ~0 gain not bugs.
 
