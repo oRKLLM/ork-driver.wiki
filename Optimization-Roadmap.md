@@ -81,12 +81,17 @@ to route experts to ork. **It works (offload is correct, 0 fails) but is a NET L
   bit-exact in `test_matmul`, mism=0); ggml-ork's `mul_mat_id` handler chains all active experts of a
   projection into ONE submit (`ORK_MOE_NPU=1`). **Result: pp128 0.28 → 0.97 t/s (3.5×), 0 failures —
   but still ~23× below the 22.59 CPU baseline.** Chaining killed the submit floor as intended (18k → 144
-  ioctls/forward), but the bottleneck just moved: now Q4_K→int8 **repack churn** (cap-384 pool thrashes
-  over ~18k experts, re-dequantizing every forward), **single-core** chain execution, and host
-  gather/scatter dominate. Cross-core fan-out (~3×) wouldn't close 23×. **VERDICT: MoE-on-NPU stays a
-  dead end even with chaining** — the submit floor was necessary-not-sufficient; the rest is bandwidth +
-  CPU repack, not addressable on this hardware. The chaining primitive (Steps A/B) is a general win that
-  landed on `main` regardless. Original design notes:
+  ioctls/forward), but the bottleneck just moved. **Profiled (ORK_PROFILE phase timers):** pack/repack
+  **94%** (our f32→int8 quant+tile loop 69%, ggml Q4_K→f32 dequant only 12%, pack_i8 tiling ~19%), NPU
+  chain-submit just **6%**. So the repack is CPU-fixable (it's our cache-hostile strided transpose store,
+  not the dequant) — but **even a *free* repack still loses**: the single-core NPU expert-chains alone take
+  **~9.5 s/forward** while the **CPU does the *entire* prefill in 5.7 s** (128/22.59). The 6% NPU floor is
+  itself above CPU; eliminating the repack lands MoE-on-NPU at best ~10–15 t/s, cross-core (~3×) reaches
+  parity not a win. **int4 doesn't change this**: it makes the repack ~2× cheaper (4-bit output) and helps
+  residency, but still requires a Q4_K→NPU-int4 dequant+requant (not the same format), can't keep all 18k
+  experts resident (IOMMU ~2067 int8 / ~4000 int4 ≪ 18k), and can't touch the NPU-floor-above-CPU problem.
+  **VERDICT: MoE-on-NPU prefill is a dead end on RK3588** — neither chaining, int4, nor GPU-repack makes it
+  beat CPU. The chaining primitive (Steps A/B) is a general win on `main` regardless. Original design notes:
 - ~~Collapse the per-expert submits with~~
   the validated [PC-chaining primitive](Exp-2026-06-23-Chaining-Resolution) (`run_chain_i8`: S independent
   matmuls, **different weights**, one submit). Per (layer, projection): decode chains the 8 selected
@@ -117,7 +122,7 @@ to route experts to ork. **It works (offload is correct, 0 fails) but is a NET L
 
 _(entries added as steps complete, newest first; each links to its experiment writeup)_
 
-- 2026-06-24 — **Tier 5b chaining BUILT & MEASURED — 3.5×, still a net loss.** ork-driver `run_chain_i8` now chains Sk=2 experts via `Bf` + auto-M-tiles (`1bfeed3`,`3f5ae01`, bit-exact); ggml-ork chains a projection's experts in one submit (`ORK_MOE_NPU=1`). pp128 0.28→0.97 t/s (3.5×, 0 fails) but ~23× under CPU 22.59. Submit floor killed (18k→144 ioctls); repack-churn + single-core + bandwidth now dominate. MoE-on-NPU remains a dead end; the chain primitive is a general win on `main`.
+- 2026-06-24 — **Tier 5b chaining BUILT & MEASURED — 3.5×, still a net loss.** ork-driver `run_chain_i8` now chains Sk=2 experts via `Bf` + auto-M-tiles (`1bfeed3`,`3f5ae01`, bit-exact); ggml-ork chains a projection's experts in one submit (`ORK_MOE_NPU=1`). pp128 0.28→0.97 t/s (3.5×, 0 fails) but ~23× under CPU 22.59. **Profiled:** repack 94% (CPU-fixable), NPU chain 6% — but the single-core NPU chain alone (~9.5s/forward) exceeds the CPU's whole forward (5.7s), so even a free repack (or int4, or GPU-repack) can't beat CPU. MoE-on-NPU is a confirmed dead end; the chain primitive is a general win on `main`.
 - 2026-06-23 — **Tier 5 (MoE) — offload built, measured a NET LOSS, chaining scoped.** Group-by-expert `MUL_MAT_ID` handler + resident pool ([`ork_mm_repack_i8`](Exp-2026-06-23-MoE-Expert-Offload)) work correctly but lose ~60× (decode) / ~80× (prefill) — submit count is per-expert (~18k/batch), not per-token. Gated OFF behind `ORK_MOE_NPU`. Only viable path = chain experts within a layer (needs `Sk==1` expert packing + grouped chain API + cross-core fan-out); prefill-only. rkllm has no MoE path, so no closed baseline. Also: dense prefill A/B confirmed NPU = **8.8×** CPU (pp512 9.48→83.42, Qwen3-1.7B Q8).
 - 2026-06-19 — **Tier 4b RESOLVED & PROVEN:** Native Multi-M execution is fully supported in INT4 mode. Verified bit-exactly up to $M=32$ (`mc=64`) native submits with 0 mismatches using a stride-2 layout gather de-tiling (`Row m` to output `Row 2 * m`) and leaving PPU stride `0x405c` at `0`.
 - 2026-06-13 — **Tier 3 NOT VIABLE / NOT NEEDED:** 3a (persistent per-layer) blocked by the kernel's `task_number>1` timeout (re-confirmed) + non-matmul ops forcing CPU round-trips; 3b (async overlap) best case ~7 tok/s < shipped hybrid 12.8. Goal already met by Tiers 1–2.
