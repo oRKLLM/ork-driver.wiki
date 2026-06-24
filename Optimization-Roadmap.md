@@ -56,12 +56,56 @@ int4 W4A4 is now fully optimized for native multi-row M execution, resolving the
 - **Validate:** `examples/quant` (correctness, RMS) + `rknn_vs_ork`/`mc_prof` (submit count, perf) + end-to-end coherence. Goal: int4 coherent AND within ~2× of int8 (not 30×).
 - **Sequencing (2026-06-13): 4b gates 4a.** With 4a's mechanism now de-risked, the open question is *speed*: int4 is only worth the Hadamard-pipeline integration if 4b gets it within ~2× of int8. Do 4b first (per-channel int4 → full-K single submit, the cheapest big win), measure, and only then invest in wiring Hadamard + a perplexity eval to settle 4a's go/no-go.
 
+## <a name="tier-5"></a>Tier 5 — MoE expert offload (MUL_MAT_ID) ❌ net loss as-is; chaining is the only path
+
+Target: Qwen3-35B-A3B (Q4_K, 128 experts top-8). Built the full path end-to-end — `MUL_MAT_ID` handler
+(`ggml_backend_ork_mul_mat_id_i8`, group-tokens-by-expert), a fixed resident expert pool reused via
+[`ork_mm_repack_i8`](Exp-2026-06-23-MoE-Expert-Offload) (no IOMMU churn), and the repack-buffer exclusion
+to route experts to ork. **It works (offload is correct, 0 fails) but is a NET LOSS** — see
+[MoE Expert Offload](Exp-2026-06-23-MoE-Expert-Offload). All gated OFF by default behind `ORK_MOE_NPU=1`.
+
+| phase | CPU (default) | NPU experts (`ORK_MOE_NPU=1`) | |
+|---|---|---|---|
+| decode `tg` | ~6.3 t/s | ~0.11 t/s | ~60× slower |
+| prefill `pp128` | 22.59 t/s | ~0.28 t/s | ~80× slower |
+
+- ❌ **5a. Per-token / group-by-expert offload — RULED OUT.** The submit count is bounded by **active
+  experts, not tokens**: a forward touches ≈ all 128 experts × 3 projections × 48 layers ≈ **18k
+  expert-matmul submits per batch**, roughly batch-size-independent once every expert is hit (~pp64). At
+  the ~365 µs [submit floor](Exp-2026-06-12-Submit-Floor-Profiling) that's ~6.7 s of pure submit overhead
+  per batch, before compute — plus Q4_K→int8 repack churn. Grouping cut submits ~8× vs per-token
+  (147k→18k for pp128) but 18k is still far too many. Decode is bandwidth-bound on top of that.
+- 🔬 **5b. Chain experts within a layer (the ONLY viable lever).** Collapse the per-expert submits with
+  the validated [PC-chaining primitive](Exp-2026-06-23-Chaining-Resolution) (`run_chain_i8`: S independent
+  matmuls, **different weights**, one submit). Per (layer, projection): decode chains the 8 selected
+  experts (same input `x`, different `W_e` — exactly the chain case); prefill chains the ~128 active
+  experts (different `W_e`, different gathered `A_e`). Needed pieces:
+  1. **Resident pre-packed experts** — DONE (`ork_mm_repack_i8` pool kills the repack churn).
+  2. **Single-K-slice (`Sk==1`) expert packing** — the blocker. `run_chain` requires `Sk==1`, but
+     `pack_i8` tiles K=2048 at KS=1024 → `Sk=2`. The split is a *tiling choice*, not a HW limit (the int8
+     single-submit K ceiling is ~10752), so a chain-friendly pack mode (one K-slice, K≤ceiling) makes
+     each expert one chainable program.
+  3. **Grouped chain API** — e.g. `ork_mm_run_moe_i8(experts[], A_e[], C_e[], S)` emitting one PC-chain
+     per projection (decode: 8; prefill: the active set).
+  4. **Cross-core chain fan-out** — distribute the S experts across the 3 NPU cores (each PC-chains its
+     own `subcore_task` range concurrently; a chain can't span cores). The unimplemented ~3× lever.
+- **Projected effect (prefill):** 18k → ~144 submits/batch (one chain per projection per layer), ÷3 with
+  cross-core → ~48. That puts MoE prefill in the same submit regime as dense (which gets ~8.8× on NPU —
+  [decode-profiling A/B](Exp-2026-06-23-Decode-Profiling)). **Prefill only** — MoE *decode* stays
+  bandwidth-bound (chaining cuts submits, not the bytes streamed from DDR per token).
+- **Note: rkllm has no MoE path** (RKLLM-Toolkit through v1.3.0 lists only dense/RWKV/VL — no MoE), so
+  there is no closed baseline; the open stack (experts on CPU + dense attn on NPU) is the only working
+  NPU-assisted MoE runtime on RK3588. 5b would be open-stack-only headroom, not a gap-closer.
+- **Validate:** `examples/quant` (correctness) + `mc_prof`/`llama-bench` pp512 on the 35B-A3B vs the CPU
+  baseline (22.59). Go/no-go: prefill must beat CPU after chaining + cross-core.
+
 ---
 
 ## Progress log
 
 _(entries added as steps complete, newest first; each links to its experiment writeup)_
 
+- 2026-06-23 — **Tier 5 (MoE) — offload built, measured a NET LOSS, chaining scoped.** Group-by-expert `MUL_MAT_ID` handler + resident pool ([`ork_mm_repack_i8`](Exp-2026-06-23-MoE-Expert-Offload)) work correctly but lose ~60× (decode) / ~80× (prefill) — submit count is per-expert (~18k/batch), not per-token. Gated OFF behind `ORK_MOE_NPU`. Only viable path = chain experts within a layer (needs `Sk==1` expert packing + grouped chain API + cross-core fan-out); prefill-only. rkllm has no MoE path, so no closed baseline. Also: dense prefill A/B confirmed NPU = **8.8×** CPU (pp512 9.48→83.42, Qwen3-1.7B Q8).
 - 2026-06-19 — **Tier 4b RESOLVED & PROVEN:** Native Multi-M execution is fully supported in INT4 mode. Verified bit-exactly up to $M=32$ (`mc=64`) native submits with 0 mismatches using a stride-2 layout gather de-tiling (`Row m` to output `Row 2 * m`) and leaving PPU stride `0x405c` at `0`.
 - 2026-06-13 — **Tier 3 NOT VIABLE / NOT NEEDED:** 3a (persistent per-layer) blocked by the kernel's `task_number>1` timeout (re-confirmed) + non-matmul ops forcing CPU round-trips; 3b (async overlap) best case ~7 tok/s < shipped hybrid 12.8. Goal already met by Tiers 1–2.
 - 2026-06-13 — **Tier 2 CLOSED:** decode submit teardown — 98% irreducible NPU ioctl/IRQ floor; nothing to trim; decode already beats librkllmrt.
