@@ -116,11 +116,39 @@ to route experts to ork. **It works (offload is correct, 0 fails) but is a NET L
 - **Validate:** `examples/quant` (correctness) + `mc_prof`/`llama-bench` pp512 on the 35B-A3B vs the CPU
   baseline (22.59). Go/no-go: prefill must beat CPU after chaining + cross-core.
 
+## <a name="tier-6"></a>Tier 6 — Cross-core chain fan-out 🔬 LANDED (correct); perf unmeasured
+
+A general primitive (not MoE-specific): spread an `ork_mm_run_chain_i8` chain's independent matmul
+programs across the 3 NPU cores for ~nc× on the chain compute. **Target beneficiaries: repack-free
+batched matmuls — EAGLE-3 target-model verification (multi-token forwards, the NPU's real sweet spot)
+and dense prefill batches.** (Not MoE — there the chain is only 6%, repack 94%; see Tier 5b.)
+
+- ❌ **Option A — single submit, `core_mask=0x7` + per-core `subcore_task` ranges: HARD-WEDGES the NPU.**
+  Hung the board so badly it needed a smart-plug power-cycle. The kernel does not drive a single
+  multi-core PC-chain submit this way — which is why `run_multicore` never used it. **Do not retry.**
+- ✅ **Option B — concurrent per-core single-core submits: LANDED & validated** (ork-driver `dc4038b`,
+  gated `ORK_CHAIN_MC`, default single-core). Splits the P programs into nc contiguous ranges (each a
+  self-contained single-core PC-chain whose last program raises the interrupt), one thread/core,
+  `core_mask=1<<i`, per-core task object `c->mtk[i]` into the shared read-only `c->regcmd`. Mirrors the
+  validated `run_multicore` mechanism. `test_matmul` S=4 K=2048(Sk=2) across 3 cores → mism=0, no wedge,
+  full make test green.
+- 🔬 **OPEN — the ~nc× speedup is UNMEASURED.** Only correctness + no-wedge are validated; the test
+  matmuls are too small to show the win. **Next: time a real batched chain (single-core vs `ORK_CHAIN_MC`)
+  — e.g. an EAGLE-3 verification batch — before relying on it.** Default stays off until perf-confirmed.
+- ⚖️ **DEFERRED — DMA-buffer tasks fall back to single-core.** ZC-output + concurrent cores hits the
+  cache-coherency race (the per-core bsyncs aren't serialized; see the `ORK_ZC_OUT` note in AGENTS.md).
+  Low ROI: the fan-out targets use malloc'd gather buffers (no per-task DMA), output-ZC is ~0 gain, and
+  input-ZC saves a <1% memcpy. **Revisit only if** a future EAGLE-3/dense path keeps activations in DMA
+  buffers end-to-end (Stage-2 buffer type) AND wants multi-core — then bracket the whole concurrent
+  window (one flush-before-all / invalidate-after-all) instead of per-task bsyncs.
+
 ---
 
 ## Progress log
 
 _(entries added as steps complete, newest first; each links to its experiment writeup)_
+
+- 2026-06-24 — **Tier 6 cross-core chain fan-out LANDED (correct, perf TBD).** Option A (single `core_mask=0x7` submit) hard-wedged the board (power-cycle); Option B (concurrent per-core single-core submits, mirroring `run_multicore`) works — ork-driver `dc4038b`, gated `ORK_CHAIN_MC`, mism=0 across 3 cores, no wedge. ~nc× speedup still unmeasured (needs a real batched workload, e.g. EAGLE-3 verification). DMA-buffer tasks fall back to single-core (coherency race, deferred). Also corrected the stale `ORK_ZC_OUT` docs (`6d7bc2c`): output zero-copy was fixed in `3fad74a` (cache coherency), off for ~0 gain not bugs.
 
 - 2026-06-24 — **Tier 5b chaining BUILT & MEASURED — 3.5×, still a net loss.** ork-driver `run_chain_i8` now chains Sk=2 experts via `Bf` + auto-M-tiles (`1bfeed3`,`3f5ae01`, bit-exact); ggml-ork chains a projection's experts in one submit (`ORK_MOE_NPU=1`). pp128 0.28→0.97 t/s (3.5×, 0 fails) but ~23× under CPU 22.59. **Profiled:** repack 94% (CPU-fixable), NPU chain 6% — but the single-core NPU chain alone (~9.5s/forward) exceeds the CPU's whole forward (5.7s), so even a free repack (or int4, or GPU-repack) can't beat CPU. MoE-on-NPU is a confirmed dead end; the chain primitive is a general win on `main`.
 - 2026-06-23 — **Tier 5 (MoE) — offload built, measured a NET LOSS, chaining scoped.** Group-by-expert `MUL_MAT_ID` handler + resident pool ([`ork_mm_repack_i8`](Exp-2026-06-23-MoE-Expert-Offload)) work correctly but lose ~60× (decode) / ~80× (prefill) — submit count is per-expert (~18k/batch), not per-token. Gated OFF behind `ORK_MOE_NPU`. Only viable path = chain experts within a layer (needs `Sk==1` expert packing + grouped chain API + cross-core fan-out); prefill-only. rkllm has no MoE path, so no closed baseline. Also: dense prefill A/B confirmed NPU = **8.8×** CPU (pp512 9.48→83.42, Qwen3-1.7B Q8).
