@@ -25,9 +25,26 @@ back (no substitution), dumping the raw output buffer. Run on the board (`sudo O
 - **Full-buffer scan (definitive):** `0 / 6144 u16 words changed from initial state` across the whole 12 KB
   DMA region — not just offset 0. This rules out the "replay is alive but wrote to a different offset" case:
   the submit performed **zero memory transactions**.
-- **Conclusion:** the PPU LUT/PWL block is inactive for a standalone offline replay — consistent with
-  clock/power-gating or register isolation that only lifts during a full compiled-model graph. The op-mode
-  / LUT-config writes captured from the SDK are insufficient to "wake" the block in isolation.
+- **Conclusion:** the PPU LUT/PWL block is inactive for a standalone offline replay — the captured/patched
+  regcmd is not a runnable standalone op on this kernel.
+
+### Follow-up matrix (2026-06-24): rules out the obvious causes
+Ran the probe across **warm-context × task_number** (the test now warms the SAME context with a real int8
+matmul first — `ORK_WARM`, matmul `rc=0` so the NPU demonstrably executes here — and submits the sigmoid
+with `ORK_TASKNUM` = 1 or 3):
+
+| warm matmul first | task_number | buffer words changed |
+|---|---|---|
+| no  | 1 | **0 / 6144** |
+| no  | 3 | **0 / 6144** |
+| yes (clocks pinned open) | 1 | **0 / 6144** |
+| yes (clocks pinned open) | 3 | **0 / 6144** |
+
+**So it is NOT simple clock/power-gating** (a warm context whose matmul just executed still yields nothing),
+and **NOT merely the PC-chain failing to advance** (telling the kernel about all 3 tasks doesn't help either).
+The remaining explanation is that the **standalone sigmoid regcmd is semantically insufficient** — it needs
+full-graph preceding state/config that a generic matmul does not set up, and/or the capture+base-pointer
+patching is missing essential pieces (PWL table contents, engine enables, correct in/out addressing).
 
 ## ⚠️ Correction to the earlier "bit-exact" claim (retracted)
 An earlier version of this page and of `test_ppu_lut.c` reported "✅ 100% bit-exact, max deviation 0.000488,
@@ -45,10 +62,18 @@ result is the negative one above.
 - The captured stream lives in `examples/sigmoid_regcmd.h`; the SIGBUS→`core_mask`, 12 KB buffer, and
   `0x0101:0x0010` NEXT-pointer patching diagnostics are real and reusable for future RE.
 
-## What would change the verdict
-Driving the PPU likely needs the **surrounding graph context** the SDK sets up before the activation layer
-(engine enables / clock-ungate / sequencer state that a lone replay omits). The path to re-open this: capture
-a *fuller* slice of the SDK forward (the ops immediately preceding the activation), or RE the PPU
-enable/clock-gate registers directly, and re-validate against the CPU reference in the **steep region (x≈0)**
-with a tolerance smaller than the signal — not the flat tail. Until then: **PPU activations stay on the CPU**
-(which is also where librkllmrt runs them — see the trace-capture finding).
+## What would change the verdict — and what won't
+The warm-context matrix above **rules out the "inject into a clocks-pinned-open context" approach** (the
+proposed "graph-swallowing interceptor"): a context with open clocks and a just-executed matmul still
+produced zero PPU writes. So the barrier is the **op semantics / missing setup**, not power state.
+
+The path to re-open this is therefore deeper RE, not injection:
+- Capture a *fuller* contiguous slice of the SDK forward (the ops immediately **preceding** the activation),
+  to recover whatever state/config the activation depends on, and replay the *whole* slice — not the
+  activation alone.
+- Or directly RE the PPU enable / PWL-table-load / addressing registers and build the op from first
+  principles, validating against the CPU reference in the **steep region (x≈0)** with tolerance < signal.
+
+Until one of those produces a verified standalone (or full-slice) PPU activation: **activations stay on the
+CPU** — which is exactly where librkllmrt runs them too (RMSNorm/RoPE/softmax on NEON; see the trace-capture
+finding). There is no evidence the RK3588 PPU activation path is usable from our open stack today.
