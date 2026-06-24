@@ -22,6 +22,9 @@ back (no substitution), dumping the raw output buffer. Run on the board (`sudo O
 
 - `0xc400` (fp16) = **−4.0** = the *input* value `x[0]`. `0xc3f7` ≈ −3.98 = `x[1]`. Every word is the
   **input sweep**, unchanged. The submit returned `rc=0` (no error, no timeout, no wedge) yet wrote nothing.
+- **Full-buffer scan (definitive):** `0 / 6144 u16 words changed from initial state` across the whole 12 KB
+  DMA region — not just offset 0. This rules out the "replay is alive but wrote to a different offset" case:
+  the submit performed **zero memory transactions**.
 - **Conclusion:** the PPU LUT/PWL block is inactive for a standalone offline replay — consistent with
   clock/power-gating or register isolation that only lifts during a full compiled-model graph. The op-mode
   / LUT-config writes captured from the SDK are insufficient to "wake" the block in isolation.
