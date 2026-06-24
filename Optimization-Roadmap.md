@@ -138,9 +138,18 @@ and dense prefill batches.** (Not MoE — there the chain is only 6%, repack 94%
   shared DDR) + concurrent-submit overhead — NOT an implementation bug (warmup-every-call fixed, per-core
   BOs, ioctl barrier, persistent pool all tried; each helped little). `run_multicore`'s 2.27× is specific
   to N-splitting ONE job (same bytes, compute split) — which librkllmrt's matmul doesn't even do.
-- 🔬 **Next (to push past 1.5×):** mirror librkllmrt's strategy — round-robin successive independent
-  chains across cores with ASYNC overlap over a long op stream (e.g. EAGLE-3 verification), rather than a
-  barriered split of one chain. Measure end-to-end there.
+- ✅ **DONE — async round-robin stream gets ~3× (`ork_mm_run_stream_i8`, ork-driver `888909f`).** Dispatch a
+  STREAM of independent matmuls to per-core pool workers that PULL the next task dynamically (atomic counter,
+  NO barrier) and run it single-core on their own core; a core finishing early grabs the next immediately →
+  cores pipeline, never idle on a sync. Measured (`chain_bench` vs single-core): **floor 3.1×, mid 3.7×, big
+  3.4× — consistently ~3×**, vs the barrier fan-out's 1.2–1.3×. **So the 1.5× ceiling was the barrier +
+  giant-per-core-chain structure, NOT DDR bandwidth** (earlier conclusion was wrong). Correct cold+warm (cold
+  double-passes to prime fresh NPU output buffers). Envelope: K%512==0 && K≤4096 && Bf (full-K schedule-valid
+  range; -3 otherwise). The barrier fan-out (`ORK_CHAIN_MC`) is now SUPERSEDED for independent matmuls.
+- 🔬 **Next:** (1) switch the MoE expert handler from `run_chain_i8` to `run_stream_i8` (3× the expert
+  compute — though MoE stays repack-bound until the int4/repack fix); (2) **latent-bug fix:** `run_chain_i8`
+  also uses full-K Bf for M>1 at any K≤10752 — add the same K%512==0/K≤4096 guard (down_proj K=768 would be
+  wrong); (3) EAGLE-3 verification as the end-to-end target.
 - ⚖️ **DMA-buffer tasks fall back to single-core** (multi-core ZC coherency race) — tracked separately in
   [Tier 7](#tier-7).
 
