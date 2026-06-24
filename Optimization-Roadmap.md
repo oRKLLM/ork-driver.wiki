@@ -127,14 +127,20 @@ and dense prefill batches.** (Not MoE — there the chain is only 6%, repack 94%
   Hung the board so badly it needed a smart-plug power-cycle. The kernel does not drive a single
   multi-core PC-chain submit this way — which is why `run_multicore` never used it. **Do not retry.**
 - ✅ **Option B — concurrent per-core single-core submits: LANDED & validated** (ork-driver `dc4038b`,
-  gated `ORK_CHAIN_MC`, default single-core). Splits the P programs into nc contiguous ranges (each a
-  self-contained single-core PC-chain whose last program raises the interrupt), one thread/core,
-  `core_mask=1<<i`, per-core task object `c->mtk[i]` into the shared read-only `c->regcmd`. Mirrors the
-  validated `run_multicore` mechanism. `test_matmul` S=4 K=2048(Sk=2) across 3 cores → mism=0, no wedge,
-  full make test green.
-- 🔬 **OPEN — the ~nc× speedup is UNMEASURED.** Only correctness + no-wedge are validated; the test
-  matmuls are too small to show the win. **Next: time a real batched chain (single-core vs `ORK_CHAIN_MC`)
-  — e.g. an EAGLE-3 verification batch — before relying on it.** Default stays off until perf-confirmed.
+  refined `8044f6f`/`edf75c4`; gated `ORK_CHAIN_MC`, default single-core). Per-core regcmd BO `c->mrc[i]`,
+  per-core task object `c->mtk[i]`, dispatched through the persistent pool with an ioctl barrier so all
+  cores submit together. **This is exactly the closed runtime's building block** — see the
+  [librkllmrt multi-core capture](Exp-2026-06-24-RKLLM-Multicore-Capture): librkllmrt issues ONLY
+  single-core submits (`core_mask` 0x1/0x2/0x4, **never 0x7**), 3–6 PC-chained tasks each, round-robined
+  across cores. So Option A (`0x7`) is confirmed dead; Option B is the right mechanism.
+- 📊 **MEASURED — 1.1–1.5× (not the theoretical 3×).** `tools/chain_bench`, RK3588: floor-bound ~1.15×,
+  compute/big-N ~1.5×. Ceiling is DDR bandwidth (N independent matmuls read N× the weight bytes through
+  shared DDR) + concurrent-submit overhead — NOT an implementation bug (warmup-every-call fixed, per-core
+  BOs, ioctl barrier, persistent pool all tried; each helped little). `run_multicore`'s 2.27× is specific
+  to N-splitting ONE job (same bytes, compute split) — which librkllmrt's matmul doesn't even do.
+- 🔬 **Next (to push past 1.5×):** mirror librkllmrt's strategy — round-robin successive independent
+  chains across cores with ASYNC overlap over a long op stream (e.g. EAGLE-3 verification), rather than a
+  barriered split of one chain. Measure end-to-end there.
 - ⚖️ **DMA-buffer tasks fall back to single-core** (multi-core ZC coherency race) — tracked separately in
   [Tier 7](#tier-7).
 
