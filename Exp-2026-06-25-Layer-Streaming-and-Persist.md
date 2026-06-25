@@ -91,3 +91,12 @@ independent unit), not `4 GiB/(n+1)`. When `expert_size ≤ 4 GiB/(cores+1)` the
 The router (run for the prefill batch) names the selected experts → prefetch exactly those. This hides the
 per-expert transfer (the current MoE-offload wall) under compute — potentially flipping MoE-on-NPU viable.
 Fall back to tiling only if an expert exceeds `4 GiB/(cores+1)`.
+
+**Large experts (e.g. 1.5 G → only ~2 slots fit):** keep the expert as the divisor and recover overlap by
+pipelining *within* the transfer. (a) Prefill/verify needs no prediction — the batch router is known, so
+double-buffer at expert granularity and stream the next expert's *tiles* into a slot as the current
+expert's tiles are consumed/freed (ork-driver already K/N-tiles each expert) → the transfer starts before
+the slot fully frees. (b) Decode/online: the next expert isn't known until the router fires, so
+**speculatively prefetch** the predicted expert (MoE routing is skewed — hot experts + cross-layer
+locality give a usable hit rate) and pipe its first tiles early; a wrong guess costs only spare bandwidth
+(abundant — 90%+), so speculate aggressively. Decode runs on the draft, so (b) is a secondary win.
