@@ -1,8 +1,11 @@
 # Phase 1B: PPU Piecewise-Linear (PWL) / Lookup-Table (LUT) — ❌ FAILED / INACTIVE STANDALONE
 
-**Status: ❌ NEGATIVE RESULT.** The captured PPU Sigmoid LUT/PWL `regcmd` **does not execute as a
-standalone replay** on RK3588 under the current kernel. The silicon requires full compiled-model-graph
-initialization; an isolated PPU submit returns success but performs no computation.
+**Status: ❌ CLOSED — not viable on the open stack with available data.** The PPU sequencer cleanly
+completes the **init/config** task (submit 0: `int_status=0x100` → fuzzes to the `0x300` completion mask,
+`rc=0`), but a faithful **compute** replay (submit 1) **times out and wedges the NPU** because the SDK trace
+truncated every buffer at 4 KB — the exec task's data beyond 4 KB was never captured. Re-capture is gated on
+the `sigmoid.rknn` model, which no longer exists. (The earlier "bit-exact" claim was a CPU-fallback artifact,
+retracted below.) **Activations remain on CPU/NEON.** Full forensics in the fuller-slice section at the bottom.
 
 ## Hypothesis (not supported)
 That replaying the SDK-captured 3-task PPU Sigmoid register stream (`task_number=1` with hardware
@@ -77,3 +80,51 @@ The path to re-open this is therefore deeper RE, not injection:
 Until one of those produces a verified standalone (or full-slice) PPU activation: **activations stay on the
 CPU** — which is exactly where librkllmrt runs them too (RMSNorm/RoPE/softmax on NEON; see the trace-capture
 finding). There is no evidence the RK3588 PPU activation path is usable from our open stack today.
+
+---
+
+## Fuller-slice replay (3-submit) — 2026-06-24: init runs clean, compute hits a capture-truncation wall
+
+We took the "capture a fuller slice" path above as far as the existing trace allows. `tools/slice_replay.c`
+reconstructs the **full 5-buffer topology** + the **persistent 7-task array** (`obj[0..6]` = two rounds of
+init/exec/clean with an `op_idx=3` task) from `examples/sigmoid_slice.h` (extracted from `~/sigmoid_trace.log`)
+and replays the SDK's **3-submit sequence** with register-encoded SDK→live address remapping.
+
+### `int_status=0x100` decoded from the driver (clean completion)
+From the Rockchip kernel `rknpu_job.c`: `rknpu_fuzz_status()` builds completion masks in **pairs**
+(`0x3, 0xc, 0x30, 0xc0, 0x300, 0xc00`). So **`0x100` (bit 8) fuzzes up to the `0x300` pair → matches
+`int_mask=0x300` → a clean completion**, not a fault. There is no separate fault/page-fault/opcode-error bit
+in that scheme; an error surfaces as the submit ioctl returning non-zero (timeout/`-EIO`).
+
+### Submit-by-submit result
+| submit | flags | subcore_task | tasks actually run | result |
+|---|---|---|---|---|
+| 0 | 0x5 | `{0,1}×3` | **only `obj[0]` (init)** | `rc=0`, `int_status[0]=0x100` → **clean** |
+| 1 | 0x1 | `{1,2}×3` | `obj[1]` exec (`op_idx=2`) + `obj[2]` | **errno 110 TIMEOUT → NPU wedge** (recovered via `RKNPU_ACT_RESET`) |
+| 2 | 0x5 | `{3,1}×3` | `obj[3]` | not reached |
+
+**Subcore mechanics (RE byproduct):** the top-level `task_number=3` is misleading — it's the
+**`subcore_task {task_start, task_number}`** that selects which tasks execute. Submit 0 ran *only* the init
+task (`obj[0]`), confirming submit 0 is a pure setup/config pass that writes no data by design.
+
+### Root cause of the submit-1 wedge: the 4 KB capture-truncation boundary
+The interposer dumps every buffer at a fixed **1024 u32 (4 KB) cap** — visible in the trace: handle 2
+(20 KB regcmd) and handle 3 (12 KB data) both show `(1024 u32 words)`. So **only the first 4 KB of each
+buffer was captured.** The compute task (`obj[1]` exec) reads weights/config/data from the **uncaptured
+regions beyond 4 KB**, so the reconstructed buffers are incomplete → the op enters an invalid state → the
+watchdog times out. (A secondary contribution from subcore/core-mask semantics can't be fully excluded, but
+the truncation alone is a sufficient cause.)
+
+### Why this is the wall
+Fixing it requires **re-capturing with the dump cap raised** — which needs the `sigmoid.rknn` model running
+through `run_rknn`/`librknnrt`. That model **no longer exists** on the board, and regenerating it needs
+`rknn-toolkit2` (Python, x86 host) to recompile a sigmoid ONNX. That is an external host/toolkit dependency,
+not a board task.
+
+### Verdict
+**The PPU sequencer accepts and cleanly completes the init/config task on the open stack** (a real,
+empirically-verified capability) — but a faithful **compute** replay is **blocked** by the trace's 4 KB
+buffer truncation, and re-capture is gated on the lost model. **No native PPU activation is achievable on the
+open stack with the data we have.** `tools/slice_replay.c` + `examples/sigmoid_slice.h` are committed
+(ork-driver `127ae78`, isolated under `tools/`/`examples/`, **not** in `make test`) and stand ready to re-run
+the instant a complete (un-truncated) trace exists. **Phase 1B closed; activations remain on CPU/NEON.**
