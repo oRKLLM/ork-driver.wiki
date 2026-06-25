@@ -65,3 +65,29 @@ End-to-end, forced streaming (1.7B, `ORK_WCACHE_BUDGET_MB=1000` < 1.7 GB so evic
 - A ggml-ork **DMA-buffer type** so input zero-copy reaches end-to-end.
 - DMA/compute overlap (prefetch layer N+1 while N computes) to keep streamed prefill compute-bound.
 - Wire the streamed 27B verifier into the EAGLE-3 spec-decode path.
+
+## Addendum — slice-buffered streaming (designed) + DDR-headroom measurement
+
+**DDR headroom (measured 2026-06-25, RK3588, governors pinned).** Sampled `dmc/load` + `rknpu/load`
+through a sustained 1.7B w8a8 prefill: during NPU-busy samples **DDR load was median 2%, max 13%**
+(`/sys/class/devfreq/dmc/load`), and NPU cores sat at **2–3%**. So the NPU is **submit/latency-bound,
+not bandwidth- or compute-bound** — there is **~90%+ spare LPDDR bandwidth** during operation. (Method:
+`tools`-free — a shell sampler around `llama-completion`, correlating DDR% with non-zero core load.)
+
+**Implication: a prefetch DMA hides trivially.** Streaming weights through the 4 GiB window can run a
+prefetch concurrent with NPU compute and the transfer disappears into the idle bus → **streamed prefill
+≈ resident prefill** (the transfer leaves the critical path). The pessimistic "2/3 floor" only applies if
+the bus were saturated; with 90%+ headroom the effective floor is near 100%.
+
+**Design — (N_cores + 1)-slice double/triple buffer.** Split the resident budget into slots; a prefetch
+thread fills slot `i+1` from the `.orkpack` mmap while the NPU computes slot `i`. With 3 cores, **4 slots**
+keeps all cores fed (3 ready) + 1 always loading → ~0 NPU downtime, provided `T_load(slot) ≤ T_compute`
+(holds for prefill, large M; not decode M=1 — decode stays on the resident draft). The 3 cores need
+*independent* units: within-matmul K/N tiles (ork-driver already tiles) or MoE experts.
+
+**MoE refinement — slot = expert native size.** For sparse MoE, size slots to the expert (the
+independent unit), not `4 GiB/(n+1)`. When `expert_size ≤ 4 GiB/(cores+1)` the expert is the divisor →
+`4 GiB/expert_size` slots (≥ cores+1; many more for small experts → deep prefetch queue, no fragmentation).
+The router (run for the prefill batch) names the selected experts → prefetch exactly those. This hides the
+per-expert transfer (the current MoE-offload wall) under compute — potentially flipping MoE-on-NPU viable.
+Fall back to tiling only if an expert exceeds `4 GiB/(cores+1)`.
