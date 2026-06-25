@@ -8,6 +8,22 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-25 — ✅ Layer-Streaming and `.orkpack` Persist (run models larger than the 4 GiB NPU window)
+**Tools:** `src/npu.c` (`ork_mm_free`/`ork_w_dump`/`ork_mm_load_i8`/arena) + `ggml-ork.cpp` (budgeted-LRU `wcache`, `.orkpack`, `ORK_EVICT_SRC`) + `tools/dma_probe.c`·`stream_probe.c`·`persist_probe.c` (RK3588, governors pinned)
+
+Established the **NPU IOMMU addresses only ~4 GiB at once** (hardware: `rk_iommu` 32-bit IOVA — `dma_probe` fails at exactly 4.23 GB in both CREATE-only and CREATE+mmap modes; v2's "40-bit" is physical-PTE reach, not the device IOVA). So a 13.5 GB int4 27B / 9 GB int8 9B **cannot be resident**. Added **streaming** (`ork_mm_free` reclaims IOVA on LRU eviction — `stream_probe` cycled 26.8 GB through the window, ≤256 MB resident; budgeted-LRU `wcache` ran a 9B with 0 wall-hits / 352 evicts) and **`.orkpack` persist** (self-populating disk cache of pre-tiled weights; `persist_probe` byte-identical roundtrip, load 8.3× faster than pack). Custom loader (`ORK_EVICT_SRC`) cut convert peak RAM 30 GB → 5.7 GB.
+
+| pass (1.7B forced-stream, budget 1000 MB) | wall | weights |
+|---|---|---|
+| CONVERT (build `.orkpack`) | 160 s | packed 336 |
+| RELOAD (load from `.orkpack`) | **31 s (5.2×)** | loaded 336, byte-identical output |
+
+**Verdict:** ✅ A model larger than the NPU's address window runs on the NPU (streaming), and the conversion is paid once then skipped (`.orkpack`) — the foundation for a streamed 27B *verify* in spec-decode. The 4 GiB cap is permanent; stream the verifier, never resident.
+
+Full writeup → **[Layer-Streaming and `.orkpack` Persist](Exp-2026-06-25-Layer-Streaming-and-Persist)**
+
+---
+
 ### 2026-06-24 — ✅ End-to-End RKLLM Trace Capture and Zero-Overhead wait-chaining
 **Tools:** `tools/regcmd_capture.c` + `tools/parse_trace.py` + `src/npu.c` (RK3588, governors pinned)
 
