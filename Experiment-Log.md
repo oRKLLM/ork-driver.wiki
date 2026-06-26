@@ -8,6 +8,17 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-26 — ✅ MoE Expert FFN GEMM on the NPU — Milestone M0 viability (Qwen3-A3B)
+**Tools:** `tools/moe_expert_probe.c` (`1840abb`) · `src/npu.c` (`ORK_DIRECT_I4` `570cb68`; `chan_scales_f32` NULL-guard `980cea9`) (RK3588, governors pinned)
+
+Milestone **M0** of the MoE-on-NPU saturation build, isolating just the per-expert FFN **GEMM** (the prior [MoE Expert Offload](Exp-2026-06-23-MoE-Expert-Offload) ~7×-under-CPU was an *integration* number walled by the CPU-side Q4_K→int8 repack, not the NPU). With the new primitives — **direct int4→int8 tiled inflate** (`ORK_DIRECT_I4`, skips the f32 round-trip) + cacheable 0x403 fill — the NPU **beats CPU at every Qwen3-A3B expert shape** (gate/up K2048×N768, down K768×N2048, + 4096/1408) and **every per-expert M∈{8..128}: 3–10× at M=8, no crossover**, bit-exact vs the CPU int8 reference. The direct inflate cut per-expert weight materialization **16–30×** → cost collapses to the GEMM itself. **Dispatch:** `run_i8` (single submit) is already multi-core (auto-tuner spreads N-tiles over 3 cores); `run_chain_i8` is single-core (slower/expert) → use `run_stream_i8` for chainable gate/up (`K%512==0`, `K≤4096`), `run_i8` for down. **Caveat:** CPU baseline was single-thread NEON; a 4-thread CPU GEMM narrows the M=8 margin to ~1.5–2.5× — NPU still wins **and frees all 4 CPU cores** (the saturation goal).
+
+**Verdict:** ✅ **VIABLE** — flips the matmul-level go/no-go the integrated ~7× couldn't. **Follow-on (M1a):** the mixed-`.orkpack` convert does NOT yet persist routed `_exps`/`MUL_MAT_ID` expert tensors (the backbone incl. router + dense shared-expert does).
+
+Full writeup → **[MoE Expert FFN GEMM on the NPU — M0 viability](Exp-2026-06-26-MoE-Expert-NPU-Viability)**
+
+---
+
 ### 2026-06-26 — ✅ dma_buf Fill Bandwidth — the write-combine wall, the cacheable fix, and direct int4→int8 inflate
 **Tools:** `tools/prefetch_headroom.c` (`f959e49`) · `tools/disk_stream_bench.c` (`f3ef81a`) · `tools/dmabuf_fill_probe.c` (`c70f71d`) · `src/npu.c` (`ork_dma_alloc` flags `b53c59b`; `ORK_DIRECT_I4` `570cb68`) (RK3588, governors pinned)
 

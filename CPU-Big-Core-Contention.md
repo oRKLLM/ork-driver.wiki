@@ -31,8 +31,22 @@ Three points isolate the cause to oRKLLM's *big-core presence*, not the NPU. ork
 - **Permanent (oRKLLM):** shipped in oRKLLM `alpha` (`perf_governor.js`) — inference runs in forked workers, so the orchestration process self-pins to **little** cores at startup (`pinOrchestrationToLittle`) and each forked inference worker pins to **big** cores (`pinWorkerToBig`); big.LITTLE is detected from `cpu_capacity` (no-op on uniform-core SoCs). So oRKLLM stays resident for the dashboard *and* its own inference still gets the big cores.
 - **Possible ork-driver hardening (not done):** raise the submit thread's scheduling priority (`nice` / `SCHED_RR`) so it preempts idle pollers even when co-located — more robust than affinity, but needs privileges.
 
+## IRQ affinity / core isolation (a distinct tuning lever)
+
+The big-core *thread* pin above is about where the **submit threads** run. A separate, often-conflated lever is where the **hardware-IRQ handlers** run. They want **opposite** placement:
+
+- **Submit *threads* → big cores (A76):** low submit latency (the existing `pin_big_core()` / `ORK_NO_AFFINITY` mechanism above).
+- **HW-IRQ *handlers* → little cores (A55):** steer the `rknpu` (NPU) and `galcore` (Mali) hardware IRQs to the A55 little cores so they **don't preempt** the A76 cores running the NEON int4→int8 prefetch/expand pipeline. An IRQ handler firing on a big core context-switches it **mid-compute** — exactly what you don't want on the cores doing the inflate/expand work.
+
+So the rule is: submit threads on big, IRQ handlers on little — not a contradiction, two different schedulable entities with opposite needs. Steer IRQs via `/proc/irq/<n>/smp_affinity` for the `rknpu` and `galcore` interrupt lines (mask to cpus 0–3).
+
+This becomes **critical once the tile-streamed prefetch pipeline (M2 — see [Optimization Roadmap](Optimization-Roadmap) / [Heterogeneous Serving](Heterogeneous-Serving-and-Scheduling)) is live**, because that pipeline keeps the A76 cores busy expanding/tiling the next slices on the NPU's critical path — an IRQ preemption there directly stalls the matmul feed. (For the current decode-only path the big-core *thread* contention above dominates; IRQ steering is a saturation-pipeline lever.)
+
+**Already-covered (no separate work needed):** NPU-IOVA anti-fragmentation does **NOT** need a separate paged allocator — the IOMMU already maps scattered physical pages → contiguous IOVA, and the M2 tile-streaming uses **uniform fixed-size tile buffers** (a de-facto slab allocator), so fragmentation doesn't arise.
+
 ## Takeaways
 
 - Before declaring an NPU/decode regression, check what *else* is on the big cores. The fix is scheduling, not the NPU.
+- Submit *threads* want big cores; HW-IRQ *handlers* want little cores — opposite placement, becomes load-bearing under the M2 prefetch pipeline.
 - This is distinct from the **`make test` single-command-queue** caveat (a *wedged* submit blocks the next) — that is a real NPU-queue property; this page is about CPU scheduling between live processes.
 - See also [[Performance]], the `decode-bottleneck` finding, and oRKLLM's `perf_governor.js`.
