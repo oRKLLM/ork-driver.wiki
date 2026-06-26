@@ -8,6 +8,41 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-26 — ✅ dma_buf Fill Bandwidth — the write-combine wall, the cacheable fix, and direct int4→int8 inflate
+**Tools:** `tools/prefetch_headroom.c` (`f959e49`) · `tools/disk_stream_bench.c` (`f3ef81a`) · `tools/dmabuf_fill_probe.c` (`c70f71d`) · `src/npu.c` (`ork_dma_alloc` flags `b53c59b`; `ORK_DIRECT_I4` `570cb68`) (RK3588, governors pinned)
+
+Streamed-prefill prep (int4 inflate + tile into the resident DMA buffer) is **6–26× the matmul at M≤128 and TILE/transfer-bound** — and since `t_tile` is M-independent while `t_npu ∝ M`, the prefetch-viable crossover is **large-M (prefill), not decode**. The fill was pinned at a flat **~1 GB/s** — but that was an **artifact of benching `ork_dma_alloc`'s write-combine zero-copy flag (0x401)**, not slow RAM: the production weight tiles already use **cacheable 0x403**. Benched correctly, **cacheable + clean-before bsync = ~10 GB/s (8.3–8.8×)**, NPU read correct (cached `memcpy` ~12 GB/s; NEON `stnp` doesn't help the WC path — the uncached write *is* the wall). A second lever, a **direct int4→int8 tiled inflate** (`ORK_DIRECT_I4`) skipping the f32 round-trip, adds **2.2–2.7× UNIFORM / 3.6–4.9× NF4**, **bit-identical**. disk/mmap-warm == RAM (page cache hides it, 0.5% delta); cold disk only matters when the model exceeds RAM.
+
+| fill path | bandwidth |
+|---|---|
+| write-combine 0x401 (artifact) | ~1.06–1.14 GB/s |
+| **cacheable 0x403 + clean-before bsync** | **~10 GB/s (8.3–8.8×)** |
+
+**Verdict:** ✅ The "1 GB/s wall" was a benchmarking artifact; production cacheable tiles run ~10 GB/s, and the direct inflate makes the nibble inflate near-free. Levers compound (cacheable 8× × direct inflate 2–5×). **NEXT (identified):** clean-only `bsync(TO_DEVICE)` steady-state re-fill, and an on-chip **SRAM/NBUF** tier (`RKNPU_MEM_TRY_ALLOC_SRAM`).
+
+Full writeup → **[dma_buf Fill Bandwidth](Exp-2026-06-26-DMA-Buf-Fill-Bandwidth)**
+
+---
+
+### 2026-06-26 — ✅ NF4 Codebook, imatrix-Weighted Scale, and Mixed int8/int4 Precision (fp16-source quant)
+**Tools:** `src/npu.c` (`ork_mm_pack_i4a8`/`_im`, `ork_w_dump_i4a8`/`ork_mm_load_i4a8`, `ORK_NF4`/`ORK_SR`) · `tools/gguf_tier_map.c` (RK3588, governors pinned). Commits `dc782b2`, `93364b7`, `d656955`, `378045d`, `2c38a27`+`f78bc04`.
+
+Three accuracy levers on the int4-stored/int8-computed path: an **NF4 codebook** (bitsandbytes' 16 non-uniform levels, NEON `vqtbl1q_s8` inflate via an int8 LUT, `bscale=absmax/127`; reconstruction err on Gaussian weights **0.1102 < uniform-int4 0.1581**, RMS 0.873%); **stochastic rounding** into the bracketing NF4 levels (`ORK_SR`; a dot-product/PPL effect, *raises* per-weight RMS while removing accumulation bias); and an **imatrix-weighted per-channel scale** (`ork_mm_pack_i4a8_im`) — imatrix is per-INPUT-channel (K), scale per-OUTPUT-channel (N), so it can't re-weight a level pick; instead a **clip-ratio grid search** minimizes `Σ_k imatrix[k]·(w−dequant)²` → **6.4× weighted-error reduction**, `imatrix=NULL` byte-identical to absmax. Plus a compact **`'O4N1'` persist** (~½ the int8 dump, bit-identical reload, `d656955`) and **`gguf_tier_map`** (the allocation oracle: Qwen3-1.7B-Q4_K_M → 140 q4_K→int4 + 28 q6_K→int8, matches the convert split).
+
+| config (wikitext-2, 20 chunks, Qwen3-1.7B, board) | PPL |
+|---|---|
+| Q4_K_M native (CPU) | 10.92 |
+| all-int8 NPU (activation anchor) | 11.19 |
+| **fp16-values + Q4_K_M-allocation + imatrix + NF4 (ours)** | **11.33 (~58% int8 storage)** |
+| double-quant-from-Q4_K_M | 12.48 |
+| UD-Q4_K_XL | 17.91 |
+
+**Verdict:** ✅ Mixed int8 + int4-NF4 from the **fp16 source** with imatrix scales = **11.33 PPL @ ~58% int8 storage**, beating double-quant by −1.15 → validates **"fp16 is the source; the mixed GGUF is an allocation oracle only, never re-quant its bytes."** Residual gap to Q4_K_M = the int8-ACTIVATION cost (bounded by the all-int8 anchor), not the weights.
+
+Full writeup → **[NF4 Codebook, imatrix, and Mixed Precision](Exp-2026-06-26-NF4-Imatrix-Mixed-Precision)**
+
+---
+
 ### 2026-06-25 — ✅ Layer-Streaming and `.orkpack` Persist (run models larger than the 4 GiB NPU window)
 **Tools:** `src/npu.c` (`ork_mm_free`/`ork_w_dump`/`ork_mm_load_i8`/arena) + `ggml-ork.cpp` (budgeted-LRU `wcache`, `.orkpack`, `ORK_EVICT_SRC`) + `tools/dma_probe.c`·`stream_probe.c`·`persist_probe.c` (RK3588, governors pinned)
 

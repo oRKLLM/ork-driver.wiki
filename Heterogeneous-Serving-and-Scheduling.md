@@ -89,6 +89,49 @@ payoff is largest for **multi-model / latency-fairness** serving, less so for si
 5. **GPU + CPU backends** — add the Mali GPU as a second *decode* backend for overlap while the NPU
    runs prefill; CPU for overflow/ops. Device routing by bottleneck-complementarity + availability.
 
+## Phase-aware saturation architecture (the NORTH STAR — run the largest model on the 32 GB SBC)
+
+The goal: saturate **all four resources** (NPU, Mali GPU, CPU, memory) with no idle bubbles, so the biggest possible model runs on one 32 GB RK3588. The shape of the answer is **phase-aware** — prefill and decode have opposite bottlenecks, so the right partitioning differs by phase. Grounded in the 2026-06-26 fill-bandwidth + mixed-quant findings ([[dma_buf Fill Bandwidth|Exp-2026-06-26-DMA-Buf-Fill-Bandwidth]], [[NF4/imatrix Mixed Precision|Exp-2026-06-26-NF4-Imatrix-Mixed-Precision]]) and the 4 GiB IOVA cap ([[Layer-Streaming|Exp-2026-06-25-Layer-Streaming-and-Persist]]).
+
+### 1. Memory = UMA, fit-by-partition
+
+All three engines share one LPDDR pool (UMA). Key facts that shape the layout:
+
+- **The NPU runs int8** (same-precision MAC). So a w4a8 weight resident *on the NPU* occupies its dma_buf **as int8** — the int4 footprint win is in the **source/disk** and in **GPU/CPU consumption** (they can run int4 natively), **not** in NPU residency. Plan NPU residency in int8 bytes.
+- **The 4 GiB IOVA cap** is carved out of the 32 GB (the IOMMU addresses ≤4 GiB at once — hardware).
+- **FIT-BY-PARTITION beats streaming for residency.** A ~35B mixed model (~20 GB) fits **resident across engines**: the int8-tier tensors (attn/q6_K) on the **NPU (≤4 GiB)**, the int4-bulk (FFN/q4_K) **native on CPU/GPU (~28 GB headroom)**, plus the KV cache. Streaming layers through the 4 GiB window is the **fallback** — and it's **bandwidth-walled for decode** (every weight read once/token), so it's a prefill/verify tool, not a decode path.
+
+### 2. Prefill = compute-bound → NPU-centric
+
+Prefill reuses each weight across M positions → compute-bound. The NPU's ~6 TOPS int8 **≫** CPU NEON or Mali int8, so:
+
+- **Don't partition the matmul across slower engines** — layer latency = the **slowest** engine, so handing matmul tiles to the CPU/GPU *starves* the NPU and makes the layer slower, not faster.
+- **CPU/GPU FEED the NPU instead:** prefetch + inflate the next slices into the resident dma_buf (the Tier 9 fill chain), run the non-matmul ops (RMSNorm/RoPE/softmax/SwiGLU), gather activations. They keep the NPU's critical path matmul-only.
+
+### 3. Decode = bandwidth-bound → partition for additive bandwidth
+
+Decode reads every weight once per token → memory-bound. Here partitioning **does** help, because splitting *tensors* across engines gives **additive bandwidth** (each engine pulls its share from its own access pattern):
+
+- **int4 tensors → GPU/CPU native zero-copy** (they run int4 directly, no inflate); **int8 tensors → NPU resident**.
+- Only the **tiny activations** cross engines (cheap); weights stay put.
+- **Amdahl-limited to ~1.5–2×** by the serial dependency chain (layers are sequential; you can't overlap layer N+1's matmul before N finishes), not the naive sum-of-bandwidths.
+
+### 4. Speculation unifies the two phases
+
+EAGLE-3 maps cleanly onto the split:
+
+- **Verify (M=K, a multi-token forward) is compute-bound → NPU** (the NPU's sweet spot, the `run_stream_i8` ~3× target).
+- **Draft (M=1) → GPU.**
+- **verify-on-NPU ∥ draft-on-GPU** — opposite bottlenecks, genuine overlap, exactly the "pair opposite bottlenecks" principle above.
+
+### 5. One oracle drives engine assignment
+
+`gguf_tier_map`'s per-tensor `{int8|int4}` tier ([[NF4/imatrix|Exp-2026-06-26-NF4-Imatrix-Mixed-Precision]]) **doubles as the engine-assignment oracle**: int8-tier → NPU resident, int4-tier → GPU/CPU native. The same map that allocates precision allocates the device.
+
+### 6. Why you can't bit-pack two int4 into one int8 NPU MAC
+
+Tempting (halve the NPU residency), but **impossible**: `a8·b8` of nibble-packed operands produces cross-terms (`a_hi·b_lo + a_lo·b_hi`) that collide in the int32 accumulator, and **no LUT recovers it** (the accumulation already mixed the products). The NPU needs **one int4 per int8 lane**; the codebook/LUT lives in the **inflate** (Tier 9b), not in the MAC. So NPU residency is fundamentally int8-byte-bounded — which is exactly why §1 keeps the int4 bulk off the NPU.
+
 ## Costs / open questions
 
 - **Weight formats per device:** NPU wants int8 tiled (`[Ntile][Ktile][32][32]`), Mali wants its own
