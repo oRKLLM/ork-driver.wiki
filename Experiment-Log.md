@@ -8,6 +8,37 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-26 — ✅ MoE Routing Skew — sizing the hot-expert cache (M3-skew)
+**Tool/data:** `llama-moe-skew` (`~/llama.cpp/examples/moe-skew`) · `/tmp/skew_{lfm2,qwen36}.csv` (box `10.3.0.241`, CPU-only, no NPU)
+
+The [4 GiB IOVA wall](Exp-2026-06-26-MoE-Expert-Persist-and-IOVA-Wall) makes resident-all-experts impossible, so the [M3 hot-expert cache](Optimization-Roadmap#moe-saturation) only works if routing is **skewed**. Measured it via the contiguous **`ffn_moe_argsort`** tensor per layer (⚠️ GOTCHA: the `ffn_moe_topk` view is non-contiguous → reading it gives a FALSE "uniform" result). Profiled on the **UD-Q4 GGUF** (routing skew is precision-invariant + UD/k-quant keeps the router gate high-precision → q4 routing ≈ f16; an earlier f16-convert path was wasted effort). Both models SKEWED (Gini 0=uniform): **LFM2-8B-A1B** (32 exp, top-4) **0.44**; **Qwen3.6-35B-A3B** (256 exp, top-8, the deploy target) **0.65**. Skew RISES with layer depth (deeper/majority layers specialize → good for caching). Per-expert int8 only 3.15 MB on the 35B.
+
+| Qwen3.6-35B-A3B: pin top-K/layer | cache | decode hit-rate |
+|---|---|---|
+| 13 (5%) | 1.6 GB | 33% |
+| **26 (10%)** | **3.3 GB** | **48%** |
+| 51 (20%) | 6.4 GB | 67% |
+| 128 (50%) | 16 GB | 92% |
+
+**Verdict:** ✅ Hot-expert cache **VIABLE**. **Operating point ~3–3.5 GB cache (top ~26–28/256, ~10–11%/layer) → ~50% of decode expert lookups NPU-resident** (alongside the ~0.5–1 GB pinned backbone, within the 4 GiB window); cold ~50% → CPU/GPU; >50% hit (≥6 GB) exceeds the window → stream the tail. **Policy = per-LAYER top-K** (global pin underperforms). Confirms the Branch-A decode partition.
+
+Full writeup → **[MoE Routing Skew — sizing the hot-expert cache](Exp-2026-06-26-MoE-Routing-Skew)**
+
+---
+
+### 2026-06-26 — ✅ MoE Expert Persist/Load + the 4 GiB IOVA Wall (M1a)
+**Commits:** ggml-ork `c89cf8654` (synthetic per-expert key + persist/load) · ork-driver `6b0d568` (`ork_mm_load_i8` full-K `Bf`) (RK3588 `10.3.0.236` validate / box `10.3.0.241` convert, governors pinned)
+
+Implemented the sparse-MoE expert persist/load path so a mixed `.orkpack` captures the routed `_exps` (`MUL_MAT_ID`) tensors (before: backbone + router + dense shared-expert persisted, **ZERO** routed experts). ggml-ork `c89cf8654` gives each expert slice a **synthetic key `<name>#<e>`**, persists ALL `n_expert` slices via `ork_orkpack_tier` at convert, and on load calls `ork_mm_load_i8`/`ork_mm_load_i4a8` (read pre-tiled int8) instead of dequant+repack. ork-driver `6b0d568` makes `ork_mm_load_i8` rebuild the full-K `Bf` (gated `K%512==0 && K<=4096`) so disk-loaded int8 experts are first-class chain inputs. **Result (LFM2.5-8B-A1B):** `.orkpack` now has **2112 `_exps` entries (264 × 8)** vs 0 before; reload-from-disk NPU-expert output **bit-identical** to a CPU int8 reference (889 experts loaded from disk on a deterministic prompt). Gate = reload-vs-CPU-ref because the live NPU MoE path (mode 0) is itself broken on this model (pre-existing, orthogonal).
+
+★ **KEY FINDING:** running real experts on the NPU surfaced the **4 GiB IOVA cap for real** — an 8B MoE's int8 experts exceed 4 GiB, so `compute status -1` once ~**1909 distinct experts** accumulate resident (tokens correct up to the cut). **NOT a persist bug** — it's the wall that mandates streaming (M2) + a hot-expert cache (M3); resident-all-experts is impossible beyond a tiny model.
+
+**Verdict:** ✅ **M1a DONE** — routed experts persist and reload bit-identically; ★ the same run confirmed the 4 GiB IOVA wall bites real 8B MoE experts.
+
+Full writeup → **[MoE Expert Persist/Load + the 4 GiB IOVA Wall](Exp-2026-06-26-MoE-Expert-Persist-and-IOVA-Wall)**
+
+---
+
 ### 2026-06-26 — ✅ MoE Expert FFN GEMM on the NPU — Milestone M0 viability (Qwen3-A3B)
 **Tools:** `tools/moe_expert_probe.c` (`1840abb`) · `src/npu.c` (`ORK_DIRECT_I4` `570cb68`; `chan_scales_f32` NULL-guard `980cea9`) (RK3588, governors pinned)
 
