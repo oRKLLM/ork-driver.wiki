@@ -8,6 +8,22 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-27 — ✅ Zero-Copy Weight Import (dma-buf PRIME) + Fixed-Slot Streaming
+**Commit:** ork-driver `57feca4` (v0.4.0) · API `ork_dma_import`/`_sync`/`_free` + `ork_mm_load_i8_import` · uABI `src/rknpu_ioctl.h` (DRM PRIME fd↔handle, dma-heap alloc, dma_buf_sync) · test `tools/zerocopy_import_test.c`
+
+The closed runtime's `rknn_create_mem_from_fd` zero-copy import turned out to be **not a new ioctl** — an LD_PRELOAD strace showed it's an unused **input mode of `MEM_CREATE`**: `PRIME_FD_TO_HANDLE` (generic DRM, dma-buf fd → GEM handle) then `MEM_CREATE{handle≠0, flags=0, size=0}` ⇒ the kernel IOMMU-maps the **existing** pages, no alloc/copy. Built it: a dma-heap buffer of pre-tiled weights imported as a matmul tensor is read directly by the NPU, **bit-exact** vs alloc+copy, `make test` green. **★ Coherency bug found+fixed:** rknpu's `MEM_SYNC` does NOT flush a *foreign* imported cacheable dma-buf (only its own buffers) → all-wrong output on the cacheable `system` heap; fix = the dma-buf's **own** `DMA_BUF_IOCTL_SYNC` (START|WRITE / END|WRITE) around the CPU fill → correct and fast. A **fixed-uniform-size-slot** pool cycled a **4295 MB working set / 1024 swaps through one slot → 0 fails, 0 mismatches** — the earlier streaming wall was *variable-size* `MEM_CREATE/DESTROY` churn, not the swap.
+
+| metric | alloc+copy | **import** |
+|---|---|---|
+| weight load (K2048×N512 … K512×N256) | 1× | **2.2–4.4×** |
+| per-swap (16 MB expert) | 53.2 ms | **25.2 ms (2.1×)** |
+
+**Verdict:** ✅ Zero-copy import + uniform fixed-slot streaming, on the **existing** uABI — load 2.2–4.4×, swap 2.1×, crash-free past 4 GiB churn. ⚠️ Does **NOT** escape the [4 GiB IOVA cap](Exp-2026-06-26-MoE-Expert-Persist-and-IOVA-Wall) (imported `dma_addr` still 32-bit) or change M=1 decode bandwidth — the win is the eliminated copy in the M>1 streaming swap/load path. **NEXT:** wire `ork_mm_load_i8_import` into the ggml-ork streaming path (27B/35B verify / MoE) for the end-to-end number.
+
+Full writeup → **[Zero-Copy Weight Import + Fixed-Slot Streaming](Exp-2026-06-27-Zero-Copy-Weight-Import)**
+
+---
+
 ### 2026-06-26 — ✅ MoE Decode Partition (M1b) + the "21 ms submit floor" that wasn't
 **Commits:** ggml-ork `edf5e855b` (M1b hot-expert partition) · ggml-ork `a72692188` (cold-path `vec_dot` reuse) · ork-driver `dd6e7e6` (v0.3.5) · probe `tools/moe_m1_probe.c` · knobs `ORK_MOE_HOT=<K>` / `ORK_MOE_HOT_GIB` / `ORK_PROFILE=1`
 
