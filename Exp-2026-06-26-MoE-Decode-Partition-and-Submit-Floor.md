@@ -73,6 +73,32 @@ A free+repack-each-rep microbench isolates the churn the partition suffers (8-sl
 3. **Size the no-EFAULT cache to the IOVA budget** (`hot_K=16` already holds 1.88 GiB EFAULT-free) → kills the thrash; the cap is per-tensor *count*, not bytes.
 4. **Re-benchmark decode only after experts are resident** — today's 0.15–0.70 t/s is thrash, not the mechanism, so it is not a valid measurement.
 
+---
+
+## ★ Update 2026-06-27 — M2 end-to-end decode: the micro-win does NOT survive M=1 (it loses), and why
+
+Built the full M2 path (persist `.orkpack` 7.77 GB int8 + `run_stream` hot experts + conformance gate routing the K=1792 `ffn_down` to CPU + cold-CPU `vec_dot`) and benched LFM2.5-8B-A1B decode vs the CPU reference, `-t 4`, governors at max:
+
+| metric | M2 (best: HOT=4) | CPU (`ORK_OFF=1`) |
+|---|---|---|
+| prefill pp64 | ~10.6 t/s | **36.2** |
+| decode tg64 | **6.56** | **19.09** → M2 **~2.9× slower** |
+| peak resident | 0.602 GiB | — |
+| hit-rate | 16.8 % | — |
+| EFAULT | 0 | — |
+
+**Verdict: M2 LOSES at M=1 decode (~2.9×). NOT a default — kept behind `ORK_MOE_NPU` (off by default), NOT recommended on RK3588-class hardware.** The resident GEMM is fine; three RK3588-specific walls sink the end-to-end case:
+
+1. **Usable IOVA is only ~1.2 GiB, not ~3.5.** The GGUF backbone weights already consume ~2.8 GiB of the 4 GiB cap, so the hot cache maxes out ~HOT=4 (16.8 % hit); HOT=16 **EFAULTs**. (Corrects this page's earlier "hot_K=16 holds 1.88 GiB" — that ignored the resident backbone.)
+2. **The cold-expert path is memory-BANDWIDTH-bound, not thread-bound.** Each cold expert re-reads its full ~3.67 MB weight from DRAM per token; a row-parallel rewrite was neutral (`COLD_THREADS=1` 770 µs vs threaded 688 µs). A per-expert GEMV **structurally loses to ggml's fused, cache-blocked batched `MUL_MAT_ID`**. With ~83 % of experts cold, this dominates.
+3. **`ork_mm_load_i8` is 5.9 ms/load** (rebuilds the full-K `Bf`: un-tile→re-tile + per-tile bsync + a 2nd DMA buffer) — a frozen-submodule cost paid per first-touch. (Persist *was* working — the earlier "176 live-packs" was a mislabeled counter; they're disk loads, 0 packs.)
+
+**Structural floors no knob fixes:** `ffn_down` (K=1792, not chain-conforming) is *always* CPU-cold (~88 cold GEMVs/token); 4-of-32 experts/token thrashes a small resident cap.
+
+**The lever is M>1, not residency.** At M=1 every cost is per-token and un-amortized and the cold majority is memory-bound. At M>1 (batched verify / prefill) the 5.9 ms load + the NPU submit amortize across tokens, and the cold GEMV becomes a real M-row GEMM (**compute-bound → competitive**). Closing M=1 specifically would need frozen-layer work (a cheaper `ork_mm_load_i8` that skips the `Bf` rebuild for decode shapes; NPU-enabling K=1792; or routing cold experts to ggml's native batched kernel).
+
+**Disposition (per the "keep ruled-out approaches runnable behind env flags" rule):** M2 is preserved as an **experimental, default-OFF** setting (`ORK_MOE_NPU`), wired into oRKLLM with an **RK3588 "not recommended" disclaimer**. **Revisit when:** a wider-IOVA device (no 32-bit IOMMU), DDR5 / higher bandwidth, or the M>1 batched-verify path.
+
 ### Honesty / caveats
 - CPU reference: my NEON probe 73–76 µs; the integration's threaded ggml `vec_dot` 194–214 µs; an earlier note quoted 590 µs. The verdict (resident NPU 54–67 µs) holds against **all three**.
 - The probe was built against submodule `15cb782` (v0.3.4+15); the integration pins `dd6e7e6` (v0.3.5) — adjacent versions, identical chain/stream/envelope semantics.

@@ -18,7 +18,7 @@ Wired the **decode partition (M1b)** into ggml-ork — backbone pinned + a stati
 | gate/up 2048×512 | 281 µs | 165 µs | **67 µs** | 73 µs | NPU 1.10× |
 | down 512×2048 | 212 µs | 172 µs | **54 µs** | 76 µs | NPU 1.41× |
 
-**Verdict:** ✅ **MoE-on-NPU decode back in play** — the resident GEMM beats CPU even at M=1; the long "dead end" was repack/thrash/single-core, not the GEMM. Path (micro-validated; end-to-end re-bench = open **M2**): **persist `.orkpack`** (kills live-pack) + **`run_chain_i8`→`run_stream_i8`** (2.5× resident) + **size the no-EFAULT cache to the IOVA budget** (kills thrash), then re-bench.
+**Verdict (updated 2026-06-27 — M2 end-to-end):** the resident GEMM beats CPU at the micro level, but the **end-to-end M2 decode LOSES on RK3588: 6.56 t/s vs CPU 19.09 (~2.9× slower)**. Walls are RK3588-specific: usable IOVA only ~1.2 GiB (GGUF backbone eats ~2.8 of 4 → max ~17 % hit), the cold-expert per-GEMV is **memory-bandwidth-bound** (loses to ggml's fused batched `MUL_MAT_ID`), and `ork_mm_load_i8` is 5.9 ms/load (Bf rebuild). **The lever is M>1 (batched verify/prefill), not residency** — there load+submit amortize and cold becomes compute-bound. ⚖️ **Kept as an experimental, default-OFF setting (`ORK_MOE_NPU`), wired into oRKLLM with an RK3588 "not recommended" disclaimer; revisit on wider-IOVA / DDR5 hardware or the M>1 path.**
 
 Full writeup → **[MoE Decode Partition + the "21 ms submit floor" that wasn't](Exp-2026-06-26-MoE-Decode-Partition-and-Submit-Floor)**
 
