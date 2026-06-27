@@ -8,6 +8,25 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-27 — ✅ Prefetch-Overlap Measurement + RAM-Resident Stream Pool
+**Commit:** ork-driver `a443b64` (v0.5.0) · probe `tools/stream_prefetch_probe.c` · API `ork_stage_*` / `ork_stream_pool_*` / `ork_mm_load_i4a8_import`
+
+Measured the int4-streaming swap (FILL int4→int8 inflate+tile into a non-mapped staging dma-buf → MAP `MEM_CREATE` import → SUBMIT, with a prefetch thread running FILL(N+1) behind SUBMIT(N)). **MAP is cheap (48–169 µs); `MEM_DESTROY` UNMAP is expensive (~0.5–2 ms) — the irreducible per-swap killer.** A transient unmap-every-swap ring therefore LOSES (overlap only ~1.0–1.17×, never reaches `t_submit`; the fill hides only at crossover **M ≈ 256**). But this *validates* the RAM-resident-cache design: since unmap is the dear op, cache the **inflated int8 in RAM**, keep hot entries **mapped**, and **unmap only on eviction** — a hit pays just the cheap map and never re-inflates. Realizes the [routing-skew](Exp-2026-06-26-MoE-Routing-Skew) hit-rate lever in **RAM budget (8–15 GiB)** vs the **1.2 GiB usable IOVA** that capped the old cache.
+
+| op | cost | verdict |
+|---|---|---|
+| map (`MEM_CREATE` import) | 48–169 µs | cheap |
+| **unmap (`MEM_DESTROY`)** | **~0.5–2 ms** | **expensive — don't unmap per swap** |
+| fill (int4→int8 inflate+tile) | 0.4 ms (1 MB) – 2.7 ms (4 MB) | hides behind submit at M ≳ 256 |
+
+Built `ork_stream_pool_*` (RAM-resident inflated-int8 cache; `add_i8`/`add_i4a8`; cheap map/run/unmap; entries persist across unmap; LRU policy left to the caller) + `ork_mm_load_i4a8_import`. All bit-exact vs CPU ref, `make test` green.
+
+**Verdict:** ✅ RAM-resident inflated-int8 cache with cheap map-on-hit + evict-time unmap is the right streaming structure — and the measurement is what ruled out the simpler unmap-every-swap ring. ⚠️ Wins M>1 prefill/verify (fill hides) + warm hits (cheap map, no re-inflate); not M=1 decode (un-hidden + bandwidth-bound), not the 4 GiB cap. **NEXT:** Step 2 — retarget ggml-ork's hot-expert/`wcache` LRU to RAM-int8 + map-on-hit via the pool, keeping hot entries mapped.
+
+Full writeup → **[Prefetch-Overlap + Stream Pool](Exp-2026-06-27-Prefetch-Overlap-and-Stream-Pool)**
+
+---
+
 ### 2026-06-27 — ✅ Zero-Copy Weight Import (dma-buf PRIME) + Fixed-Slot Streaming
 **Commit:** ork-driver `57feca4` (v0.4.0) · API `ork_dma_import`/`_sync`/`_free` + `ork_mm_load_i8_import` · uABI `src/rknpu_ioctl.h` (DRM PRIME fd↔handle, dma-heap alloc, dma_buf_sync) · test `tools/zerocopy_import_test.c`
 
