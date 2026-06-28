@@ -8,6 +8,20 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-28 — ⚖️ NPU Tiling Autotuner + K-Tiling → prefill is host-bound, not matmul-bound
+**Commit:** ork-driver `33905ff` (branch `re/rkllm-mtile-decode`, local) · `tools/autotune.c` · `ORK_KTILE` knob
+
+Built a per-shape NPU matmul tiling autotuner (sweep cores / M-N-subtile / K-tile, bit-exact-gate each, time warm `run_i8`, cache the winner) and ran it on the Qwen2.5-7B prefill shapes. It found a real matmul-level lever — **CBUF K-tiling lifts GOPS +36–60%** (KT=1024 raises the row-ceiling R 16→64: q/o_proj 700→1118, gate_up 731→994) — but **end-to-end pp256 was flat (11.96→11.46, ~16% of rkllm 73.6).** Decisive: a +36–60% matmul speedup moved prefill **0%** → **prefill is host-bound (ggml-ork CPU quant/dequant/scheduling), not NPU-matmul-bound.**
+
+| matmul GOPS (M=256, 3c) | default | KT=1024 | | pp256 | t/s |
+|---|---|---|---|---|---|
+| q_proj K3584×N3584 | 700 | **1118 (+60%)** | | default | 11.96 |
+| gate_up 3584×18944 | 731 | **994 (+36%)** | | ORK_KTILE | 11.46 (flat) |
+
+**Verdict:** ⚖️ Autotuner works + K-tiling is a genuine matmul win, but it doesn't move prefill — the 12→73.6 gap is host/ggml-ork-side, not the NPU matmul (which is already adequate; existing knobs saturated, core-count is the dominant lever and already default). Closes the NPU-side prefill arc (submit-floor → quant → tile-size → K-grouping → multi-task-M-offset[doesn't exist] → autotuner). `ORK_KTILE` gated-off; the matmul-GOPS win is **banked for the M>1 batched-verify (spec-decode) regime** where the matmul binds. Autotuner + K-tiling = durable reusable assets. **NEXT:** pivot to spec-decode. Full writeup → **[Tiling Autotuner + K-Tiling](Exp-2026-06-28-Tiling-Autotuner)**.
+
+---
+
 ### 2026-06-28 — ★★★ Multi-Domain Residence — the 4 GiB IOVA cap is PER-DOMAIN (BREAKTHROUGH)
 **Commit:** ork-driver `8bc4004` (`tools/domain_probe.c` + `ORK_IOMMU_DOMAIN` knob; `ork_npu_set_pack_domain` API)
 
