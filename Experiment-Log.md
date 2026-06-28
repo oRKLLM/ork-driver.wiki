@@ -8,6 +8,15 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-27 — ⚖️ Stream-Pool End-to-End: decode is churn-bound → route big-model decode to CPU
+**Commit:** ggml-ork `d2e8526e8` (board, `ORK_STREAM_POOL=1`, off by default; submodule → ork-driver a443b64)
+
+Wired the RAM-int8 stream pool into ggml-ork's streaming LRU and measured end-to-end. Bit-exact, **zero regression** at the resident budget — but **decode does not convert**: forced-stream 1.7B decode (`-n 8`, IOVA 1536 MB, RAM 22 GB) is **identical pool-on vs pool-off (0.03 t/s; resident ceiling 3.85)**. `ORK_PROFILE`: NPU compute is **~0.6% of the decode wall**; **~99% is per-token IOVA map/unmap churn** (~100–170 weights through the window every token, each `MEM_CREATE`+`MEM_DESTROY`). The pool removes inflate+copy, but that's not the bottleneck — the **4 GiB cap as churn** is, and the pool doesn't reduce it.
+
+**Verdict (banked):** ⚖️ NPU-streamed *decode* is churn-bound → **big-model decode runs on CPU (native Q4_K, fused, no churn)**; the NPU's lane is **resident-hot + M>1 prefill/verify**. The pool's open upside (M>1 prefill streaming — import removes the copy, prefetch hides the inflate at M ≳ 256) still needs a real **>4 GiB dense transformer** to demonstrate (the board has none — only Q4 MoE 27B + hybrid-SSM 9B). Detail folded into → **[Prefetch-Overlap + Stream Pool](Exp-2026-06-27-Prefetch-Overlap-and-Stream-Pool)**.
+
+---
+
 ### 2026-06-27 — ✅ Prefetch-Overlap Measurement + RAM-Resident Stream Pool
 **Commit:** ork-driver `a443b64` (v0.5.0) · probe `tools/stream_prefetch_probe.c` · API `ork_stage_*` / `ork_stream_pool_*` / `ork_mm_load_i4a8_import`
 
