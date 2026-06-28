@@ -8,6 +8,21 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-28 — ★★★ Multi-Domain Residence — the 4 GiB IOVA cap is PER-DOMAIN (BREAKTHROUGH)
+**Commit:** ork-driver `8bc4004` (`tools/domain_probe.c` + `ORK_IOMMU_DOMAIN` knob; `ork_npu_set_pack_domain` API)
+
+The RK3588 NPU's 32-bit IOVA limit is **per `iommu_domain_id`, not per device** — the rknpu driver exposes **up to 8 domains**, so **~32 GiB of weights can be NPU-resident at once** (ceiling = physical RAM, not IOVA). Reachable from a field already in `rknpu_ioctl.h` (`rknpu_mem_create.iommu_domain_id` + `rknpu_submit.iommu_domain_id`), **no kernel patch, no librknnrt, bit-exact.** Overturns the "[only ~4 GiB DMA-mappable → must stream](Exp-2026-06-25-Layer-Streaming-and-Persist)" conclusion. Found via: **arbiter** (librkllmrt beats CPU on a streamed 7.65 GiB w8a8 7B — **prefill 73.6 vs 15.7 = 4.7×, decode 4.05 vs 3.42** → big-model-on-NPU is *implementation*, not hardware) → **dump** (librkllmrt does **8 MEM_CREATE total, zero per-token churn**, residing 6.6 GiB across 2 domains; our stack did ~100–170 MEM_CREATE/token — the gap) → **de-risk** (confirmed from our uABI: 2 domains = 8.46 GB, 8 = 32.28 GB, domain-1 matmuls bit-exact).
+
+| domains | resident |
+|---|---|
+| 1 | 4.23 GB → EFAULT (the old "cap") |
+| 2 | **8.46 GB** |
+| 8 | **32.28 GB** (no EFAULT) |
+
+**Verdict:** ✅ Multi-domain residence escapes the 4 GiB cap for any model ≤ physical RAM — no streaming, zero churn, open uABI. Then beatable via int4 storage (~2× decode), SRAM tier (vendor uses none), async dispatch, submit fusion. **NEXT:** end-to-end 7B 2-domain residence (target librkllmrt 73.6/4.05) + 27B scale test (RAM-bound now). Full writeup → **[Multi-Domain Residence](Exp-2026-06-28-Multi-Domain-Residence)**.
+
+---
+
 ### 2026-06-27 — ⚖️ Stream-Pool End-to-End: decode is churn-bound → route big-model decode to CPU
 **Commit:** ggml-ork `d2e8526e8` (board, `ORK_STREAM_POOL=1`, off by default; submodule → ork-driver a443b64)
 

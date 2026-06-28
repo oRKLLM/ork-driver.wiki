@@ -1,5 +1,7 @@
 # Layer-Streaming and `.orkpack` Persist — running models larger than the NPU's address window
 
+> **⚠️ SUPERSEDED for models ≤ physical RAM (2026-06-28):** the "only ~4 GiB DMA-mappable → must stream" premise of this page is now known to be **per IOMMU-domain, not per-device.** The rknpu driver exposes up to 8 domains (~4 GiB each) → **~32 GiB residable without streaming.** See **[Multi-Domain Residence](Exp-2026-06-28-Multi-Domain-Residence)**. Streaming remains relevant only for models that exceed *physical RAM*; for anything that fits RAM, multi-domain residence (no streaming, zero per-token churn) is the path.
+
 **Tools:** `src/npu.c` (`ork_mm_free`, `ork_w_bytes`, `ork_w_dump`, `ork_mm_load_i8`, chunked weight arena), `ggml-ork.cpp` (budgeted-LRU `wcache`, `.orkpack` read/write, `ORK_EVICT_SRC`), `tools/dma_probe.c` · `tools/stream_probe.c` · `tools/persist_probe.c` (RK3588, governors pinned)
 
 ## TL;DR
