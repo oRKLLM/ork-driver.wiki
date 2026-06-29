@@ -8,6 +8,21 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-29 — ★★ Prefill Parity Grind → 31→40 t/s, and the matmul is *competitive* (gap is integration)
+**Commits:** ork-driver `main` (`af5bf78` per-N-slice chain prefill + `aceffb5` test_sn3; `cb99c1c` multi-domain Af fix) · ggml-ork fork branch (lever D attn_output routing, B′ NEON act-quant, C overlap gated)
+
+Lever-by-lever grind on Qwen2.5-7B-Q8_0 prefill, each measured + bit-exact-gated vs `librkllmrt` (**pp256 73.89 / decode 4.07**). **Net pp256 ~31 → ~40 (54% of rkllm).** Only two levers were big: **(1) per-N-slice chain prefill** — chain M-tiles within one N-slice buffer so wide-N gate/up stop going per-tile → **ioctls/matmul 55→5, pp256 30.94→36.11 (+16.7%)**; **(D) route `attn_output` to NPU** — a `strstr("output")` guard was over-matching `attn_output.weight` and forcing 28 [3584,3584] matmuls to CPU → **35.79→40.2 (+12.6%)**, one line. Three more measured null/neutral/tiny (B′ NEON chain-quant null; A fuse dequant→requant a *structural no-op* — 0 matmul→matmul edges, every matmul fed by a norm; C overlap ~3%, gated). Also fixed two push-blocker wedges (multi-domain SIGSEGV; chain-prefill Sn>1 errno-110) and repaired the build/`make test` suite.
+
+| | pp256 | ioctls/call | vs rkllm 73.89 |
+|---|---|---|---|
+| baseline (clean, resident) | 30.94 | 55 | 42% |
+| + lever 1 (per-N-slice chain) | 36.11 | **5.2** | 49% |
+| + lever D (attn_output→NPU) | **40.2** | 4.9 | **54%** |
+
+**The diagnostic (`rknn_vs_ork`, ork vs the closed RKNN matmul API):** ork-3core is **1.27–1.31×** of Rockchip's closed kernel on q/o + gate/up (fair layout — RKNN's "native" layout was 1.28× *slower*). So **the matmul is competitive; the 40→74 gap is host-side integration/engine, not a matmul wall.** Nuance: ork-1core is 3.5×/core slower than RKNN-1core (we use 3 cores to reach 1.3×) → the per-core kernel has real (hard) headroom. **Verdict:** ✅ +27% prefill banked; activation/dequant/quant levers spent, matmul competitive. **NEXT:** the per-core matmul kernel via regcmd RE (close the 3.5×/core gap) — a **both-regimes** win (prefill + decode/M=1 + future M>1 verify). Full writeup → **[Prefill Parity Grind](Exp-2026-06-29-Prefill-Parity-Grind)**.
+
+---
+
 ### 2026-06-28 — ⚖️ NPU Tiling Autotuner + K-Tiling → prefill is host-bound, not matmul-bound
 **Commit:** ork-driver `33905ff` (branch `re/rkllm-mtile-decode`, local) · `tools/autotune.c` · `ORK_KTILE` knob
 
