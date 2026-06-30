@@ -8,6 +8,20 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-30 — ★★ Decode: M=1 was single-core → `ORK_DECODE_MC` recovers 1.62×, then hits the same sync wall
+**Commit:** ork-driver `main` (`a95a655` `ORK_DECODE_MC` knob in `budget()`)
+
+The decode companion to the entry below. Per-core sampling of the **clean, resident** llama-server decode (churn 0) on Qwen2.5-7B-Q8_0 caught the resident decode running **single-core** — `budget()` hard-returned 1 core at M==1, so the big FFN projections (N/K=18944, which dominate the decode wall) ran on Core0 alone while Core1/2 sat idle. (The earlier "3-core 26%" reading was the *churny* llama-bench path masking it.) Gating that short-circuit behind `ORK_DECODE_MC=1` lets M=1 split N-tiles across all 3 cores:
+
+| | decode | NPU Core0/1/2 | hot CPU |
+|---|---|---|---|
+| default | 0.92 | **55 / 1 / 1 %** | cpu7=42% |
+| **ORK_DECODE_MC=1** | **1.49 (1.62×)** | **33 / 33 / 33 %** | cpu7=**62%** |
+
+Bit-exact vs CPU ref (`test_matmul`/`decode`/`layer` all `ALL OK`); **default-off** (small-N decode matmuls lose the multi-core barrier to the single-core dispatch floor). **`run_rr_chain` (no-barrier whole-matmul-per-core round-robin) scoped and rejected:** for the FFN-dominated decode the barrier N-split already puts all 3 cores on each big matmul (≈T/3); whole-matmul-per-core would use only the 2–3 independent matmuls/group (QKV=3, gate/up=2) at full T each — strictly worse. **Verdict:** ✅ real 1.62× banked; the residual 1.49→4.09 is the **same synchronous-execution wall** (NPU 33% / cpu7 62%, vs rkllm's NPU 91% / CPU 20%) — cross-node async in ggml-sched, upstream-scale. ⏭️ NPU-bound decode parity needs **M>1 batched/speculative verify**, not better M=1. Full writeup → **[Decode Multicore and the Sync Wall](Exp-2026-06-30-Decode-Multicore-and-the-Sync-Wall)**.
+
+---
+
 ### 2026-06-30 — ★★★ Prefill NPU Utilization → the gap is the *synchronous execution model*, not the matmul
 **Commits:** ork-driver `main` (`db46800` `tools/overlap_probe.c` diagnostic) · ggml-ork fork `master fc0d618c8` (recovered + committed working multi-domain resident build)
 
