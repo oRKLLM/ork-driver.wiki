@@ -51,4 +51,24 @@ There is also an irreducible piece: the decode chain is data-dependent (matmul B
 
 ✅ **Banked a real 1.62× decode win** (0.92 → 1.49, all 3 cores, bit-exact, `ORK_DECODE_MC=1`, default-off, ork-driver `a95a655`) from a single-core-at-M=1 default that per-core sampling exposed. ⚖️ `run_rr_chain` ruled out by analysis for the FFN-dominated decode shape. The residual 1.49 → 4.09 gap is the **synchronous-execution wall** (NPU 33 % / cpu7 62 %), identical to prefill — architecturally upstream, not an ork-driver tweak. ⏭️ The clean path to NPU-bound decode parity remains **M>1 batched / speculative verify** (EAGLE-3 / DFlash): each NPU submit then does 8–16 rows of real compute, the dispatch floor amortizes, and decode behaves like prefill (NPU busy, not starved) — sidestepping this wall instead of fighting it.
 
-**Artifacts:** ork-driver `a95a655` (`ORK_DECODE_MC` knob in `src/npu.c` `budget()`); per-core sampler `~/npu_samp2.sh` + `~/summ.awk` (board); clean decode measured via `llama-server` `/completion` (the churn-free decode tool).
+## Follow-up: does async CPU‖NPU overlap recover the sync wall? (prototype, validated but modest)
+
+To test the overlap lever directly — before anyone invests in upstream ggml-sched async work — `tools/async_decode_probe.c` (ork-driver `72b82e9`) runs the **real 7 decode projections** (M=1, resident) two ways: serial (`cpu_prep; run_i8`) vs async-pipelined (`run_i8_async; cpu_prep(next); wait`), with a real representative CPU-prep workload (activation requant + RMSNorm), sweeping the CPU/NPU ratio up to decode's measured ~1.9. Bit-exact gate throughout.
+
+Two configurations: the **stock** per-call async API, and a **persistent worker pinned to a free big core** (the production-shape fix — worker on cpu5, caller on cpu7, both big):
+
+| CPU/NPU ratio | sync (µs) | stock per-call | **persistent pinned** |
+|---|---|---|---|
+| 0.09 | ~30,000 | 0.91× | **1.08× (100% of ceiling)** |
+| 0.20 | 33,000 | 0.96× | **1.17×** |
+| 0.45 | 40,039 | 1.20× | **1.32×** |
+| 0.79 | 49,339 | 1.32× | 1.31× |
+| **1.9** (decode point) | 80,761 | 1.21× | **1.22× (80% of the 1.53× ceiling)** |
+
+**The mechanism works, but only with the right thread management — and even then it's incremental:**
+1. **Default thread affinity masks it to 1.00× (an ork-driver defect).** The *first* run showed a flat **1.00×**: `ork_mm_run_i8_async` is a bare `pthread_create` that **inherits the caller's CPU-affinity mask**, so ork's big-core pinning lands the worker *on the caller's own core* — they time-share instead of overlapping. `ORK_NO_AFFINITY=1` frees it but is the *wrong* fix — it unpins everything, so the worker can drift onto an **A55 little core** and lose more than it gains. **Correct fix: pin the async worker to a free *big* core (or the big-core set via a multi-bit mask), off both the caller's core and the A55s.**
+2. **Per-matmul spawn caps the stock path below the ceiling.** ~200 matmuls/token each pay a fresh `pthread_create` (negative at low ratios). **Fix: a *persistent* worker (created once, condvar-fed — ork already has exactly this in the `run_multicore` pool, `src/npu.c:2458`).** Validated above: the persistent pinned worker eliminates the spawn penalty (reaches 100% of ceiling at low ratio) and holds ~1.22–1.32× across the decode range, big-cores-only. Single-core and 3-core submit overlap near-identically at the decode ratio (the NPU isn't the bottleneck there), so overlap **composes** with `ORK_DECODE_MC` rather than competing.
+
+**Verdict:** ✅ async overlap is a **genuine ~1.22× lever at the decode operating point** (up to ~1.32× at balanced ratios), and the production fix is pinned-down: a persistent worker bound to the big-core set. But even the ceiling (~1.53× at this ratio) takes decode **1.49 → ~1.8–2.2, still ~0.5× of rkllm 4.09**, and it's **inert until ggml-ork is restructured to call the async API + supply independent work** (today it's fully synchronous). The M=1 residual is **weight-streaming bandwidth + dispatch floor**, which overlap can't touch (consistent with the prefill `overlap_probe` ~1.15× ceiling). So async-overlap **stacks** on the parity path rather than being it — that path remains M>1 batched/speculative verify.
+
+**Artifacts:** ork-driver `a95a655` (`ORK_DECODE_MC` knob in `src/npu.c` `budget()`), `72b82e9` (`tools/async_decode_probe.c`); per-core sampler `~/npu_samp2.sh` + `~/summ.awk` (board); clean decode measured via `llama-server` `/completion` (the churn-free decode tool).
