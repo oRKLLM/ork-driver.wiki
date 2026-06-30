@@ -8,6 +8,21 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-30 — ★★★ Weight-DMA amortization: raise the M-tile cap to the schedule max → ~2× single-core
+**Commit:** ork-driver `main` (`6775334`) · tool `tools/sparse_check.c` · docs AGENTS.md *"Weight-DMA amortization"*
+
+Characterized the residual single-core "per-row" gap from first principles: it's **weight-DMA-bound**, not row/compute-bound. `mc_prof` parametric sweeps show **µs/submit is flat vs rows** (mc=4→493, mc=31→516) but **∝ N** (228/510/914 at N=512/2048/4096 ≈ `130µs + 0.19µs/N-col`) — i.e. each M-tile submit re-streams the whole `K×N` weight from DRAM (~11 GB/s) and that dominates. So the lever is **rows per weight-stream**. The M-tile was capped at `R-1 = pow2_floor(2*cbuf/K)-1` (~31), a **disproven** "CBUF-resident rows" RE finding — activations stream, and `0x1010` is a neutral hint. The real bit-exact ceiling is the `0x1040` K-schedule, **`mg_max*64`** (full CPU-ref: `mc=mg_max*64` correct / `mc+1` miscomputes at every K — 704@K512, 320@K1024, 128@K2048, 64@K3584/4096).
+
+| shape (N=2048) | before (`R-1`) | after (`mg_max*64`) | |
+|---|---|---|---|
+| K=2048 1-core | 10691 | **5125** | **2.09×** |
+| K=2048 3-core | 4522 | **2778** | **1.63×** |
+| K=3584 1-core | 18155 | **12116** | **1.50×** |
+
+Default-on, no knob; `make test` fully green. Corrects the prior "[tile size is throughput-neutral](Exp-2026-06-28-Tiling-Autotuner)" reading (those tests never broke past mc=31). **Open:** end-to-end prefill (partly CPU-bound), the wide-K `K>4096` K-slice path (own caps), fp16 (latent large-tile bug). Full writeup → **[Weight-DMA Amortization](Exp-2026-06-30-Weight-DMA-Amortization)**.
+
+---
+
 ### 2026-06-30 — ★★ Decode: M=1 was single-core → `ORK_DECODE_MC` recovers 1.62×, then hits the same sync wall
 **Commit:** ork-driver `main` (`a95a655` `ORK_DECODE_MC` knob in `budget()`)
 
