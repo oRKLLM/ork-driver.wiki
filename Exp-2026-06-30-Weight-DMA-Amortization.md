@@ -78,6 +78,30 @@ M-tile was capped ~2–4× too small by a false CBUF-rows finding. Raising it to
 `mg_max*64` gives **~2.1× single-core / ~1.6× three-core at K=2048, ~1.5× at K=3584, bit-exact**.
 
 **Open follow-ups:** (1) end-to-end prefill gain (prefill is partly CPU-bound — quant/resolve — so the
-matmul win is partially hidden; measure with `llama-bench`); (2) the wide-K (`K>4096`) K-slice path
-still uses the old `4*R`/`(RB/2)/Kp` caps — same amortization opportunity, separate envelope; (3) fp16
-keeps its 32768-tile cap (latent large-tile M-scheduler bug).
+matmul win is partially hidden; measure with `llama-bench`).
+
+## Follow-up 2026-06-30 — wide-K (K>4096) is STRUCTURAL; fp16 cap is REAL (both closed)
+
+**Wide-K prefill (K>4096) does NOT get the amortization — both big-M-tile routes wedge the NPU:**
+- **Full-K-in-one-op past K≤4096: NOT VIABLE.** Bit-exact map (single-core, clean board, vs a working
+  K-slice baseline at the same K): K=6144 mc=16 (=R) → WEDGE, mc=32 → WEDGE; K=8192 mc=8 (=R) → WEDGE;
+  K=18944 mc=64 → WEDGE. The K-slice baseline at every one of those K is bit-exact. So it's the full-K
+  *submit itself* (96+ on-chip K-passes + the 0x1040 schedule clamped to 0x1b at huge Kp) that faults
+  past the envelope — not a small-mc/large-mc boundary. Root: full-K needs the M rows resident
+  (R=pow2_floor(2·cbuf/K)), and R collapses as K grows (16@K6144 → 8@K8192 → 4@K18944), below even the
+  K-slice's own per-slice tile.
+- **Category B (force the Kp=2048 K-slices to the full-K-style `mg_max*64`=128 tile via sched=1): WEDGE.**
+  The K-split `Bb` tile layout ≠ full-K `Bf`, so sched=1/mc>R on a partial accumulated slice faults
+  (it is NOT the same submit as the validated full-K Kp=2048 tile, as first assumed).
+- Viable wide-K path remains the existing **sched=0 K-slice** (`chunk=(RB/2)/Kp≈28` at Kp=2048, already
+  near the R=32 resident-row budget; ≤~10% headroom, and mc>R wedges like the above).
+
+**fp16 M-tile cap: the comment was RIGHT (not conservative like int8's R-1).** fp16's sched=1
+M-scheduler is bit-exact at mc≤8 and garbage at mc≥9 (K=2048), pinned exactly — a real limit, so the
+int8 `mg_max*64` lever does NOT transfer to fp16. Validating this surfaced + fixed a latent correctness
+bug: the single-core `run()` loop enabled fp16 sched=1 for Kp≥2048 (missing the `Kp<2048` guard the
+multi-core path has) → fp16 single-core K≥2048, M>8 produced GARBAGE (untested: examples are multi-core).
+Fixed (commit `4815fe6`) + single-core regression tests added (test_matmul fp16/int8, i4 int4).
+
+**Net:** the weight-DMA M-tile lever is an int8, K≤4096 win (~2×); wide-K and fp16 are at their
+structural limits. Tools: `tools/sparse_check.c`, `tools/fp16_sparse_check.c`.
