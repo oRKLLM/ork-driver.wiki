@@ -56,7 +56,9 @@ The double-buffer reaches ~95 % of the theoretical ceiling — the mechanism wor
 
 ## What's already done, and what's left
 
-Within the backend, the easy wins are **already in the committed code**: activation-quant and dequant are NEON + `#pragma omp parallel for`; submits are chained (lever-1 cut them 55→5/matmul); all 3 cores run. Pinning OpenMP to the big cores (`OMP_NUM_THREADS=4` + places) measured **45.05 vs 45.72 — no win**. The only remaining within-backend lever is pipelining `run_multicore`'s dispatch/copy — ~1.1× at best, moderate wedge risk, and lever-1 already minimized the submit count, so it was **not** pursued (poor risk/reward against the working build).
+Within the backend, the easy wins are **already in the committed code**: activation-quant and dequant are NEON + `#pragma omp parallel for`; submits are chained (lever-1 cut them 55→5/matmul); all 3 cores run. Pinning OpenMP to the big cores (`OMP_NUM_THREADS=4` + places) measured **45.05 vs 45.72 — no win**.
+
+The last within-backend candidate — **pipelining `run_multicore`** (overlap the host synth/copy/scatter behind the NPU submit) — was measured directly with a synth/ioctl timing split (`mc_prof`, committed `25f89ce`): the **NPU ioctl is 94–95% of per-submit time**, the synth (the part a double-buffer would hide) is **0.4%**, and the overlappable host total (copy+synth+scatter) gives a **theoretical pipeline ceiling of only ~1.06× (FFN) / ~1.10× (attn)** — before double-buffer/threading overhead. So it was **not** pursued: ~1.06× on the densest, most wedge-prone path is below the threshold worth risking the working build (measure-first paid off — no risky rewrite built for a capped ~5%).
 
 ## Verdict & next
 
