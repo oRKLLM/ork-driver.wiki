@@ -8,7 +8,23 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-06-30 — ★★★ Prefill NPU Utilization → the gap is the *synchronous execution model*, not the matmul
+**Commits:** ork-driver `main` (`db46800` `tools/overlap_probe.c` diagnostic) · ggml-ork fork `master fc0d618c8` (recovered + committed working multi-domain resident build)
+
+**Supersedes the next entry's "NEXT: regcmd-RE the per-core kernel" conclusion.** Per-core NPU+CPU utilization sampling (`/sys/kernel/debug/rknpu/load` + `/proc/stat`, 150 ms) on the recovered, committed, trustworthy build (pp512 45.3 / pp256 40.1, 10 GiB resident) vs a fresh rkllm reference (`rk_bench`, librkllmrt 1.2.3: prefill 68.9–72.1, decode 4.06):
+
+| | prefill | NPU Core0/1/2 | clock | hot CPU |
+|---|---|---|---|---|
+| ork | 45.3 | **38/40/41%** | 1000 MHz | cpu7=56% |
+| rkllm | 68.8 | **66/64/64%** | 1000 MHz | balanced |
+
+**Both use all 3 cores at max clock** — the matmul/multi-core/governor are *not* the lever. The gap is **per-core saturation (ork ~40% vs rkllm ~65%, ≈ the 1.52× throughput gap)**: ork's NPU idles ~60% *between* matmuls. Proven by `mc_prof` back-to-back (no graph) = **77%** vs live = **40%** — the delta is per-matmul CPU work the NPU can't overlap. Root cause in code: **ggml-ork is a synchronous BLAS-style backend** (quant→run_i8 blocking→dequant, nodes one at a time); NPU idles during quant/dequant, the serial `run_multicore` setup+copy on cpu7, and the between-matmul graph ops. New `overlap_probe` diagnostic bounds the within-backend overlap ceiling at **~1.15×** (the bigger overlap needs the next node's input = the same async wall). Easy wins already in code (NEON+OMP quant/dequant, chained submits, 3-core); OMP big-core pinning = no win (45.05 vs 45.72). **Verdict:** prefill banked at trustworthy **40.1 (0.56× rkllm)** with a fully-mapped, async-gated ceiling; the real lever is **cross-node async execution in ggml-sched** (architecturally hard, upstream-scale), so higher-leverage fronts are decode (0.22×) and the distributed/speculative path that puts the NPU on *separate* M>1 work. Full writeup → **[Prefill NPU Utilization and the Sync Wall](Exp-2026-06-30-Prefill-NPU-Utilization-and-the-Sync-Wall)**.
+
+---
+
 ### 2026-06-29 — ★★ Prefill Parity Grind → 31→40 t/s, and the matmul is *competitive* (gap is integration)
+> **⚠️ Superseded (2026-06-30):** the "matmul is the lever → regcmd-RE the per-core kernel next" conclusion came from a per-matmul comparison; direct per-core utilization sampling shows the matmul saturates fine (77% back-to-back) and the gap is the synchronous execution model — see the entry above. The 31→40 lever numbers were also measured on uncommitted dirty builds; the recovered, committed baseline is 40.1.
+
 **Commits:** ork-driver `main` (`af5bf78` per-N-slice chain prefill + `aceffb5` test_sn3; `cb99c1c` multi-domain Af fix) · ggml-ork fork branch (lever D attn_output routing, B′ NEON act-quant, C overlap gated)
 
 Lever-by-lever grind on Qwen2.5-7B-Q8_0 prefill, each measured + bit-exact-gated vs `librkllmrt` (**pp256 73.89 / decode 4.07**). **Net pp256 ~31 → ~40 (54% of rkllm).** Only two levers were big: **(1) per-N-slice chain prefill** — chain M-tiles within one N-slice buffer so wide-N gate/up stop going per-tile → **ioctls/matmul 55→5, pp256 30.94→36.11 (+16.7%)**; **(D) route `attn_output` to NPU** — a `strstr("output")` guard was over-matching `attn_output.weight` and forcing 28 [3584,3584] matmuls to CPU → **35.79→40.2 (+12.6%)**, one line. Three more measured null/neutral/tiny (B′ NEON chain-quant null; A fuse dequant→requant a *structural no-op* — 0 matmul→matmul edges, every matmul fed by a norm; C overlap ~3%, gated). Also fixed two push-blocker wedges (multi-domain SIGSEGV; chain-prefill Sn>1 errno-110) and repaired the build/`make test` suite.
