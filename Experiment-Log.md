@@ -8,6 +8,20 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-07-01 — ★★★ Multi-domain residence: proactive per-domain cap → 7B fully resident, prefill +1.45×
+**Commits:** ork-driver `bed4ccd` · llama.cpp-rockchip master `4f244e5c2` · tool `tools/domain_probe.c` · docs AGENTS.md
+
+The rk_iommu window is 32-bit (~4 GiB) **per `iommu_domain_id`**, so a >4 GiB model resides across several domains and each submit **zero-copy-swaps the active domain** (`dom_activate` parks/restores per-domain scratch; `domain_probe` confirms **8.32 GB across 2 domains**, distinct IOVA). The bug was residence *order*: filling one domain to its ~4.16 GiB **EFAULT soft-resets + corrupts the IOMMU**, so the next domain dies on its first tile. Fix: `ork_weight_domain()` byte-balances and **advances BEFORE the EFAULT** (3.0 GiB cap, below the measured ~4.16 GiB point) — no EFAULT, no soft-reset, clean hand-off. Plus: RAM-ceiling residency budget (no eviction/churn), auto `n_domains`, all-core pack/tiling, and a `.orkpack` version token (= library MAJOR) with zero-copy import load. (The `ork_stream_pool` was the *wrong* mechanism — it only matters beyond ~64 GiB; left off. The earlier "domains share 4 GiB" was a **62-commit-behind Frankenstein** checkout, not reality.)
+
+| Model | metric | ork | rkllm | |
+|---|---|---|---|---|
+| 7B-Q8_0 | pp256 | **57.98** | 73.89 | +1.45× vs our 36–40 baseline; 78% of rkllm |
+| 1.7B-Q8_0 | pp256 | **278** | 184 | **beats rkllm 1.51×** |
+
+7B resides 10.38 GiB across 4 domains, **churn≈0, 0 soft-resets**. Correct, not fast-but-wrong: **ORK PPL 7.84** (in the ~7–8 band; broken prefill would be NaN/>50) + `make test` quant-RMS + `domain_correct` bit-exact. **Open:** churn=3 (target 0); close the 7B-prefill gap to rkllm (partly CPU-bound). Full writeup → **[Multi-Domain Residence](Exp-2026-07-01-Multi-Domain-Residence)**.
+
+---
+
 ### 2026-06-30 — ★★★ Weight-DMA amortization: raise the M-tile cap to the schedule max → ~2× single-core
 **Commit:** ork-driver `main` (`6775334`) · tool `tools/sparse_check.c` · docs AGENTS.md *"Weight-DMA amortization"*
 
