@@ -8,6 +8,26 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-07-03 — ★★★ PPU fused-output stage LANDED: int8-output requantize validated + SiLU pipeline fully decoded
+**Commit:** ork-driver `main` `27a39ee` · `src/npu.c` (`set_i8_out8`, `set_i8_silu`, `ork_ppu_fuse_enabled`, `ork_npu_probe_i8_out8`, `ork_npu_probe_i8_silu[_cfg]`) · `src/regcmd_silu.h` · `examples/test_mm_i8_out8.c` (in `make test`) · grid scripts `build_silu_grid.py` · captures `ppu_captures/`
+
+Drove the PPU output-stage fusion from RE all the way to a landed, tested primitive. **Gated on the detected SoC** (`ork_ppu_fuse_enabled` returns 1 only on rk3588 via device-tree) — off elsewhere the CPU/NEON requant+activation path stays the default fallback (portability + known-good). Two results:
+
+**(1) int8-output requantize — LANDED + validated bit-exact.** The matmul emits `int8 = clamp(round_half_to_even(acc·mult >> shift))` in its output stage instead of int32 (6-reg delta to `REGCMD_I8`, RE'd from an `rknn_matmul` INT8→INT32 vs INT8→INT8 capture diff). `make test` runs `test_mm_i8_out8`: **mism=0** across M=1/32, K=512..4096, N..4096, identity + scaled requant. The rounding is **banker's (half-to-even)**, verified on silicon. This is the on-chip replacement for the CPU/NEON `f32→int8` pack between chained matmuls — the key to keeping a whole FFN NPU-resident (the chaining synergy).
+
+**(2) Fused SiLU — mechanism fully decoded + validated (RE scaffolding, gated).** Built a Linear+SiLU model grid across a weight-scale octave sweep, captured each under the interposer, and cracked the complete pipeline against silicon (a composite model reproduces the captured curve to ~2 int8):
+```
+ii = acc·R          (R = mult/2^shift, a SINGLE scale knob: sets both index AND output gain)
+idx = ii >> 6        (6 low bits = PWL interpolation weight)
+V16 = LUT[idx]*(1-frac) + LUT[idx+1]*frac    (FIXED silu·S curve, 2 banks, scale-independent)
+out_i8 = clamp( R·V16 + bias )               (bias = 0x4080, asymmetric zero-point)
+```
+Key findings: the SiLU **LUT is scale-independent** (one fixed curve, md5-identical across the grid — no per-scale LUT gen); only **4 registers** are scale-dependent (`0x4084/0x4088`=R with shift +1/octave, `0x4080` bias, `0x4068` unobserved); the index is **Q6 fixed-point PWL** (the `>>6` was the last structural piece); and the LUT x-domain is wide (~±115), silu's transition living in a narrow central index band. The parametric-RKNN-dump + post-requant-agnostic **staircase/const-LUT probes** were the tools that cracked it (blind register search was 2⁹⁶ and wedged the NPU). **Remaining** (well-defined engineering, not RE): bit-exact per-scale generator (`R=f(in_scale)`, one derivation from the extracted true scales), then EW-mul (SwiGLU), chain integration, ggml-ork wiring, benchmark.
+
+Full RE narrative + register tables + probe methods: `PPU_FUSED_ACTIVATION_WIP.md`.
+
+---
+
 ### 2026-07-03 — ★★ PPU fused-activation register map decoded: on-NPU SiLU/ReLU works, output verified
 **Files:** `PPU_FUSED_ACTIVATION_WIP.md` · scratch `build_pair.py` / `run_rknn.c` · interposer `tools/regcmd_capture.c` · captures `/tmp/{none,relu,silu}_cap.log` (board)
 
