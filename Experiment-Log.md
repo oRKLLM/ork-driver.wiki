@@ -8,6 +8,18 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-07-03 — ★★ PPU fused-activation register map decoded: on-NPU SiLU/ReLU works, output verified
+**Files:** `PPU_FUSED_ACTIVATION_WIP.md` · scratch `build_pair.py` / `run_rknn.c` · interposer `tools/regcmd_capture.c` · captures `/tmp/{none,relu,silu}_cap.log` (board)
+
+The standalone PPU-LUT replay was **closed** (Phase 1B: sigmoid replay wrote 0/6144 words — the PPU only comes live as a matmul/conv **output stage**, not standalone). This reopens the viable path and decodes it. Built rknn-toolkit2 2.3.2 (in the `rkllm-converter` x86_64 container on `.239`) and `build_pair.py` — **one seeded conv weight, exported 3× as none / +ReLU / +SiLU** so the *only* cross-model difference is the activation (killing the earlier random-weight diff confound). All three run on the NPU (`rknn_run ret=0`), and the **output buffer proves correct compute**: bare-conv int8 out `0f 12 17 0e…` → SiLU out `ae ad ac a4…` (the SiLU-transformed values). Two distinct fusion mechanisms fall out of the regcmd diff:
+
+- **ReLU / clamp = FREE** — 5 output-stage register writes, **no LUT, no extra program** (same 126+122+26-reg structure as bare conv, `enable=0x1d`). Key reg: `0x4080` → `0xff80` (= −128 = int8 zero-point = clamp-min = *the* ReLU), plus requant `0x4060/0x4084/0x4088` and `0x1184`.
+- **SiLU / GELU / sigmoid = LUT path** — `enable=0x18` + a 1097-reg program. `0x4100` = LUT index/bank port; **`0x4104` = LUT data port**, streamed with the quantized activation curve (captured a monotonic SiLU ramp `ff9d, ff9c, ff9b… 7fff`); `0x4108/0x410c/0x50xx` = base/step/PWL config; same requant output-stage regs. LUT values are **per-output-scale** (must be regenerated for each gate matmul's scale). regcmd word-pair encoding: `<val16><regoff16> <op16><mask16>` (mask flips `0000→ffff` for a signed/negative value).
+
+Only **SiLU** (pointwise) is fusable this way — RMSNorm/softmax are reductions and stay on CPU/NEON (same as librkllmrt). This targets the M=1 decode CPU-handoff bubble (gate→SiLU→down): the RE is **done**; what remains is **implementation** in `src/npu.c` — emit `enable=0x18` + the LUT stream + requant on the FFN gate matmul, generate the 256-entry SiLU LUT per output scale, and validate bit-exact vs CPU SiLU. Bounded win (one activation handoff per FFN; RMSNorm/softmax residual), not yet wired end-to-end.
+
+---
+
 ### 2026-07-01 — ★★★ Multi-domain residence: proactive per-domain cap → 7B fully resident, prefill +1.45×
 **Commits:** ork-driver `bed4ccd` · llama.cpp-rockchip master `4f244e5c2` · tool `tools/domain_probe.c` · docs AGENTS.md
 
