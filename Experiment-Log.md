@@ -30,7 +30,18 @@ Key findings: the SiLU **LUT is scale-independent** (one fixed curve, md5-identi
 
 **Packaged as a reusable API (`ork_mm_silu_build_lut`, commit `cf3efb1`):** given `(in_scale, out_scale)` + a register config it measures ork's `index(acc)` (one calibration submit) and builds ork's own silu LUT — the caller runs matmuls via `ork_npu_probe_i8_silu_cfg(.., lut, ..)`. `examples/test_silu_native.c` (in `make test`) builds the LUT then runs a fused matmul and asserts the output matches correct mathematical silu: **mean|err| 0.4–1.2 int8, max ≤4** across several scales.
 
-The int8-output stage + gate are the shipped production win; ork-native fused SiLU produces correct silu and is now a tested library call. **Remaining:** finer characterization → ~0 err, register auto-pick → `ork_mm_pack_i8_silu` (cache LUT+regs with the weight) + a run path, then EW-mul (SwiGLU dual-input), chain integration, ggml-ork wiring, benchmark. Full RE narrative + register tables + probe methods: `PPU_FUSED_ACTIVATION_WIP.md`.
+**Matmul-level benchmark (`tools/silu_bench.c`, commit `4805dc5`; RK3588, warm, LUT amortized):**
+
+| shape | fused-silu submit | plain matmul submit | on-NPU silu overhead | CPU-silu it replaces |
+|---|---|---|---|---|
+| M=1  K=2048 N=512 | 149.0 µs | 149.0 µs | **0.0 µs** | 5.3 µs |
+| M=32 K=2048 N=512 | 152.8 µs | 151.4 µs | **1.5 µs** | 158.2 µs |
+| M=1  K=4096 N=512 | 279.7 µs | 279.7 µs | **0.0 µs** | 5.0 µs |
+| M=32 K=4096 N=512 | 339.8 µs | 339.2 µs | **0.6 µs** | 159.1 µs |
+
+**SiLU is free in the output stage** — the fused submit equals a plain matmul submit within noise — and it eliminates the CPU-silu pass (5 µs at M=1 up to ~158 µs at M=32/16k-out) *plus* the dequant/requant roundtrip. The win scales with M (largest in prefill), and it's the enabler for keeping a whole FFN NPU-resident (no CPU handoff between chain links).
+
+The int8-output stage + gate are the shipped production win; ork-native fused SiLU produces correct silu (~1 int8), is a tested library call (`ork_mm_silu_build_lut`), and is free at the matmul level. **Remaining:** register auto-pick → `ork_mm_pack_i8_silu` (cache LUT+regs with a resident weight) + a run path, then EW-mul (SwiGLU dual-input), chain integration, ggml-ork wiring, and an end-to-end `llama-bench`. Full RE narrative + register tables + probe methods: `PPU_FUSED_ACTIVATION_WIP.md`.
 
 ---
 
