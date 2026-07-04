@@ -8,6 +8,33 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-07-03 — ★★★★ SwiGLU EW-mul on the NPU: the RK3588 NPU is NVDLA, and the element-wise MULTIPLY works on-chip (bit-exact)
+**Commit:** ork-driver branch `ewmul-re` — `d7482fe` (register-operand EW-mul validated) · `8d30bbd` (`REGCMD_MUL` standalone element-wise op executes) · `55babcf` (calibrated bit-exact) · `src/npu.c` (`ork_npu_probe_i8_mul`, `ork_npu_probe_i8_ewmul[_tmpl/_lin]`, `set_i8_ewmul`, `splice_ew_lane`, `apply_ork_geom`, `ew_timeout_ms`) · `src/regcmd_ewmul.h` (`REGCMD_MUL`, `REGCMD_EWMUL[_LIN]`, `REGCMD_EW_LANE`) · `tools/ewmul_probe.c` · `tools/regcmd_capture.c` (`RKDUMP_WORDS`). All rk3588-gated; RE/probe-only (not yet wired into `ork_mm_run`).
+
+Chased the second half of the FFN-inner fusion — the SwiGLU elementwise `silu(gate)⊙up` — onto the NPU. The path was long but ended with a genuine result: **the on-NPU element-wise multiply works and is validated bit-exact on silicon.**
+
+**The breakthrough: the RK3588 NPU is an NVDLA derivative.** After the initial register-patch attempts wedged the NPU (`core0 raw status 0xc0000015`, no IOMMU fault), a web-research pivot found Tomeu Vizoso's open-source **"Rocket"** driver (mainline Linux 6.18 / Mesa 25.3), which reverse-engineered *this* NPU using **NVIDIA's NVDLA documentation** — "the programming model matches very closely to NVDLA." That turned black-box guessing into datasheet engineering. From rocket's `registers.xml` + `rkt_regcmd.c` + the NVDLA SDP docs, the whole output stage decoded: `0x4070 = EW_CFG` (element-wise mode; `EW_OP_TYPE` bit2 = mul, `EW_OP_SRC` bit6 = operand-from-RDMA), `0x4074/0x4078 = EW_CVT` (operand convert), `0x4084/0x4088/0x4080 = OUT_CVT` scale/shift/offset, `0x40c0 = SURFACE_ADD`, and the `0x50xx` block = `DPU_RDMA` (`0x5018` SRC_BASE, `0x5038` EW_BASE, `0x5034` ERDMA_CFG, `0x5008` OP_ENABLE, dims/strides). The gain decode matched the earlier multi-capture correlation exactly.
+
+**Two approaches — the second is the clean one:**
+- **Fused into the matmul output stage (dead end for ork's program).** RKNN fuses the mul into the up-projection's *flying-mode* conv output stage. Replicating that onto ork's `synth_i8` wedges: the SDP element-wise, in that mode, expects RKNN's **tiled** conv-output geometry, but ork emits **dense** `[M][N]` — a cube-vs-dense format mismatch the RDMA operand can't bridge. (A register-constant operand *does* work fused — proving the SDP mul stage itself is fine on ork's dense geometry — but that only covers a scalar/8-value operand, not per-element silu.)
+- **Standalone SDP element-wise layer (works).** The NVDLA guide: element-wise is *typically* a **standalone SDP layer reading both operands from memory**, not fused. Captured a pure ONNX `Mul(a,b)` → a clean **69-register op, `enable=0x18`, no conv lane** (reads `a` via SRDMA `0x5018`, `b` via ERDMA `0x5038`, writes `a·b` to `0x4020`). Templated it (`REGCMD_MUL`) and `ork_npu_probe_i8_mul` submits it with the three addresses patched. **It executes on the board cleanly — no wedge, 27 µs.**
+
+**Validated bit-exact.** The full formula, confirmed on silicon:
+```
+out_i8 = clamp_i8( round( (a + za)·(b + zb)·gain + zo ) )
+   za = BS_ALU_OPERAND (0x4044)     zb = EW_CVT_OFFSET (0x4074)     zo = OUT_CVT_OFFSET (0x4080)
+   gain = OUT_CVT_SCALE (0x4084, SIGNED 16-bit) / 2^OUT_CVT_SHIFT (0x4088)
+```
+Checked against the baked capture: `(64+12)(64+10)·0x7aa9/2²¹ + 21 = 105` = captured output. With the zero-points nulled and `gain = 1` (`mult=0x4000, shift=14`): `out = clamp(a·b)` **exact** — `8·1=8`, `16·1=16`, `7·9=63`, `10·8=80`, `10·12=120`, all bit-consistent (uniform-in → uniform-out). Two gotchas recorded: `OUT_CVT_SCALE` is **signed** 16-bit (`0x8000` = gain −1, use ≤`0x7fff`); and rapid back-to-back `sudo` submits give spurious `0`s (single clean runs are exact). The multiply semantics also matched an independent golden-tensor analysis: `out = clamp(round(R·G·gain))`, `gain = s_up·s_silu/s_out` (100 % within ±1 ulp).
+
+**For SwiGLU:** ork's two int8-out matmuls write `up` and `silu(gate)` to memory, then this standalone SDP op multiplies them on-NPU (`a=up`, `b=silu`, `gain = s_up·s_silu/s_out`) — no conv-geometry coupling.
+
+**Remaining (bounded integration, not RE):** (1) lay out non-uniform `up`/`silu` in the op's NVDLA cube order (uniform validated the math; a single ramp probe fixes the permutation, and ork controls all three buffers so a consistent permutation suffices); (2) wire ork's SwiGLU + validate `out=clamp(round(up·silu·gain))` vs CPU + ggml-ork. Tooling: `build_mul.py` (rknn-toolkit2 on `10.3.0.239`), `run_rknn_multi` (multi-input runner), the `RKDUMP_WORDS` full-buffer interposer, `ewmul_probe mul`.
+
+Also fixed this session: the `version-bump` CI wedge (a stale-checkout commit had reverted the header below the latest tag → every push collided on `tag already exists`; now the bump anchors on `max(header, latest tag)`). ork-driver `main` `59ccc56`.
+
+---
+
 ### 2026-07-03 — ★★★ PPU fused-output stage LANDED: int8-output requantize validated + SiLU pipeline fully decoded
 **Commit:** ork-driver `main` `27a39ee` · `src/npu.c` (`set_i8_out8`, `set_i8_silu`, `ork_ppu_fuse_enabled`, `ork_npu_probe_i8_out8`, `ork_npu_probe_i8_silu[_cfg]`) · `src/regcmd_silu.h` · `examples/test_mm_i8_out8.c` (in `make test`) · grid scripts `build_silu_grid.py` · captures `ppu_captures/`
 
