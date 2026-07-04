@@ -191,6 +191,24 @@ The open NPU matmul **primitive set is complete and production-shaped** — both
     standalone `ork_npu_ewmul_i8` cracked it, via the full NVDLA cube layout, not the matmul-fused graft).
     So a fully-fused SwiGLU needs either that graft fixed OR compose: fused-SiLU gate + up matmul + the
     multiply via standalone `ork_npu_ewmul_i8` / CPU. Gated behind ORK_TEST_EWMUL (won't wedge make test).
+  - **★ FUSED-EWMUL GRAFT — web-lead search exhausted, CLOSED as a hard wall (2026-07-04).** Chased the NVDLA
+    docs (programming_guide + unit_description) for a config that unwedges the online-mode (conv×memory)
+    EW-mul: (a) confirmed the **EW/X1 sub-module is the only per-element-multiply path** — the BS sub-module's
+    per-element mode is bias-ADDITION only ("Multiplier will be bypassed during bias operations"), so BS can't
+    do the SwiGLU multiply; (b) the online-mode 2nd-operand fetch (BRDMA/ERDMA + flying `D_FEATURE_MODE_CFG`)
+    is exactly what the prior ~40-cycle campaign tried (all wedge, task counter 0x0 = program rejected); (c)
+    the docs name no specific working RDMA/ordering/size config that wasn't already tried, and submit1 (which
+    fixed the SiLU acc-not-reaching-SDP) does NOT change the ewmul's program-validity wedge. The two ork
+    sub-paths both fail: the graft (RKNN EW output stage on ork's dense conv geometry) WEDGES; RKNN's verbatim
+    op executes but needs RKNN's own A/B tile layout (zero output on ork data). **No new viable path from web
+    search → the fused-ewmul-into-matmul graft is CLOSED.** Refs: nvdla.org programming_guide.html,
+    unit_description.html (SDP X1/X2/Y + BS).
+  - **RESOLUTION for on-NPU SwiGLU (no graft needed): COMPOSITION of validated pieces —** gate matmul + fused
+    SiLU (`ork_mm_run_i8_silu`, bit-exact) → `silu(gate)` int8; up matmul + int8-out (`set_i8_out8`) → `up`
+    int8; then `silu(gate) ⊙ up` via the STANDALONE `ork_npu_ewmul_i8` (mem×mem SDP, validated bit-exact) or
+    CPU. 3 submits, all validated-working, entirely on the NPU in int8/SDP mode (no per-op interleaving with
+    CPU ops, so it avoids the standalone-offload 8× penalty). This is the productionizable on-NPU SwiGLU; the
+    fully-fused 2-submit form is blocked on the closed graft.
   - **NEEDED OP (theoretically possible, high-value): fused matmul→activation output-stage.** The only way the NPU adds activation value is to apply the activation IN the matmul's output stage, riding its existing submit + DMA buffers (no new IOVA, no new submit, no round-trip). This maps exactly to `GGML_OP_GLU`: `swiglu(gate,up)` = a **gate matmul with SiLU fused in its output stage** (`set_i8_silu`, already RE'd + validated on silicon) followed by an **up matmul with the per-element EW-mul fused in its output stage** reading `silu(gate)` as the 2nd operand (the per-element SDP EW-mul, also RE'd + bit-exact). Both building blocks exist; the missing pieces are **(a)** a public ork-driver fused-matmul API (`ork_mm_run_i8_silu` / `_ewmul`, output int8 or dequantized) and **(b)** a `ggml-ork` graph-pattern matcher that detects `GLU(gate=Wg·x, up=Wu·x)` and emits the fused NPU sequence instead of 2 plain matmuls + a CPU GLU. This is the productionizable on-NPU-activation path.
   - **Other needed-but-unsupported ops (theoretically possible):** **fp16 SiLU/GELU** (NVDLA LE-exp LUT mode, path known — see M4.5(a)); **softmax max-reduce** (the one non-matmul reduction not expressible as a matmul — needed for a fully-on-NPU softmax; exp LUT block already exists); **RoPE** (cos/sin LUT + EW-mul + Add — composable from existing blocks, not yet built standalone). RMSNorm needs no new op (reduction = matmul + rsqrt LUT), just fusion if profiling ever justifies it (memory-bound → NEON-competitive today).
 - **M4.3 — full decoder-layer hybrid forward** ✅ — matmul on NPU, ops on CPU; validated
