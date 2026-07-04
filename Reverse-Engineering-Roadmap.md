@@ -228,6 +228,22 @@ The open NPU matmul **primitive set is complete and production-shaped** — both
     the expected loss of the standalone fp32→int8 path. This is the wiring foothold; the perf win needs the
     round-trip-free int8-CHAIN (gate/up matmuls emit int8-out feeding the GLU + down reads int8, no fp32
     boundary) which requires FFN-pattern detection in graph_compute + per-tensor act-quant scale plumbing.
+  - **★★ ROUND-TRIP-FREE int8 FFN CHAIN — BUILT END-TO-END, measured NET-LOSS (2026-07-04, decisive).**
+    Implemented the full chain in ggml-ork (`ORK_FFN_CHAIN`, off by default; fork `feature/ggml-ork-ppu-ops`
+    commit 3457ca744): FFN-pattern detection in `graph_compute` (validated: `[gate,up,GLU,down]` arrives as ONE
+    4-node ork subgraph at prefill **M≥32**; at M<32 GLU→CPU so it fragments and no-match) → `ggml_backend_ork_ffn_swiglu_chain`
+    runs gate matmul+fused-SiLU (per-layer LUT via `ork_mm_silu_build_lut`) → up int8-out → `ork_npu_ewmul_i8`
+    → down, **int8 intermediates never touching fp32**; per-tensor scales (the fused SiLU stage's scalar R
+    can't carry the model's per-row/per-channel — the accuracy concession), CPU fp32 fallback. **In-model
+    (Qwen3-1.7B-Q8_0, RK3588): CHAIN pp128 = 140.14 t/s vs per-node baseline 147.43 → ~5% SLOWER**, plus
+    intermittent NPU soft-reset. Root cause (structural, matches the weight-DMA/submit-floor findings): the
+    fused chain needs MORE submits (LUT-load + silu + out8 + ewmul + down, and the fused SiLU path is
+    **M-capped at 64/submit**) than the baseline's 3 larger matmuls (M-scheduler to `mg_max*64`) + a cheap
+    CPU GLU; **the fp32 round-trip the chain removes is NOT the prefill bottleneck.** NOT YET VIABLE — to reach
+    even parity needs a breakthrough: **(1)** large-M-tiles for the fused output-stage path (`mg_max*64`, like
+    the int8 matmul cap fix) so silu/out8 aren't capped at 64/submit, **(2)** load the silu LUT ONCE not
+    per-tile, **(3)** fix the fused-op intermittent wedge at `Nff=6144`/down `K=6144`. Decode can't use it
+    (M=1 → CPU GLU → no match, and the serialization wall loses at M=1 anyway). Code kept, gated OFF.
   - **RESOLUTION for on-NPU SwiGLU (no graft needed): COMPOSITION of validated pieces —** gate matmul + fused
     SiLU (`ork_mm_run_i8_silu`, bit-exact) → `silu(gate)` int8; up matmul + int8-out (`set_i8_out8`) → `up`
     int8; then `silu(gate) ⊙ up` via the STANDALONE `ork_npu_ewmul_i8` (mem×mem SDP, validated bit-exact) or
