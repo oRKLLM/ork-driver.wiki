@@ -252,14 +252,20 @@ The open NPU matmul **primitive set is complete and production-shaped** — both
     + it wedged); SiLU still rides the gate matmul output stage for FREE, so this is the arithmetic-intensity
     split (matmuls NPU, elementwise CPU); **(4)** **SmoothQuant** per-layer (migrate x's per-channel outliers into
     gate/up weights x'=x/s W'=s*W, and glu's outliers into the down weight; static per-tensor scales calibrated
-    on the first batch) → coherence: **PPL 23041 → ~22**. Measured (Qwen3-1.7B-Q8_0, RK3588, -t4): **pp128 174 vs
-    baseline 148 (+18%); pp512 ~193 vs 32 (6× — baseline's large-M CPU-GLU transcendental-silu bottleneck, which
-    the chain sidesteps).** REMAINING GAPS (not yet full parity): **quality** PPL ~20–24 vs baseline ~9 (coherent
-    but ~2.3× worse) — STRUCTURAL, the fused scalar-R output stage forces per-tensor STATIC activation and cannot
-    do the baseline's per-row activation scale (per-row is per-M/token; SDP scales are per-channel/per-N); and an
-    **intermittent NPU soft-reset** on the fast path (ACT_RESET was removed for the 97× win; always-reset would
-    drop pp128 below baseline). Gated OFF (ORK_FFN_CHAIN). Next for quality: per-channel SDP output CVT RE (fixes
-    per-channel weight, not per-row act), or adaptive per-batch s_x + per-call LUT rebuild (fixes the chunk drift).
+    on the first batch) → coherence: **PPL 23041 → ~22**. Gated OFF (ORK_FFN_CHAIN).
+  - **★★★★ CORRECTION + HYBRID chain (2026-07-04).** (1) **The earlier "pp512 6×" was a benchmarking error** —
+    that run's baseline pp512=32 was anomalous (cold / parked DDR governor). Re-measured with governors verified
+    at performance: **baseline pp128 150 / pp512 191**; the all-int8 chain is pp128 174 (+16%) / pp512 193
+    (**~parity, NOT 6×**). (2) **Per-channel SDP RE finding:** RKNN does int8 matmul per-channel requant on the
+    HOST, not in the SDP regcmd (per-layer vs per-channel captures byte-identical bar an int_status task-desc
+    bit; tools/re/percapture.c) — so no SDP recipe to copy. (3) **Pivot → HYBRID chain:** only the GATE stays
+    per-tensor (its fused SiLU has a scalar SDP output scale); up + down use the STANDARD per-channel host-dequant
+    path and the ewmul is fp32, so silu_i8 is the ONLY int8 intermediate. **PPL ~22 → ~16** (vs baseline ~9);
+    speed pp128 162 (+8%) / pp512 160 (−16%, fp32 intermediates cost at large M). Quality floor ~16 = the gate's
+    per-tensor + int8-silu-output (fused scalar-R). **True parity (PPL 9) needs per-row GATE activation — provably
+    impossible in the fused stage** (silu(a·x)≠a·silu(x); SDP scale is per-channel/per-N not per-row/per-M). The
+    only exact-output route left is **drafter-verify** (degraded chain drafts, exact baseline verifies). Also an
+    intermittent NPU soft-reset persists on the fast path (ACT_RESET removed for the 97× win). Gated OFF.
   - **RESOLUTION for on-NPU SwiGLU (no graft needed): COMPOSITION of validated pieces —** gate matmul + fused
     SiLU (`ork_mm_run_i8_silu`, bit-exact) → `silu(gate)` int8; up matmul + int8-out (`set_i8_out8`) → `up`
     int8; then `silu(gate) ⊙ up` via the STANDALONE `ork_npu_ewmul_i8` (mem×mem SDP, validated bit-exact) or
