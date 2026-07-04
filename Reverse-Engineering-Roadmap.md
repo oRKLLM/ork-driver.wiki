@@ -173,6 +173,7 @@ The open NPU matmul **primitive set is complete and production-shaped** — both
 - **M4.1 — reusable matmul library (`rknpu_mm`)** ✅ — keystone: one device handle,
   weights packed once and kept resident, many matmuls streamed against them.
 - **M4.2 — non-matmul CPU ops** ✅ — RMSNorm, RoPE, attention/softmax, SiLU/SwiGLU.
+- **M4.5 — non-matmul ops ON the NPU** 🟢 (2026-07-04, [[Exp 2026-07-04 PPU Element-wise / Activation Ops|Exp-2026-07-04-PPU-Elementwise-Activation-Ops]]) — supersedes the "PPU activations don't run standalone" finding. Standalone SDP ops (NVDLA-derived, enable_mask=0x18) now run **bit-exact on silicon**, in `make test`: EW-mul (int8/fp16/int16), SiLU/GELU (int8 bit-exact, int16 RKNN-class), residual Add (int8/fp16), exp/rsqrt LUT blocks. The activation is a LUT op (contents define the fn). RMSNorm reduction = matmul (no dedicated reduce op); RMSNorm/Softmax/RoPE compose from these blocks. **Outstanding (tracked):** (a) **fp16 activations** — NVDLA LE-table *exponential* mode + multi-task submit; (b) **int16 residual Add** — SRDMA/X1 operand halves negatives (X1/X2 sub-module scale decode); shared unlock = **multi-task submit** (also enables the fully-fused exNorm/exSoftmax). RE toolkit: ork-driver `tools/re/`.
 - **M4.3 — full decoder-layer hybrid forward** ✅ — matmul on NPU, ops on CPU; validated
   vs a pure-CPU reference.
 - **M4.4 — KV-cache incremental decode** ✅ — token-by-token, M=1 projections, RoPE at the
