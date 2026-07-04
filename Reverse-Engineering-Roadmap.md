@@ -203,6 +203,21 @@ The open NPU matmul **primitive set is complete and production-shaped** — both
     op executes but needs RKNN's own A/B tile layout (zero output on ork data). **No new viable path from web
     search → the fused-ewmul-into-matmul graft is CLOSED.** Refs: nvdla.org programming_guide.html,
     unit_description.html (SDP X1/X2/Y + BS).
+  - **★★ CHAINED on-NPU FFN inner BUILT + a 97× ACT_RESET fix + PIPELINE overlap 1.25× (2026-07-04).**
+    `tools/fused_ffn_probe.c` runs the composition int8-throughout (gate+SiLU → up-out8 → ewmul → down,
+    `ork_mm_run_i8_out8` added). **KEY GENERAL FIX:** the fused SDP ops (silu/out8/ewmul) were doing a
+    per-call `act(RKNPU_ACT_RESET,0)` — an NPU soft-reset costs **tens of ms/op** — leftover debug
+    scaffolding (`submit1` was the real correctness fix, not the reset). Removing it: chained FFN inner
+    **320 ms → 3.2 ms/ffn (97×)**, and standalone `ewmul_i8` **~107 ms → 73 µs**, BOTH re-validated
+    bit-exact (test_ewmul_i8 mism 0/8192; fused-silu mism 0/512). This is why standalone SDP offload
+    measured so badly before (the 8× ADD regression was largely this reset, not only arithmetic intensity —
+    worth re-measuring the other SDP ops after dropping their resets too). **PIPELINE (probe `pipe` mode):**
+    running the NPU FFN inner concurrently with representative CPU work overlaps them — SERIAL 1621 ms →
+    OVERLAPPED 1297 ms = **1.25× (ideal 1.68×)**; monitor harness shows NPU + CPU both active at once. Gap
+    to ideal = thread contention (no pinning / 1 NPU stream + 1 CPU thread). Confirms the architecture:
+    keep the FFN on the NPU (frees the CPU, 66%→13%), overlap the freed CPU with the NPU → throughput win.
+    NEXT: wire into ggml-ork so REAL per-token CPU work (attention/quant/norm) overlaps the NPU FFN + pin
+    threads + multi-core the FFN ops → push 1.25× toward the ideal and into an end-to-end model number.
   - **RESOLUTION for on-NPU SwiGLU (no graft needed): COMPOSITION of validated pieces —** gate matmul + fused
     SiLU (`ork_mm_run_i8_silu`, bit-exact) → `silu(gate)` int8; up matmul + int8-out (`set_i8_out8`) → `up`
     int8; then `silu(gate) ⊙ up` via the STANDALONE `ork_npu_ewmul_i8` (mem×mem SDP, validated bit-exact) or
