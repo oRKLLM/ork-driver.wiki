@@ -218,6 +218,16 @@ The open NPU matmul **primitive set is complete and production-shaped** — both
     keep the FFN on the NPU (frees the CPU, 66%→13%), overlap the freed CPU with the NPU → throughput win.
     NEXT: wire into ggml-ork so REAL per-token CPU work (attention/quant/norm) overlaps the NPU FFN + pin
     threads + multi-core the FFN ops → push 1.25× toward the ideal and into an end-to-end model number.
+  - **★ PIPELINE pinning 1.25×→1.57× + GGML_OP_GLU wired end-to-end (2026-07-04).** (a) Pinning the NPU
+    thread to core 4 and the CPU work to cores 5–7 cut the overlap contention: 1.25× → **1.57×** (overlapped
+    1066 ms vs 1002 ms NPU-alone; ideal 1.67×) — nearly all CPU work now hidden behind the NPU FFN. (b) Wired
+    **GGML_OP_GLU** (SwiGLU) into the ggml-ork backend (supports_op + graph_compute + `ggml_backend_ork_glu`,
+    fork `feature/ggml-ork-ppu-ops`): quantize gate/up per-tensor int8 → `ork_npu_silu_i8` → `ork_npu_ewmul_i8`
+    (gain 1/128) → dequant, ORK_PPU_GLU-gated, fp32 CPU fallback. **Runs a real model end-to-end (Qwen3-1.7B):
+    engages on-NPU (not the fallback), no wedge, COHERENT output** — but int8-degraded ("capital of the world"),
+    the expected loss of the standalone fp32→int8 path. This is the wiring foothold; the perf win needs the
+    round-trip-free int8-CHAIN (gate/up matmuls emit int8-out feeding the GLU + down reads int8, no fp32
+    boundary) which requires FFN-pattern detection in graph_compute + per-tensor act-quant scale plumbing.
   - **RESOLUTION for on-NPU SwiGLU (no graft needed): COMPOSITION of validated pieces —** gate matmul + fused
     SiLU (`ork_mm_run_i8_silu`, bit-exact) → `silu(gate)` int8; up matmul + int8-out (`set_i8_out8`) → `up`
     int8; then `silu(gate) ⊙ up` via the STANDALONE `ork_npu_ewmul_i8` (mem×mem SDP, validated bit-exact) or
