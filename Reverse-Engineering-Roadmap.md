@@ -244,6 +244,22 @@ The open NPU matmul **primitive set is complete and production-shaped** — both
     the int8 matmul cap fix) so silu/out8 aren't capped at 64/submit, **(2)** load the silu LUT ONCE not
     per-tile, **(3)** fix the fused-op intermittent wedge at `Nff=6144`/down `K=6144`. Decode can't use it
     (M=1 → CPU GLU → no match, and the serialization wall loses at M=1 anyway). Code kept, gated OFF.
+  - **★★★ FFN CHAIN reaches SPEED PARITY+ (2026-07-04, flips the net-loss above).** Four levers turned the
+    ~5%-slower incoherent chain into a faster, coherent one (ork-driver commit 2ef2f0a, fork 3533ac922):
+    **(1)** fused output-stage M-tile cap 64→`mg_max*64` (bit-exact, tools/fused_mtile_check); **(2)** SiLU LUT
+    loaded once/call not per-tile (bit-exact vs probe); **(3)** ewmul moved to **CPU int8** — the elementwise
+    multiply has no arithmetic-intensity so it loses on the NPU (per-call IOMMU churn + cube-marshaling ~6ms/ffn
+    + it wedged); SiLU still rides the gate matmul output stage for FREE, so this is the arithmetic-intensity
+    split (matmuls NPU, elementwise CPU); **(4)** **SmoothQuant** per-layer (migrate x's per-channel outliers into
+    gate/up weights x'=x/s W'=s*W, and glu's outliers into the down weight; static per-tensor scales calibrated
+    on the first batch) → coherence: **PPL 23041 → ~22**. Measured (Qwen3-1.7B-Q8_0, RK3588, -t4): **pp128 174 vs
+    baseline 148 (+18%); pp512 ~193 vs 32 (6× — baseline's large-M CPU-GLU transcendental-silu bottleneck, which
+    the chain sidesteps).** REMAINING GAPS (not yet full parity): **quality** PPL ~20–24 vs baseline ~9 (coherent
+    but ~2.3× worse) — STRUCTURAL, the fused scalar-R output stage forces per-tensor STATIC activation and cannot
+    do the baseline's per-row activation scale (per-row is per-M/token; SDP scales are per-channel/per-N); and an
+    **intermittent NPU soft-reset** on the fast path (ACT_RESET was removed for the 97× win; always-reset would
+    drop pp128 below baseline). Gated OFF (ORK_FFN_CHAIN). Next for quality: per-channel SDP output CVT RE (fixes
+    per-channel weight, not per-row act), or adaptive per-batch s_x + per-call LUT rebuild (fixes the chunk drift).
   - **RESOLUTION for on-NPU SwiGLU (no graft needed): COMPOSITION of validated pieces —** gate matmul + fused
     SiLU (`ork_mm_run_i8_silu`, bit-exact) → `silu(gate)` int8; up matmul + int8-out (`set_i8_out8`) → `up`
     int8; then `silu(gate) ⊙ up` via the STANDALONE `ork_npu_ewmul_i8` (mem×mem SDP, validated bit-exact) or
