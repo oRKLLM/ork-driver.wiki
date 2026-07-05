@@ -103,7 +103,30 @@ compromise). The upper bank's only real gain would be silu's negative lobe (curr
 in a low-weight region). Not worth the CVT wedge risk. The **negate hack is the correct, complete approach.**
 RE knobs added for the record: `ORK_F16_C4004/C4010/C4060/C4064/C4070/C4108/C410C/C411C/C4128/C412C` + `ZA`.
 
+## In-model integration + bounded-Gmax fix (2026-07-05) — coherent, still gated OFF
+Built `ork_mm_build_f16_silu_lut()` (bakes the negate/scale, returns the measured-idx LUT + S + out_scale) and
+wired `ORK_FFN_GATE_F16` into the ggml-ork hybrid. First in-model run = **PPL 25k (garbage)**. Root cause was
+NOT a wiring bug: `S = 296/Gmax`, so wide-range layers (measured gmax up to 130 on Qwen3-1.7B) drove `S` tiny
+(~2.3), crushing the bulk of the gate distribution into a few LUT-index entries near the center → those layers
+emit near-garbage silu, and one bad FFN layer nukes PPL.
+
+**Fix (commit `0de5e28`):** bound the effective Gmax + tune the acc target. `ORK_F16_GCAP` (default 40) caps
+Gmax so `S` stays in the validated spread band (gates above the cap clamp to `silu(cap)`, ~linear so cheap).
+`ORK_F16_ATGT` (default 150, replaces the hardcoded 296) sets `S = ATGT/Gmax` = the acc range; 296 was
+**over-spreading** small-Gmax layers (gates near Gmax hit the +clamp edge). `tools/f16_gmax_sweep` result:
+
+| ATGT | bulk\|err\| @Gmax8 | @Gmax20 | @Gmax40 | @Gmax130 |
+| :--- | :--- | :--- | :--- | :--- |
+| 296 | 0.41 (over-spread) | 0.057 | 0.055 | 0.036 |
+| **150** | **0.055** | **0.061** | **0.065** | **0.034** |
+
+ATGT=150 gives **uniform bulk\|err\|~0.055 across the whole gmax range** (8→130) — the primitive is now
+COHERENT in-model. Still gated OFF: fp16 matmul 3.3× int8 (speed-dominated by the CPU-fp32 silu sprinkle,
+which is exact AND ~2.3× not 3.3×). This makes the fp16 gate a ready primitive for a future fully-on-NPU
+pipeline (batched verify), not an enabled path.
+
 ## TODO to enable (future)
-`build_f16_silu_lut()` that bakes the negate (`−S`) + scale into the fp16 gate-weight pack and returns the
-measured-idx silu LUT; then wire the gate in ggml-ork (behind a flag). Only worth it where fp16-gate cost is
-hidden (batched verify) or the precise gate unlocks a downstream win — the LUT itself is universal (build once).
+`build_f16_silu_lut()` exists (see above). Remaining: static-const the universal LUT (fixed S, RK3588-specific,
+like `REGCMD_SILU_LUT`) and enable only where the fp16-gate cost is hidden (batched verify) or the precise gate
+unlocks a downstream win. The upper-bank crack (above) is the way to make it *accurate* (not just coherent) —
+but it's walled off, so single-region + bounded-Gmax is the ceiling.
