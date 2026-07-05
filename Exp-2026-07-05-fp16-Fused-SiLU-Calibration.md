@@ -82,6 +82,27 @@ Correct, but a net-loss today: the fp16 matmul penalty (+10.8ms) exceeds the CPU
 - fp16 weight lives in `w->Bb` (single tile: `Sk==1` K≤2048, `Sn==1` N≤nmax); `Bf` is int8-only.
 - Env knobs on `set_f16_silu`: `ORK_F16_C4064 / ORK_F16_ZA / ORK_F16_R84 / ORK_F16_R88`.
 
+## Upper LUT bank — CONFIRMED unreachable for fp16 (2026-07-05, `tools/f16_bank_probe`)
+The RK LUT is 2 banks (neg 0..511, pos 512..1023); the **int8** fused path uses BOTH (`idx=in+512`). The
+fp16 path only ever reaches the **lower** bank — the negate hack exists because positive acc **hard-clamps at
+idx ≈ 514**. Question: is the upper bank reachable under some never-checked register config? **Answer: no.**
+Measured index vs acc (default): `idx = 512 + 3.07·min(acc,0)` — negative acc spreads 1..512, positive
+ReLU-clamps at 514. Swept **every** accessible register — none lift the clamp:
+
+| register(s) | result |
+| :--- | :--- |
+| `0x4044` za / `0x4064` idxscale / `0x4068` cfg / `0x4108`/`0x410c` LUTcfg | no effect on the +clamp (some collapse the spread entirely) |
+| `0x4110` idx_off | controls the negative-spread **slope**, not a center offset; +clamp stays at 514 |
+| `0x4070`/`0x4004`/`0x411c`/`0x4128`/`0x412c` | no unlock (`0x4004` bit0 **wedges**; kernel soft-resets & recovers) |
+| `0x4010` output CVT (WEDGE-PRONE) | either **wedges**, breaks output (`R~0`), or no index effect — as expected (it's *post*-LUT) |
+
+**Conclusion:** the one-sidedness is intrinsic to the fp16 flying-mode accumulator→index datapath, not
+register-configurable. fp16 fused SiLU gets **~512 entries (lower bank), which is already 2× int8's 256** — so
+the fp16 error (~0.055) is **not** resolution-limited (it's fp16 weight/acc rounding + the single-scale
+compromise). The upper bank's only real gain would be silu's negative lobe (currently clamped to 0, max ~0.28
+in a low-weight region). Not worth the CVT wedge risk. The **negate hack is the correct, complete approach.**
+RE knobs added for the record: `ORK_F16_C4004/C4010/C4060/C4064/C4070/C4108/C410C/C411C/C4128/C412C` + `ZA`.
+
 ## TODO to enable (future)
 `build_f16_silu_lut()` that bakes the negate (`−S`) + scale into the fp16 gate-weight pack and returns the
 measured-idx silu LUT; then wire the gate in ggml-ork (behind a flag). Only worth it where fp16-gate cost is
