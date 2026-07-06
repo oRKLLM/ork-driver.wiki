@@ -10,6 +10,8 @@ and why the driver is shaped this way*.
 - **[regcmd ISA Reference](regcmd-ISA-Reference)** — the consolidated reference: submission model,
   regcmd encoding, register meanings, the M-tiling scheduler, operand tile layouts, limits, state
   gotchas, methodology, and the ruled-out interpretations. **Start here.**
+- **[NPU Quirks & Gotchas](NPU-Quirks)** — hardware/driver quirks that bite silently: IOMMU-domain
+  establishment, dma-buf import limits, int8-mode reset, and other "must-do-X-first" ordering traps.
 - **[Reverse-Engineering Roadmap](Reverse-Engineering-Roadmap)** — the milestone-by-milestone RE
   log: ISA decode → fp16/int8 GEMM → tiling/perf → transformer ops → a real model end-to-end.
 - **[Feasibility Log](Feasibility-Log)** — the original engineering log (why raw regcmd instead of
