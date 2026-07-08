@@ -597,3 +597,15 @@ stream-only, neither crosses via these registers. So there's no int8 batch mode 
 selector → **int4 streaming is not-yet-viable via register config** (int4's 8-row cap @ K=2048 is the real
 ceiling). Not fully impossible: int8-batch garbage may be a weight-layout mismatch (untested); single shape.
 Infra kept for a future attempt: ork_i8_fuzz_add/clear, ork_npu_probe_i8_mm, ORK_I8_PROBE_SCHED, fuzzer i8batch mode.
+
+## CORRECTION (2026-07-08): "dtype-locked" overstated — int8 DOES batch; the real axis is activation residency
+Prior entry overclaimed. NVDLA batch mode is not dtype-specific, and int8 ALREADY batches — its mg_max*64
+M-scheduler (128 rows @ K=2048, one weight load) IS multi-row/shared-weight batching. The i8batch experiment
+only showed that int4's SPECIFIC recipe (0x405c=0 + mc_phys stride-2) garbles int8 — because that recipe is an
+int4 OUTPUT quirk (int16 clipped into int32 slots → stride-2 packing), not "int8's batch register". int8's
+native-int32 output batches with CONTIGUOUS output via the M-scheduler; it has no 0x405c=0 quirk.
+Real axis: **activation RESIDENCY**. int8 STREAMS activations (128 rows, schedule-limited); int4 holds them
+RESIDENT (8 rows, CBUF-limited). Open question (unchanged): can int4 stream activations like int8?
+**The conclusive test not yet run:** apply int8's FULL streaming config to int4 INCLUDING int8's resident
+WEIGHT LAYOUT (my `stream` test used int8's registers but left int4's batch weight tiling — incomplete).
+int4-streaming = OPEN (not closed), pending the weight-layout test.
