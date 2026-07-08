@@ -554,3 +554,17 @@ The batch-mode recipe RE'd from int4 (`0x405c=0` trigger + `mc_phys` stride-2 + 
   (fp16, `0x107c=K/8`, stride-2, resident activations) would give an **independent, correct large-M fp16
   path** that sidesteps the buggy streaming scheduler (CBUF-capped but bit-exact). Test: batch recipe on fp16
   at the M where streaming breaks; check bit-exactness. Complements the int4→streaming direction.
+
+## ★ Open RE — int8 in BOTH modes = the stream-vs-batch selector (2026-07-07)
+**Worth doing even though int8-batch has no direct perf use** — it's the cleanest lead-generator for int4
+streaming. int8 is the only dtype we can demonstrably run in BOTH modes: it **streams** today (`mg_max*64`
+M-tile via `0x1040`), and the shared batch recipe (`0x405c=0`, stride-2, `0x107c=K/16`) should also make it
+**batch**. Getting int8 into batch mode gives a controlled A/B:
+- **Diff streaming-int8 vs batch-int8 regcmd → the differing register(s) ARE the stream/batch mode selector.**
+  Apply that selector to int4 → candidate int4 streaming trigger. Converts the int4-streaming hunt from blind
+  fuzz to "read off the diff."
+- Also: validates the batch recipe is dtype-agnostic; empirically re-confirms `D_ENTRY_PER_SLICE` (int8 K/16)
+  in a second mode; tells us whether the CBUF budget is bytes or elements (int8 batch cap = `16384/K`? or
+  `32768/K` given the full 128-bit entry?) — which in turn predicts int4's dense-packing ceiling.
+Method: force `synth_i8` into the batch recipe at small M, validate bit-exact vs the CPU ref, then
+`diff` the streaming vs batch int8 regcmd word-by-word. Tool: extend `tools/i4_multim_probe.c` for int8.
