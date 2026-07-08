@@ -701,3 +701,16 @@ stride-2) + the streaming-negative + the mode-matrix are NEW / state-of-the-art.
 CORROBORATION: mtx512 documents CBUF = 16 banks x 64KB (NPU_CBUF_BANKS=16, NPU_CBUF_BANK_SIZE=64KB, 1MB total).
 This independently confirms our budgets: int4 WEIGHT budget 131072 int4 = 64KB = EXACTLY one CBUF bank;
 activation budget 16384 int4 = 8KB. The batch-CBUF model we RE'd falls out of the documented bank structure.
+
+## NVDLA banks & batch (2026-07-08): batch uses the DATA-bank partition, not all banks — D_BANK is the lever
+NVDLA spec: CBUF is split into WEIGHT banks + DATA banks via a single register D_BANK (0x50bc CDMA / 0x605c CSC,
+"Number of data banks and weight banks in CBUF"). Batched activations live in the DATA-bank partition ONLY
+(subset), weight in the weight banks; total banks fixed (RK3588: 16 x 64KB = 1MB, per mtx512). So batch is NOT
+all-banks — it's the data-bank allocation, and more data banks <=> fewer weight banks (a trade).
+REFRAME of our int4 numbers: weight budget 64KB = 1 weight bank; activation 8KB = a fraction of one data bank
+=> int4 batch uses ~1 of 16 banks; ~15 idle. The 8-row@K2048 cap is a D_BANK ALLOCATION artifact, NOT a
+fundamental CBUF limit — reallocating data banks via D_BANK could grow int4 rows/submit ~8-15x toward full CBUF.
+BUT D_BANK (0x50bc/0x605c) is in the CDMA/CSC region, NOT in the blocks our matmul regcmd carries (0x10xx/30xx/
+40xx); our bankprobe of present CNA regs found no lever. So D_BANK is init-time / out-of-matmul-regcmd — the
+same absent-block wall as D_BATCH_NUMBER. Lever reachable only via a librknnrt capture or the driver/DT init
+path (does the vendor set D_BANK differently per dtype/op?), not our per-task fuzz. HIGH-VALUE follow-up.
