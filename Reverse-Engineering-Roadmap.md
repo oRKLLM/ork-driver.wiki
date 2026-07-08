@@ -857,3 +857,19 @@ validation needs weights in the real compressed format, which the RK3588 toolkit
 (3) vendor says unsupported. So the garbage-fuzz + validate-with-compressed strategy is the RIGHT method to try
 on a chip where sparse EXISTS — add it to the RK3576 task (does rknn-toolkit2 ACCEPT sparse_infer for rk3576?
 if so, capture its compressed regcmd+format there).
+
+## NPU SRAM enablement — FULL recipe (2026-07-08, tested on the Rock 5B / DietPi board)
+Enabling the ~956KB system-SRAM for the NPU (RKNPU_MEM_TRY_ALLOC_SRAM / GET_TOTAL_SRAM_SIZE) needs TWO parts;
+DietPi ships NEITHER, Armbian ships BOTH:
+1. **Device tree**: add `rockchip,sram = <&rknpu_sram>` to npu@fdab0000 + carve a region from syssram@ff001000.
+   On this board the whole 0xef000 (956KB) was claimed by rkvdec0_sram(0x78000)+rkvdec1_sram(0x77000); headless
+   we re-carved: expanded rkvdec0_sram to 0xef000, dropped rkvdec1_sram, removed both rkvdec device `rockchip,sram`
+   refs, pointed the npu at it. Verified live (running DT shows npu.rockchip,sram + only rkvdec-sram@0; dmesg:
+   `mpp_rkvdec2 ...rkvdec-core: could not find phandle sram` = rkvdec correctly lost it). DTB edit is surgical
+   (10-line diff), backed up (.orig-*.bak on board + local).
+2. **Kernel config**: `CONFIG_ROCKCHIP_RKNPU_SRAM=y` (gate at rknpu_drv.c:1512 — needs CONFIG_NO_GKI=y [set] AND
+   CONFIG_ROCKCHIP_RKNPU_SRAM [DietPi: `# not set`] AND iommu_en). Without it, rknpu_find_sram_resource() +
+   rknpu_mm_create() are compiled out -> GET_TOTAL_SRAM_SIZE=0 even with the DT wired. rknpu is BUILT-IN, so
+   this requires a KERNEL REBUILD (or booting an Armbian kernel that has it).
+Status: DT done+verified; blocked on kernel rebuild with CONFIG_ROCKCHIP_RKNPU_SRAM=y. Payoff still bounded
+(956KB = hot tile). Revertible via the .bak DTB.
