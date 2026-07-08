@@ -649,3 +649,18 @@ INT8 and ships D_BATCH_NUMBER/D_BATCH_STRIDE. So int8+batch is documented/shippi
 RK is untested (would be D_BATCH_NUMBER in the CDMA/0x50xx block, never swept); pure architectural completeness.
 Sharper open puzzle: NVDLA gives BOTH modes generally, RK int8 streams, but RK int4 CANNOT stream (tested) —
 so the anomaly is RK's int4 datapath lacking a streaming schedule (likely a Rockchip impl choice), not batch.
+
+## int8 true-batch fuzz — DESIGN (2026-07-08), but low-priority (do NOT burn board time)
+How to fuzz for int8 D_BATCH_NUMBER, bounded + fast-fail:
+- WHERE: block 0x2001 / offsets 0x5000-0x50c0 (NVDLA D_BATCH_NUMBER @ 0x5058, D_BATCH_STRIDE) — the one block
+  the int8 mm path never touches; + a few unset 0x201 CNA regs.
+- SIGNAL (no "more rows" tell — int8 batch < streaming): reuse the i8batch ROWMAP. baseline stream = physrow=m
+  (contiguous). Flag any (reg,val) where rows are still FOUND but at NON-contiguous physrows (batch stride) =
+  candidate D_BATCH_STRIDE/NUMBER; garbage=wrong; unchanged=inert.
+- FAST-FAIL: ORK_I8_PROBE_TO_MS=1500 (kernel job-timeout in-process) + state-resume + blacklist + external
+  timeout backstop + autonomous HA power-cycle. Palette: batch#{2,4,8,16} x stride{N,2N,4N,M*N}.
+WHY LOW-PRIORITY (recommend NOT pursuing on-board): (1) the 0x2001/0x50xx CDMA block is almost certainly ABSENT
+from the int8 mm regcmd — can't inject a whole foreign block the sequencer doesn't parse (ignored or wedge);
+(2) zero perf value (int8 streaming beats batch 16x); (3) injection is hard-wedge-prone. The DEFINITIVE test is
+not a fuzz — it's a librknnrt CAPTURE (LD_PRELOAD regcmd_capture): does the vendor ever emit an int8 regcmd with
+D_BATCH_NUMBER set? If the vendor's int8 is always M-scheduler/streaming, int8 true-batch isn't used in practice.
