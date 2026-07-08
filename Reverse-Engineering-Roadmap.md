@@ -609,3 +609,21 @@ RESIDENT (8 rows, CBUF-limited). Open question (unchanged): can int4 stream acti
 **The conclusive test not yet run:** apply int8's FULL streaming config to int4 INCLUDING int8's resident
 WEIGHT LAYOUT (my `stream` test used int8's registers but left int4's batch weight tiling — incomplete).
 int4-streaming = OPEN (not closed), pending the weight-layout test.
+
+## int4-streaming: CLOSED with a comprehensive negative (2026-07-08)
+Exhausted the board-testable config space: int8-stream registers on int4 (contiguous 0x405c, M-count,
+0x1040 schedule swept incl the int8 value 0x84) x BOTH A-layouts (per-row & interleaved) → best 1 contiguous
+row (cap 8). int4's weight layout is datapath-fixed (can't substitute int8's [NT][KT][32][32]). And the vendor
+(librknnrt) tiled int4 M across 12 BATCH tasks rather than streaming — a HW-informed choice. Conclusion:
+**int4 is batch-only; streaming is not reachable via regcmd config.** 8-row cap @ K=2048 is the real ceiling.
+(Not metaphysically impossible — a stream weight layout the vendor never used could exist — but out of
+regcmd reach and argued-against by vendor behavior.)
+
+## ★ ACTIONABLE lever (replaces streaming): round-robin single-core batch across matmuls
+Since int4 large-wide-N can't stream and the batch only fits/helps SMALL matmuls (Ncore*K<=131072, ~1.4-1.6x),
+the way to compound the win across a model is round-robin single-core dispatch (librkllmrt-style: round-robin,
+never core_mask=0x7) of the MANY small matmuls (decode GEMVs, QKV/gate-up, MoE experts): each core batches a
+whole small matmul independently → (a) fits the per-core weight budget, (b) NO multi-core sync barrier (the
+prefill-parity wall), (c) cross-matmul overlap (one core's submit hides another's CPU tile/de-tile). Hybrid
+dispatcher: big matmuls → multi-core N-split batch (current); many small → round-robin single-core batch.
+This is a scheduling change in run_i4/dispatch, orthogonal to the batch mechanism. Highest-value int4 lever now.
