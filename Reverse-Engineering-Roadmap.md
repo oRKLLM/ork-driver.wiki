@@ -689,3 +689,15 @@ present; int4 can't stream), int8/fp16 = streaming-only (M-scheduler; the batch/
 regcmd). NVDLA supports both for all precisions in the abstract; Rockchip wired each precision for one mode.
 Matrix: int4 {stream:NO, batch:YES}; int8 {stream:YES, batch:NOT-in-mm-regcmd}; fp16 {stream:YES, batch:untested}.
 Definitive int8-batch-exists check = librknnrt capture (is D_BATCH_NUMBER/0x50xx ever emitted?), not a board fuzz.
+
+## Prior-art check (2026-07-08): our int4-mode RE is beyond the public state; CBUF banks corroborated
+Web survey of RK3588 NPU RE prior art:
+- mtx512/rk3588-npu (deepest public regcmd RE): fp16 + int8 matmul ONLY — no int4 matmul, no batch/stream modes.
+- Tomeu Vizoso Mesa/Teflon: conv-focused (MobileNet), TRM+NVDLA docs; not matmul-modes/int4.
+- jas-hacks (Matharu), P-H Husson: early RKNN matmul-API RE. clehaxze: perf benchmarks only.
+- Public consensus: "RK3588 supports W8A8 for LLM, not W4A16" — int4-for-LLM treated as unsupported.
+=> No public prior art on int4 streaming/batch or int8 batch-vs-streaming. Our int4 batch scheduler (0x107c,
+stride-2) + the streaming-negative + the mode-matrix are NEW / state-of-the-art.
+CORROBORATION: mtx512 documents CBUF = 16 banks x 64KB (NPU_CBUF_BANKS=16, NPU_CBUF_BANK_SIZE=64KB, 1MB total).
+This independently confirms our budgets: int4 WEIGHT budget 131072 int4 = 64KB = EXACTLY one CBUF bank;
+activation budget 16384 int4 = 8KB. The batch-CBUF model we RE'd falls out of the documented bank structure.
