@@ -366,6 +366,14 @@ CBUF-limited), driven by the `0x1040` K-reduction schedule — which **poisons**
   the signature of non-CBUF-resident streaming. Candidates: `0x1040` (schedule) × `0x1044` (K-passes) × the
   activation-DMA-mode / `0x405c`-stride regs, co-varied. Tool: `tools/i4_multim_fuzz.c` (combo mode) with the
   `rows×K>16384` win criterion. Payoff if found: W4A4 prefill at int8-class throughput.
+- **★ Prime lead (from the D_ENTRY_PER_SLICE result):** int4 currently rides int8's **16-element / 64-bit**
+  entry (`0x107c=K/16`) — it does NOT use its native density. int8/fp16 stream with full **128-bit** entries.
+  The int8 streaming schedule (`0x1040`) likely poisons int4 because of this **entry-layout mismatch**, not a
+  hard incompatibility. So the streaming search should **set the dense int4 entry first**: `0x107c=K/32`
+  (32 int4 in a 128-bit entry, matching int8's entry *width*) and THEN sweep `0x1040`/schedule — the dense
+  entry is the missing precondition the earlier standalone `0x1040` sweep lacked (it varied the schedule while
+  int4 was still in the 64-bit-entry batch layout the schedule can't drive). `0x107c=K/32` + streaming schedule
+  = the candidate int4 fast path. (K/32 alone, without streaming, is the smaller 2×-batch lever — separate item.)
 
 ---
 
