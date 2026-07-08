@@ -162,9 +162,18 @@ also perturb int8 output layout — stride/count-related — but not coherently.
 
 ## Domain-1001 matmul engine (0x40xx block) — vendor RKNN matmul-API capture (2026-07-08)
 Captured programmatically from librknnrt's `rknn_matmul_run` across all runnable types × a shape grid
-(tools: ~/rknn_sdk/mm_cap.c + rknpu_dump.so + decode_reg). The RKNN matmul API emits ONE self-contained
-engine block: **domain 1001, addrs 0x4004–0x412c (~47 reg writes, regcfg_amount=108)**. No CNA (0x10xx)
-or CDMA/CSC (0x50xx/0x60xx) block appears — this matmul engine is BANKLESS streaming.
+(tools: `tools/re/mm_cap.c` + rknpu_dump.so + decode_reg). The regcmd is **108 register writes** =
+**0x0201 CNA (52) + 0x0801 DPU (5) + 0x1001 PPU/core (51)** — the SAME block structure as our own
+`regcmd_i8.h`. The `0x40xx` (block 1001) fields below are the **PPU output stage** (see "Key registers":
+`0x4034`/`0x405c` = output M dims, `0x403c`/`0x4058` = output N dims). K, weight IOVA, and the CBUF
+sizing live in the 0201 CNA block (`0x1024` K dims, `0x1030` weight bytes, `0x107c` entries-per-slice,
+`0x1110` weight IOVA, `0x1010`/`0x1040` M-tile scheduler).
+
+> **CORRECTION (2026-07-08):** an earlier version of this section claimed the matmul used "only block
+> 1001, bankless, K not in the regcmd." That was a **`decode_reg` bug** — its filter kept only domains
+> 1001/2001 and silently dropped the 0201/0801 blocks. Fixed in `tools/re/decode_reg.c`. The matmul is
+> the normal CNA+DPU+PPU program; the genuinely NEW findings here are `0x4010` (mode reg), the two batch
+> mechanisms, and the symmetric-only platform matrix — all in blocks that survived the filter.
 
 ### (value,target) encoding (calibrated from regcmd_i8.h)
 Each entry = 2 u32: `addr=w0&0xffff`, `value=((w1&0xffff)<<16)|(w0>>16)`, `domain=w1>>16`
@@ -175,14 +184,11 @@ Each entry = 2 u32: `addr=w0&0xffff`, `value=((w1&0xffff)<<16)|(w0>>16)`, `domai
 |---|---|
 | 0x4010 | **precision/mode**: fp16→f32 a8000002 · fp16→f16 48000002 · int8→i32 80000000 · int8→i8 0 · int4→i16 38000006 |
 | 0x4020 / 0x4010[hi] | A base address (steps per task/tile) |
-| 0x4034 | **row count = M-1** (in-task batch) |
-| 0x405c[31:16] | **batch dim = M-1** (same reg as int4 "stride"); 0 in multi-task int4 |
-| 0x403c | output width: (N-1)|((N-1)<<16) |
-| 0x4058 | N-1 |
-| 0x4038 | output tiling: (N/4-1)|((N/4-1)<<16); nonzero only when in-task M>1 |
-| 0x4050 | weight stride: int8 0x7fc, int4 0x7fe |
-| K | NOT in the regcmd — carried by the task descriptor; only the A base addr moves with K |
-| const | 0x4004=0xe, 0x400c=0x1e4, 0x4024=0x10, 0x4040=0x53, 0x4060=0x53, 0x4070=0x383, 0x40c0=0x80 |
+| 0x4034 (1001) | output M dim = M-1 (in-task row count) — already in "Key registers" |
+| 0x405c[31:16] (1001) | output M dim = (M-1)<<16 (0 in multi-task int4) — already in "Key registers" |
+| 0x403c / 0x4058 (1001) | output N dims: (N-1); 0x4038 = (N/4-1) tiling |
+| 0x4050 (1001) | weight stride: int8 0x7fc, int4 0x7fe |
+| K (0201) | K IS in the regcmd — 0x1024=((K-1)<<16)\|K, 0x1088=K, 0x107c=K/16 (int8). (Earlier "K not in regcmd" was the decode_reg bug.) |
 
 ### TWO distinct batch mechanisms (major finding)
 - **int8 / fp16 (types 1,2,3,4): in-task batch.** M rows in a SINGLE task via 0x4034=M-1 & 0x405c=(M-1)<<16.
@@ -212,25 +218,26 @@ is cross-platform header boilerplate (RK3562/66/68/76/88); other SoCs may suppor
 int8) before the MAC — a storage/bandwidth scheme, not a native NPU matmul mode. Sensitive-tensor
 precision on RK3588 = use the native fp16×fp16 path (type 1/4) for those tensors.
 
-### D_BANK: not here
-D_BANK (CBUF weight/data bank split; NVDLA CDMA 0x50bc/CSC 0x605c) does NOT appear in this bankless matmul
-engine. It belongs to the conv/CNA (domain 201) path — capture a single-conv .rknn (RKNN toolkit) to find it.
+## Conv path (adds domain 2001 / 0x50xx CDMA block) + the D_BANK answer (2026-07-08)
+Captured single-Conv .rknn (`tools/re/models/build_conv.py`) on the board via run_rknn + rknpu_dump.so,
+sweeping Cout/Cin (weight) and H/W (data). Conv = 0201 CNA (52) + 0801 DPU (5) + 1001 PPU (51) + **domain
+2001 (0x50xx CDMA/input-feed block, 18 regs)** — the 0x50xx block the matmul path does not emit.
+domain-2001: 0x5004=0xe (mode), 0x500c=H-1, 0x5010=W-1, 0x5014=Cout-1, 0x5020=input base addr,
+0x5044=stride/size, 0x5068=input fill — all dimension-linear.
 
-## Conv path (domain 2001 / 0x50xx CDMA block) + D_BANK is IMPLICIT on RK3588 (2026-07-08)
-Captured single-Conv .rknn (tools/re/models/build_conv.py) on the board via run_rknn + rknpu_dump.so,
-sweeping Cout/Cin (weight) and H/W (data). Conv = domain 1001 (0x40xx core engine, 51 regs) + **domain
-2001 (0x50xx CDMA/input-feed block, 18 regs)** — the 0x50xx block the matmul-API path never emits.
+### D_BANK: no explicit bank-count register exists — CBUF residency is the 0201 size regs
+Swept weight (Cout/Cin, up to conv_big = Cin256/Cout1024, weight ~4.7MB >> 1MB CBUF) and spatial (H/W).
+No register takes discrete bank-count values (1/2/4/8); conv_big still runs as 1 submit / 3-core split
+with no extra tasks. The CBUF-relevant fields that DO move are the already-documented 0201 CNA registers:
+- **0x1030** = weight byte amount (scales with Cout·Cin·k²: 0x4800 → 0x480000).
+- **0x107c** = entries per activation slice (scales with the M/spatial dim: 32 @ hw8 → 256 @ hw64).
+- **0x1010 / 0x1040** = rows-per-M-tile / M-tile schedule (the nonlinear CBUF heuristic).
 
-domain-2001 semantics (from sweep diffs): 0x5004=0xe (mode const), 0x500c=H-1, 0x5010=W-1,
-0x5014=Cout-1, 0x5020=input base addr, 0x5044=stride/size, 0x5068=input fill. Everything tracks a
-DIMENSION linearly. (0x40xx in conv: 0x4030/0x4034/0x405c=spatial, 0x4024/0x40c0=output byte-size,
-0x4058/0x403c=Cout-1.)
-
-**D_BANK: there is NO programmable bank register on RK3588.** Decisive test: conv_big (Cin256 Cout1024
-weight ~4.7MB >> 1MB CBUF) still emits 1 submit / 3-core split / no extra tasks and NO new register —
-the 0x50xx block changed only dimensionally. int8 conv uses the IDENTICAL register set as fp16 (no
-added bank/requant block). No literal 0x50bc/0x605c anywhere. ⇒ unlike NVDLA (explicit D_BANK at CDMA
-0x50bc), RK3588's rknpu **partitions CBUF implicitly** — the regcmd carries only layer dims + DMA
-addresses/strides; the weight/data bank split and the streaming of an oversized weight are derived by
-the driver/HW, NOT set by a register. CONSEQUENCE: the int4 ~8-row batch cap is NOT liftable via a bank
-knob (it doesn't exist); the vendor's real int4-batch lever is the multi-task submit (task_number=rows).
+**⇒ RK3588 has no NVDLA-style explicit `D_BANK` (bank count) register.** The weight/data CBUF split that
+NVDLA sets via D_BANK is, on RK3588, an emergent consequence of these continuous dim-derived size
+registers + the fixed CBUF — not an independent tunable. So the int4 batch cap (rows×K ≤ 16384) is gated
+by **`0x107c` (entries-per-slice = K/16)**, NOT a bank knob; halving it via dense int4 packing (K/32) is
+the real lever (open RE item), and the vendor's other int4-batch lever is the multi-task submit
+(task_number=rows). *(Correction: an earlier version said "D_BANK is implicit / no bank register / conv
+emits only dim-linear regs" — that read the CNA block as absent due to the decode_reg filter bug; the
+0201 CBUF-size regs above were there all along.)*
