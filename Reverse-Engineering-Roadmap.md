@@ -727,3 +727,20 @@ CONCLUSION: in the present matmul regcmd, batch is PRECISION-SELECTIVE (only int
 int8/fp16 are streaming-only). The int8/fp16 batch levers (D_BATCH_NUMBER, D_BANK) are init-time /
 out-of-matmul-regcmd (absent-block wall) — reachable only via librknnrt capture or the driver/DT path,
 NOT our per-task fuzz. This closes the fuzz-reachable mode-mapping; further batch RE needs a capture path.
+
+## int4 incremental-task batch (STRATEGY C) — WORKING, matmul-level win (2026-07-08)
+Replicated the vendor's task_number=N int4 pattern (decoded from a librknnrt w4a4 capture): ONE resident
+int4 weight, M rows in ONE submit as task[0..1]=full priming + task[2..M-1]=12-CONFIG incremental tasks
+that advance ONLY the A input (0x1070 += K/2) and C output (0x4020 += N*2); weight IOVA (0x1110) CONSTANT
+=> weight loaded ONCE and reused across all M rows. Implemented as ork_mm_run_i4_incr (src/npu.c, probe
+tools/i4_incr_probe.c). Key regcmd details: compact task = 16 pairs / 32 words, regcfg_amount=12; PC-chain
+amount (0x0014) encodes the TARGET size — 0x0037 into a full task, 0x0007 into a compact. **2 full priming
+tasks are REQUIRED** — chaining a full task straight into a compact returns errno 110 (chain-walk fail).
+Cold output buffer needs a warmup rep.
+
+Result (bit-exact vs CPU int4, single-core, K=512..4096 N=64): **7–28× vs per-row separate submits,
+1.3–2.7× vs STRATEGY-A (stride-2 in-task batch)**. The advantage over STRATEGY A widens past STRATEGY-A's
+Hcap cap (16384/K rows): at M=64/K=512, incr = 2.71× (per-row cost 9.6→4.1→2.6 µs as M=8→32→64, since the
+weight is loaded once and amortized — STRATEGY A re-streams per capped submit). NOT Hcap-capped: batches
+arbitrary M with one weight load. Still matmul-level (dummy data, correctness-checked); end-to-end model
+validation + production wiring (ork_mm_run_i4 M>1, multi-core) are the follow-ups.
