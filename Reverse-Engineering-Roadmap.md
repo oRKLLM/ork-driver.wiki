@@ -550,3 +550,17 @@ The automated test `examples/test_layouts.c` was expanded to test large shapes (
 This completely eliminates the need for the slow, row-by-row PC-chaining fallback (`run_chain_i4`), unlocking massive prefill performance for INT4.
 
 
+
+## Correction + open lever — the two CBUF budgets (2026-07-08)
+Two distinct budgets were characterized this session, and only the first was hunted for a lift:
+- **Activation budget** `rows·K ≤ 16384` int4 — fuzzed to *enlarge* (`0x1104`/`0x1014`/`0x104c` bankprobe);
+  **no per-task register lifts it** → treated as init-time-fixed.
+- **Weight budget** `Ncore·K ≤ 131072` int4 — found later (wide-N K=2048 de-tile: 1 block computes, 2 drop).
+  **Measured, worked within (guard + N-subslice); NEVER fuzzed to enlarge.**
+Honesty on "independent": the coupling check (`M=32 K=1024 N=128`, both budgets at limit → bit-exact) proves
+they're **simultaneously satisfiable** (enough for the N-subslice), but it's ONE data point — it does NOT
+distinguish "two separate banks" from "one shared bank ≥147456 (=16384+131072)". Distinguishing needs a test
+that *exceeds* one budget while the other is at its limit.
+- **★ Open lever: enlarge the WEIGHT budget.** Never hunted. If a weight-bank register lifts `131072`, wide-N
+  batches in a SINGLE submit (no N-subslice needed). Natural extension of the (activation-only) bank hunt —
+  sweep for a reg that raises the `Ncore·K` ceiling at fixed K (e.g. K=2048: does any reg let 2+ blocks compute?).
