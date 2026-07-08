@@ -809,3 +809,18 @@ run on it to settle "generation-wide int4 resident-cap vs RK3576-completed-it":
 Reachable evidence so far argues these chips share the SAME int4 generation (RKNN header groups RK3588/3576
 identically for int4 alignment; "fundamentally same NPU architecture") — so expect the same cap; the w4a16
 create-probe is the most likely place to find a real per-SoC difference.
+
+## UPDATE: the two "unexploited NVDLA levers" PROBED on RK3588 — both NOT viable (2026-07-08)
+Investigated the two levers flagged above (sparse-weight compression, second memory interface). Both turn
+out unavailable on RK3588 — RK3588 is an NVDLA DERIVATIVE that doesn't populate these NVDLA-documented features:
+- **Second memory interface (on-chip SRAM weight prefetch): NOT viable.** The rknpu driver HAS the hook
+  (RKNPU_MEM_TRY_ALLOC_SRAM=1<<8, RKNPU_MEM_TRY_ALLOC_NBUF=1<<9, RKNPU_GET_TOTAL/FREE_SRAM_SIZE actions), but
+  `tools/sram_probe` queries **NPU SRAM total = 0 bytes** on the board; no NPU sram node / reservation in the
+  DT; nothing in probe-time dmesg. So there's no on-chip SRAM to allocate weights into — the lever has no
+  hardware to stand on here. (Not a DT-reservable win at userspace level; would need the SoC to populate it.)
+- **Sparse weight compression: NOT accessible.** No sparse/compress/prune hook anywhere in rknn_api.h /
+  rknn_matmul_api.h (no API surface), and no compression-enable register in our captured matmul/conv regcmd.
+  Driving NVDLA-style CSC weight-decompression would need deep regcmd RE + a way to feed compressed weights
+  that RKNN never exposes — a speculative, uncertain track, NOT a near-term lever.
+⇒ Neither NVDLA "unexploited lever" pays off on RK3588. The genuinely-shipped decode/int4 lever remains
+STRATEGY C (multi-core incremental batch). Reinforces: RK3588 implements a SUBSET of the NVDLA technique menu.
