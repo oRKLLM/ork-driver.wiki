@@ -288,3 +288,11 @@ Additional single-ops captured (build_ops.py). Refinements to the map above:
 
 Engine blocks confirmed in use on RK3588: 0101 PC · 0201 CNA · 0801 DPU · 1001 PPU/SDP · 2001 CDMA ·
 0x4001 PDP(pool) · 0x8001 pool-output. (0x0401 unobserved.)
+
+### RUBIK / 0x0401 — unobserved (campaign close)
+pixelshuffle / pixelunshuffle / convtranspose(deconv) — the classic NVDLA RUBIK (data-reformat) ops —
+route through the CONV engine (0201+0801+1001) + PPU/CDMA on RK3588, NOT a dedicated 0x0401 block. After
+~27 captured ops (matmul all types · conv · elementwise · activations · pooling · reductions · norms ·
+data-reformat), **block 0x0401 (k=2) is never emitted** — the RK3588 rknn compiler does not use that
+engine. Confirmed engine set on RK3588: **0101 PC · 0201 CNA · 0801 DPU · 1001 PPU/SDP · 2001 CDMA ·
+0x4001 PDP · 0x8001 pool-out**. Capture campaign (matmul-API + single-op .rknn surfaces) is complete.
