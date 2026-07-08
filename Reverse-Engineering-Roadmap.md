@@ -542,3 +542,15 @@ does NOT double-pack to 32/entry despite being 4-bit. **Hypothesis:** if the HW 
 batch rows** (16 @ K=2048 instead of 8). Test: `tools/i4_multim_fuzz.c vsweep 0x201 0x107c` already showed only
 K/16 hits at the current entry config; a dense-packing test needs the companion width/atom reg set for 32/entry
 (likely `0x100c` precision-mode or `0x1044` K-passes co-varied). Orthogonal to streaming; smaller (2×) but lower-risk.
+
+## Open RE — cross-dtype batch/stream symmetry (2026-07-07)
+The batch-mode recipe RE'd from int4 (`0x405c=0` trigger + `mc_phys` stride-2 + `0x107c` entry-per-slice +
+`physrow=4j+4H·b` de-tile) lives in the **shared CNA/CSC block**, so it transfers across dtypes:
+- **int8 batch mode**: reachable (`0x107c=K/16`) but *not worth it* — int8 already **streams** with an
+  `mg_max*64` M-tile (128 @ K=2048) vs batch's CBUF cap (8) → 16× regression. int8 streaming is the target
+  state we want int4 to reach, not a mode to add.
+- **fp16 batch mode — actionable correctness lead.** fp16 has a documented **latent large-tile *streaming*
+  M-scheduler bug** (AGENTS.md; why fp16 keeps a conservative cap). Applying the int4 batch recipe to `synth`
+  (fp16, `0x107c=K/8`, stride-2, resident activations) would give an **independent, correct large-M fp16
+  path** that sidesteps the buggy streaming scheduler (CBUF-capped but bit-exact). Test: batch recipe on fp16
+  at the M where streaming breaks; check bit-exactness. Complements the int4→streaming direction.
