@@ -588,3 +588,12 @@ trigger (0x405c=0/stride-2) for multi-row. Strong preliminary evidence int4 is *
 @ K=2048 is real). NOT fully conclusive: the config was partial (K-passes/CNA-hint/weight-layout left at
 int4-batch). The rigorous close is the int8-batch A/B (get the complete verified selector set incl weight
 layout) — item ② remains the path. Until then, int4 streaming = not-yet-viable, batch is production.
+
+## int8-batch / int4-stream: CLOSED (2026-07-08) — modes are dtype-locked (not viable via config)
+The int8-batch controlled A/B (ork_npu_probe_i8_mm): int8 STREAM baseline correct (8 rows contiguous), but the
+int4 batch recipe (0x405c=0 + mc_phys=2M) on int8 → GARBAGE (all rows unfound), schedule on OR off. With
+RESULT 1 (int4+stream config → 1 row), the batch/stream modes are **dtype-locked**: int4 batch-only, int8
+stream-only, neither crosses via these registers. So there's no int8 batch mode to A/B-diff → no transferable
+selector → **int4 streaming is not-yet-viable via register config** (int4's 8-row cap @ K=2048 is the real
+ceiling). Not fully impossible: int8-batch garbage may be a weight-layout mismatch (untested); single shape.
+Infra kept for a future attempt: ork_i8_fuzz_add/clear, ork_npu_probe_i8_mm, ORK_I8_PROBE_SCHED, fuzzer i8batch mode.
