@@ -350,6 +350,23 @@ So consecutive submits with **changing feature data** is the unsolved bit — th
 - **M6.2 — open NPU prefill engine** selectable in oRKLLM (the two-engine model:
   open-NPU/llama.cpp for everything, no closed `librkllmrt` dependency).
 
+## Open RE — int4 STREAMING mode (2026-07-07)
+**Status: OPEN — not found, not ruled out.** We found int4 native multi-M **batch** mode
+(`0x107c=K/16` sets the CBUF activation-cube budget = 16384 int4 elems; `rows = min(M/2, 16384/K)`
+= 8/submit @ K=2048, 32 @ K=512; stride-2 in/out, `physrow = 4j + 4H·b`; see
+[Exp-2026-07-07-INT4-Multi-M-Schedule-RE]). Batch mode is **CBUF-residency-limited** — hence the 8-row
+ceiling at K=2048. int8, by contrast, **streams** activations (M-tile = `mg_max*64` = 128 @ K=2048, *not*
+CBUF-limited), driven by the `0x1040` K-reduction schedule — which **poisons** int4 with its int8 value.
+- **Hypothesis:** an int4 *streaming* schedule (activations from DRAM, not CBUF-resident) exists and would
+  reach int8-like row counts (~128 @ K=2048, ~16× beyond batch). NVDLA supports "full-input" streaming conv,
+  so it's architecturally plausible for the int4 datapath.
+- **What we've shown (weak, non-conclusive):** int8's exact `0x1040` value corrupts int4; a *single-reg*
+  `0x1040` sweep (0..0x1ff, pre-`0x107c`) found no multi-row. Neither tests a real streaming config.
+- **The clean test:** a multi-register / combo fuzz hunting for **`rows×K > 16384` at K=2048** (>8 rows) —
+  the signature of non-CBUF-resident streaming. Candidates: `0x1040` (schedule) × `0x1044` (K-passes) × the
+  activation-DMA-mode / `0x405c`-stride regs, co-varied. Tool: `tools/i4_multim_fuzz.c` (combo mode) with the
+  `rows×K>16384` win criterion. Payoff if found: W4A4 prefill at int8-class throughput.
+
 ---
 
 ## Risks & honest framing
