@@ -714,3 +714,16 @@ BUT D_BANK (0x50bc/0x605c) is in the CDMA/CSC region, NOT in the blocks our matm
 40xx); our bankprobe of present CNA regs found no lever. So D_BANK is init-time / out-of-matmul-regcmd — the
 same absent-block wall as D_BATCH_NUMBER. Lever reachable only via a librknnrt capture or the driver/DT init
 path (does the vendor set D_BANK differently per dtype/op?), not our per-task fuzz. HIGH-VALUE follow-up.
+
+## Mode-support matrix COMPLETE (2026-07-08): batch is precision-selective in the present matmul regcmd
+f16fuzz done (1504 combos): fp16 mirrors int8 EXACTLY. Only clean layout-mover is 0x1068
+(=0x1/0x2/0x20000001/0x20000002, MOVED>=6) = the dtype-agnostic OUTPUT ROW-OFFSET (physrow=m+v),
+NOT a batch toggle. No D_BATCH_NUMBER-equivalent among present fp16 regs (same as int8).
+FINAL MATRIX:
+  int4 -> TRUE BATCH (0x405c=0 stride-2), validated 1.4-1.6x, act CBUF-resident, cap = data-bank alloc
+  int8 -> STREAMING (M-scheduler), no batch toggle in present regs, only 0x1068 row-offset, cap mg_max*64
+  fp16 -> STREAMING (M-scheduler), no batch toggle in present regs, only 0x1068 row-offset (== int8)
+CONCLUSION: in the present matmul regcmd, batch is PRECISION-SELECTIVE (only int4 carries a batch config;
+int8/fp16 are streaming-only). The int8/fp16 batch levers (D_BATCH_NUMBER, D_BANK) are init-time /
+out-of-matmul-regcmd (absent-block wall) — reachable only via librknnrt capture or the driver/DT path,
+NOT our per-task fuzz. This closes the fuzz-reachable mode-mapping; further batch RE needs a capture path.
