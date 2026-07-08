@@ -824,3 +824,20 @@ out unavailable on RK3588 — RK3588 is an NVDLA DERIVATIVE that doesn't populat
   that RKNN never exposes — a speculative, uncertain track, NOT a near-term lever.
 ⇒ Neither NVDLA "unexploited lever" pays off on RK3588. The genuinely-shipped decode/int4 lever remains
 STRATEGY C (multi-core incremental batch). Reinforces: RK3588 implements a SUBSET of the NVDLA technique menu.
+
+## CORRECTION: NPU SRAM is PRESENT (~1MB) but DISABLED on this RK3588 board — enablement path found (2026-07-08)
+Earlier entry ("NPU SRAM=0 -> no HW, not viable") was WRONG (user: the SRAM is ~1MB, just not turned on).
+Corrected from the rknpu v0.9.8 source + board DT:
+- RK3588 config has nbuf_size=0 (no NBUF — the 1MB NBUF is the RK3576 config). On RK3588 the on-chip fast
+  memory is the SYSTEM SRAM, and the driver wires it to the NPU via a DT `rockchip,sram` phandle
+  (rknpu_find_sram_resource -> of_parse_phandle(dev->of_node,"rockchip,sram",0) -> ioremap -> sram_mm allocator;
+  then RKNPU_MEM_TRY_ALLOC_SRAM=1<<8 allocates from it; GET_TOTAL_SRAM_SIZE reports it).
+- The board HAS system SRAM (DT nodes sram@ff001000, sram@10f000), but `npu@fdab0000` has NO `rockchip,sram`
+  phandle (only `iommus`) -> driver never finds an SRAM region -> GET_TOTAL_SRAM_SIZE=0 (what sram_probe saw).
+ENABLEMENT (kernel/DT change + reboot, not userspace): add to the npu node a `rockchip,sram = <&npu_sram>;`
+phandle pointing to an ~1MB region carved from a system SRAM block, then reboot. Driver then registers it and
+RKNPU_MEM_TRY_ALLOC_SRAM works. (NPU uses IOMMU here, so the driver must IOMMU-map the SRAM region too.)
+EXPERIMENT once enabled: alloc a hot weight tile / activation in the 1MB SRAM, run a matmul reading it, measure
+bandwidth vs DRAM (~11GB/s) — directly targets the weight-DMA-bound decode wall. CAVEAT: 1MB holds only a hot
+TILE (int8 K2048 -> N<=512; int4 K2048 -> N<=1024), not the full per-token weight stream, so the benefit is a
+hot-subset / activation-residency win, not a whole-model one. Still the one on-chip-bandwidth lever RK3588 has.
