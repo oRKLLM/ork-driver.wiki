@@ -580,3 +580,11 @@ feature data; register **`D_BANK` (`0x50bc`, CDMA block) = "Number of data banks
   let us **trade weight banks ↔ data banks**: more data banks → more rows at K=2048 (past 8) at the cost of
   narrower N/submit (fewer weight banks); or the reverse for wide-N. A workload-tunable partition, not free
   capacity. Fuzz target: the `0x50xx` region (if present in the int4 regcmd) + the ACTION/init path.
+
+## int4-streaming: preliminary NEGATIVE (2026-07-08) — not yet viable
+Direct test (int8-stream config applied to int4 via the static diff): at K=2048 M=16, best = **1 contiguous
+row** (vs 8 batch) — int4 collapses to single-row under the streaming config, i.e. it REQUIRES the batch
+trigger (0x405c=0/stride-2) for multi-row. Strong preliminary evidence int4 is **batch-only** (8-row cap
+@ K=2048 is real). NOT fully conclusive: the config was partial (K-passes/CNA-hint/weight-layout left at
+int4-batch). The rigorous close is the int8-batch A/B (get the complete verified selector set incl weight
+layout) — item ② remains the path. Until then, int4 streaming = not-yet-viable, batch is production.
