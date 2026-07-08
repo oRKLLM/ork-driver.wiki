@@ -566,6 +566,8 @@ that *exceeds* one budget while the other is at its limit.
   sweep for a reg that raises the `Ncore·K` ceiling at fixed K (e.g. K=2048: does any reg let 2+ blocks compute?).
 
 ## NVDLA resolves the bank question + a new lever (2026-07-08)
+> ⚠ **SUPERSEDED — the "bank SPLIT (`D_BANK`)" lever below was REFUTED later the same day by the conv `.rknn` capture: RK3588 has no D_BANK register (weight swept to 4.7 MB, no bank-count reg found). The int4 8-row@K2048 cap is a hardware limit gated by `0x107c`, not a reallocatable bank partition. See the SUPERSEDED banner on the "NVDLA banks & batch … D_BANK is the lever" section and [regcmd-ISA-Reference](regcmd-ISA-Reference.md).**
+
 NVDLA CBUF spec (nvdla.org/hw/v1/hwarch.html): CBUF = **2–32 banks × 4–32 KB**, storing BOTH weight and
 feature data; register **`D_BANK` (`0x50bc`, CDMA block) = "Number of data banks and weight banks in CBUF."**
 - **Resolves "independent vs coupled":** the two budgets are **separate bank pools** (weight banks vs data
@@ -703,6 +705,8 @@ This independently confirms our budgets: int4 WEIGHT budget 131072 int4 = 64KB =
 activation budget 16384 int4 = 8KB. The batch-CBUF model we RE'd falls out of the documented bank structure.
 
 ## NVDLA banks & batch (2026-07-08): batch uses the DATA-bank partition, not all banks — D_BANK is the lever
+> ⚠ **SUPERSEDED — REFUTED later the same day by the conv .rknn capture (see [regcmd-ISA-Reference](regcmd-ISA-Reference.md) "D_BANK: no explicit bank-count register exists", and `REGCMD_CAPTURE_WIP.md`).** RK3588 has **NO D_BANK register**. A single-conv `.rknn` was built (`build_conv.py`), captured on board, and its weight swept up to **4.7 MB (≫ the ~1 MB CBUF)** — **no discrete bank-count register appears**; conv_big still runs 1 submit / 3-core split. CBUF residency is purely dim-derived via `0x1030`/`0x107c`(=K/16)/`0x1010`/`0x1040`, not a bank knob. ⇒ the int4 `rows×K ≤ 16384` (8-row @ K2048) cap is gated by **`0x107c`** and **no register combination escapes it** — a **hardware limit**, exhaustively fuzzed (the `stream2` sweep tops out at exactly 16384/K). The "~15 idle banks, reallocate via D_BANK for 8–15×" claim below is **wrong; do NOT chase D_BANK bank-realloc.** The real levers within the hard cap are (1) **dense int4 K/32 encoding** — halve `0x107c` (K/16→K/32) to double rows/submit (a packing change), and (2) **multi-task STRATEGY C chaining** (`ork_mm_run_i4_incr` / `ORK_I4_INCR`) — one weight load amortized over arbitrary M by chaining ≤8-row tasks.
+
 NVDLA spec: CBUF is split into WEIGHT banks + DATA banks via a single register D_BANK (0x50bc CDMA / 0x605c CSC,
 "Number of data banks and weight banks in CBUF"). Batched activations live in the DATA-bank partition ONLY
 (subset), weight in the weight banks; total banks fixed (RK3588: 16 x 64KB = 1MB, per mtx512). So batch is NOT
