@@ -97,6 +97,25 @@ int4 schedule** and the ~1.9 s run floor is genuine hardware. The int4-prefill l
 mapped and closed: code (BCHAIN), benchmark honesty (warm), config (ubatch) → ~47 tok/s ceiling; no further
 register lever exists. (Absent-block D_BANK would need the capture path, already concluded absent.)
 
+## Head-to-head: native W4A4 (BCHAIN) vs inflated JIT W4A8 — same model, warm, ork_bench (2026-07-08)
+
+The decisive comparison. Same Qwen3-1.7B-UD-Q4_K_XL.gguf, warm, both via ork_bench; W4A8 = `ORK_MIXED_DISPATCH`
+(int4 weights inflated to int8 at pack, computed on the W8A8 datapath — int4 as *storage*, not compute):
+
+| | W4A4-BCHAIN (SOTA) | Inflated W4A8 |
+|---|---|---|
+| prefill ubatch 128 | 37.9 tok/s | **92.8 (2.4×)** |
+| prefill ubatch 512 | 47.6 tok/s | **154.6 (3.25×)** |
+| PPL | 1.899 | **1.420** |
+| resident orkpack | **657 MB** | 1.4 GB (2.1×) |
+
+**Inflated W4A8 dominates native W4A4 on BOTH speed (~3×) AND quality — W4A4 wins only on RAM (½).** Cause:
+W8A8's `mg_max*64` M-tile amortization (100s of rows/submit) vs W4A4's HW-locked 8-rows×1-bank submit (the
+wall proven above); and int8 *activations* are far more faithful than int4-act+Hadamard. ⇒ the productive q4
+path on RK3588 is **inflate→W8A8**; native W4A4 compute is a **capacity-only** fallback (fit >4 GiB-IOVA
+models at ½ weight RAM), never a speed/quality play. (Inflated-W4A8 154 t/s ≈ 53% of rkllm w8a8 ~292 — the
+residual gap is the known large-M prefill kernel, not the quant path.)
+
 ## Perspective
 
 int4 prefill is still **0.093× of rkllm's w8a8** (27 vs 292 tok/s) — int4 is not prefill-competitive vs
