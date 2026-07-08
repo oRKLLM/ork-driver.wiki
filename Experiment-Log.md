@@ -8,6 +8,10 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-07-07 — ⏳ INT4 Multi-M schedule RE: `0x1040` is the K-schedule wall (native batch mode bit-exact at K=64)
+**Commit:** ork-driver `main` `473b90e` · `src/npu.c` (`ork_i4_msched`, `synth_i4` mc>1 `ORK_I4_MREGS`/`ORK_I4_1040`/`ORK_I4_1010`, `i4_mcworker` native-multi-M branch, `ork_npu_probe_i4_mm` 2× fix) · `tools/i4_multim_probe.c` · fuzzer `tools/i4_multim_fuzz.c`. Full writeup: **[Exp-2026-07-07-INT4-Multi-M-Schedule-RE](Exp-2026-07-07-INT4-Multi-M-Schedule-RE)**.
+Resurrected native int4 batch mode (Exp-2026-06-19) behind `ORK_I4_MSCHED` (OFF; per-row path unchanged). Fuzzing proved reg `0x1040` (K-reduction schedule) is decisive — the int8 formula corrupts int4; without it (`mregs=0x1f`) batch mode is **bit-exact at K=64** (disproves the 06-20 "structurally single-row" verdict). Remaining wall: row count is capture-K-tuned (K=64→4 rows, K≥512→1) so production K=2048 computes only row 0 — needs a systematic `0x1040 × K × mc × CBUF` sweep.
+
 ### 2026-07-03 — ★★★★ SwiGLU EW-mul on the NPU: the RK3588 NPU is NVDLA, and the element-wise MULTIPLY works on-chip (bit-exact)
 **Commit:** ork-driver branch `ewmul-re` — `d7482fe` (register-operand EW-mul validated) · `8d30bbd` (`REGCMD_MUL` standalone element-wise op executes) · `55babcf` (calibrated bit-exact) · `src/npu.c` (`ork_npu_probe_i8_mul`, `ork_npu_probe_i8_ewmul[_tmpl/_lin]`, `set_i8_ewmul`, `splice_ew_lane`, `apply_ork_geom`, `ew_timeout_ms`) · `src/regcmd_ewmul.h` (`REGCMD_MUL`, `REGCMD_EWMUL[_LIN]`, `REGCMD_EW_LANE`) · `tools/ewmul_probe.c` · `tools/regcmd_capture.c` (`RKDUMP_WORDS`). All rk3588-gated; RE/probe-only (not yet wired into `ork_mm_run`).
 
