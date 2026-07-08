@@ -350,30 +350,46 @@ So consecutive submits with **changing feature data** is the unsolved bit — th
 - **M6.2 — open NPU prefill engine** selectable in oRKLLM (the two-engine model:
   open-NPU/llama.cpp for everything, no closed `librkllmrt` dependency).
 
-## Open RE — int4 STREAMING mode (2026-07-07)
-**Status: OPEN — not found, not ruled out.** We found int4 native multi-M **batch** mode
-(`0x107c=K/16` sets the CBUF activation-cube budget = 16384 int4 elems; `rows = min(M/2, 16384/K)`
-= 8/submit @ K=2048, 32 @ K=512; stride-2 in/out, `physrow = 4j + 4H·b`; see
-[Exp-2026-07-07-INT4-Multi-M-Schedule-RE]). Batch mode is **CBUF-residency-limited** — hence the 8-row
-ceiling at K=2048. int8, by contrast, **streams** activations (M-tile = `mg_max*64` = 128 @ K=2048, *not*
-CBUF-limited), driven by the `0x1040` K-reduction schedule — which **poisons** int4 with its int8 value.
-- **Hypothesis:** an int4 *streaming* schedule (activations from DRAM, not CBUF-resident) exists and would
-  reach int8-like row counts (~128 @ K=2048, ~16× beyond batch). NVDLA supports "full-input" streaming conv,
-  so it's architecturally plausible for the int4 datapath.
-- **What we've shown (weak, non-conclusive):** int8's exact `0x1040` value corrupts int4; a *single-reg*
-  `0x1040` sweep (0..0x1ff, pre-`0x107c`) found no multi-row. Neither tests a real streaming config.
-- **The clean test:** a multi-register / combo fuzz hunting for **`rows×K > 16384` at K=2048** (>8 rows) —
-  the signature of non-CBUF-resident streaming. Candidates: `0x1040` (schedule) × `0x1044` (K-passes) × the
-  activation-DMA-mode / `0x405c`-stride regs, co-varied. Tool: `tools/i4_multim_fuzz.c` (combo mode) with the
-  `rows×K>16384` win criterion. Payoff if found: W4A4 prefill at int8-class throughput.
-- **★ Prime lead (from the D_ENTRY_PER_SLICE result):** int4 currently rides int8's **16-element / 64-bit**
-  entry (`0x107c=K/16`) — it does NOT use its native density. int8/fp16 stream with full **128-bit** entries.
-  The int8 streaming schedule (`0x1040`) likely poisons int4 because of this **entry-layout mismatch**, not a
-  hard incompatibility. So the streaming search should **set the dense int4 entry first**: `0x107c=K/32`
-  (32 int4 in a 128-bit entry, matching int8's entry *width*) and THEN sweep `0x1040`/schedule — the dense
-  entry is the missing precondition the earlier standalone `0x1040` sweep lacked (it varied the schedule while
-  int4 was still in the 64-bit-entry batch layout the schedule can't drive). `0x107c=K/32` + streaming schedule
-  = the candidate int4 fast path. (K/32 alone, without streaming, is the smaller 2×-batch lever — separate item.)
+## Open RE — int4/dtype batch & streaming program (2026-07-07)
+Spun out of [Exp-2026-07-07-INT4-Multi-M-Schedule-RE]. We landed int4 native multi-M **batch** mode
+(`0x107c=K/16` → CBUF activation budget 16384 int4 elems; `rows = min(M/2, 16384/K)` = 8/submit @ K=2048,
+32 @ K=512; stride-2 in/out, `physrow = 4j + 4H·b`; default-on, bit-exact). Batch is **CBUF-residency-limited**
+(the 8-row ceiling at K=2048). int8/fp16 instead **stream** (int8 M-tile = `mg_max*64` = 128 @ K=2048, *not*
+CBUF-limited) via the `0x1040` K-reduction schedule — which **poisons** int4 with its int8 value. The
+`0x107c = D_ENTRY_PER_SLICE` result (elements/entry: fp16 8, int8 16, **int4 16** — int4 rides int8's
+16-element/64-bit entry, *not* a dense 32/128-bit one) ties these together and generates the leads below,
+ordered by value. All share the CNA/CSC batch recipe (`0x405c=0` + `mc_phys` stride-2 + `0x107c` + de-tile),
+so they compose.
+
+**1. ★★ int4 STREAMING (biggest win: ~16×, → int8-class W4A4 prefill).** Status: OPEN — not found, not ruled
+out. A streaming schedule (activations from DRAM, non-resident) would blow past the CBUF cap to ~128 rows
+@ K=2048. Prime lead: int4 poisons on `0x1040` likely due to an **entry-layout mismatch** — it's in the
+64-bit/16-elem batch layout the streaming schedule can't drive. So set the **dense 128-bit entry first**
+(`0x107c=K/32`, 32 int4/entry, matching int8's entry *width*) and THEN sweep `0x1040`/schedule. Win criterion:
+`rows×K > 16384` at K=2048. Tool: `tools/i4_multim_fuzz.c` combo mode. (The earlier standalone `0x1040` sweep
+found nothing precisely because it lacked this dense-entry precondition.)
+
+**2. ★ int8 in BOTH modes = the stream-vs-batch SELECTOR (best lead-generator for #1).** int8 is the only
+dtype we can run both ways: it streams today, and the shared batch recipe (`0x107c=K/16`) should also make it
+batch. **Diff streaming-int8 vs batch-int8 regcmd → the differing register(s) ARE the mode selector**; apply to
+int4 → candidate streaming trigger (turns #1 from blind fuzz into "read off the diff"). Also re-confirms
+`D_ENTRY_PER_SLICE` in a 2nd mode and reveals whether the CBUF budget is bytes or elements (int8 batch cap =
+`16384/K` or `32768/K`? — predicts int4's dense ceiling). Worth doing even though int8-batch has no direct perf
+use. Method: force `synth_i8` into the batch recipe at small M, validate bit-exact, `diff` the two regcmds.
+
+**3. int4 DENSE entry packing (`0x107c=K/32`, standalone 2× batch).** If the HW supports a dense int4 entry
+(32 elems/128-bit) *without* streaming, the batch budget doubles (16384→32768) → 16 rows @ K=2048. Smaller
+(2×) but lower-risk than #1, and a stepping stone to it (same `K/32` precondition). Needs the companion
+width/atom reg for 32/entry (candidates: `0x100c` precision-mode, `0x1044` K-passes) co-varied with `0x107c`.
+
+**4. fp16 BATCH mode (a correctness fix, not perf).** fp16 has a documented latent large-tile *streaming*
+M-scheduler bug (AGENTS.md). Applying the batch recipe to fp16 (`0x107c=K/8`, stride-2, resident) gives an
+independent **correct** large-M fp16 path (CBUF-capped but bit-exact) that sidesteps the buggy streaming
+scheduler. Test: batch recipe on `synth` (fp16) at the M where streaming breaks; check bit-exactness.
+
+**5. int4 wide-N N-subslice (perf completion of the landed batch path).** The shipped batch path falls back
+to per-row for wide N at large K (per-core `Ncore×K > 131072` weight budget). An N-subslice loop that keeps
+`Ncore_sub×K ≤ 131072` per submit extends batch mode to production wide-N shapes — see the Exp-2026-07-07 log.
 
 ---
 
@@ -534,37 +550,3 @@ The automated test `examples/test_layouts.c` was expanded to test large shapes (
 This completely eliminates the need for the slow, row-by-row PC-chaining fallback (`run_chain_i4`), unlocking massive prefill performance for INT4.
 
 
-## Open RE — int4 DENSE entry packing (2026-07-07)
-`0x201/0x107c` = D_ENTRY_PER_SLICE, elements/entry = fp16:8, int8:16, **int4:16** (production-verified for
-fp16/int8; int4 K/16 confirmed this session). int4 rides int8's 16-element entry (64 of 128 bits used) — it
-does NOT double-pack to 32/entry despite being 4-bit. **Hypothesis:** if the HW supports a dense int4 entry
-(`0x107c=K/32`, 32 elems/128-bit entry), the int4 activation budget doubles (16384→32768 elems) → **2× the
-batch rows** (16 @ K=2048 instead of 8). Test: `tools/i4_multim_fuzz.c vsweep 0x201 0x107c` already showed only
-K/16 hits at the current entry config; a dense-packing test needs the companion width/atom reg set for 32/entry
-(likely `0x100c` precision-mode or `0x1044` K-passes co-varied). Orthogonal to streaming; smaller (2×) but lower-risk.
-
-## Open RE — cross-dtype batch/stream symmetry (2026-07-07)
-The batch-mode recipe RE'd from int4 (`0x405c=0` trigger + `mc_phys` stride-2 + `0x107c` entry-per-slice +
-`physrow=4j+4H·b` de-tile) lives in the **shared CNA/CSC block**, so it transfers across dtypes:
-- **int8 batch mode**: reachable (`0x107c=K/16`) but *not worth it* — int8 already **streams** with an
-  `mg_max*64` M-tile (128 @ K=2048) vs batch's CBUF cap (8) → 16× regression. int8 streaming is the target
-  state we want int4 to reach, not a mode to add.
-- **fp16 batch mode — actionable correctness lead.** fp16 has a documented **latent large-tile *streaming*
-  M-scheduler bug** (AGENTS.md; why fp16 keeps a conservative cap). Applying the int4 batch recipe to `synth`
-  (fp16, `0x107c=K/8`, stride-2, resident activations) would give an **independent, correct large-M fp16
-  path** that sidesteps the buggy streaming scheduler (CBUF-capped but bit-exact). Test: batch recipe on fp16
-  at the M where streaming breaks; check bit-exactness. Complements the int4→streaming direction.
-
-## ★ Open RE — int8 in BOTH modes = the stream-vs-batch selector (2026-07-07)
-**Worth doing even though int8-batch has no direct perf use** — it's the cleanest lead-generator for int4
-streaming. int8 is the only dtype we can demonstrably run in BOTH modes: it **streams** today (`mg_max*64`
-M-tile via `0x1040`), and the shared batch recipe (`0x405c=0`, stride-2, `0x107c=K/16`) should also make it
-**batch**. Getting int8 into batch mode gives a controlled A/B:
-- **Diff streaming-int8 vs batch-int8 regcmd → the differing register(s) ARE the stream/batch mode selector.**
-  Apply that selector to int4 → candidate int4 streaming trigger. Converts the int4-streaming hunt from blind
-  fuzz to "read off the diff."
-- Also: validates the batch recipe is dtype-agnostic; empirically re-confirms `D_ENTRY_PER_SLICE` (int8 K/16)
-  in a second mode; tells us whether the CBUF budget is bytes or elements (int8 batch cap = `16384/K`? or
-  `32768/K` given the full 128-bit entry?) — which in turn predicts int4's dense-packing ceiling.
-Method: force `synth_i8` into the batch recipe at small M, validate bit-exact vs the CPU ref, then
-`diff` the streaming vs batch int8 regcmd word-by-word. Tool: extend `tools/i4_multim_probe.c` for int8.
