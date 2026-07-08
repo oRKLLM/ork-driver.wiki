@@ -64,6 +64,22 @@ single-core). RE knobs `ORK_I4_BCH_H` (batch rows), `ORK_I4_BCH_W` (chunk width)
 STRATEGY-A `synth_i4(mc>1)` regcmd + stride-2 A-pack + de-tile verbatim (no new register RE); the only
 new structure is the chaining + the bank-width N-tiling.
 
+## Post-BCHAIN: "quant-bound" was WEIGHT-LOAD-bound (a cold-start artifact)
+
+With the run halved, prefill looked quant-bound (quant 36% / run 57%). A `wload`/`actq` profile split
+(ggml-ork.cpp, ORK_VERBOSE) showed the truth: **activation FWHT+int4-quant is `actq≈0`** — the "quant"
+time is ~entirely the **per-forward-pass weight-load from the `.orkpack`** (`wload≈621ms`). It's
+independent of M (amortizes with prefill length: P=128 30.8 → P=228 36.1 tok/s) and unaffected by
+`ORK_WCACHE_BUDGET_MB` (budget defaults to ~RAM−1 GiB; no eviction here).
+
+Root cause = a **benchmark artifact**: `ork_bench`'s warmup decoded **1 token (M=1)**, which `supports_op`
+routes to CPU (M=1 < `ORK_MINM`) — so it never warmed the NPU *prefill* path, and the timed prefill paid
+the **one-time cold weight-load**. Warming with a prefill-shaped (M>1) batch populates the wcache first:
+**warm int4 prefill = 38.24 tok/s vs cold 30.79 (+24%)**. In real serving (persistent process, wcache
+never evicts at this budget) prefill runs warm — the load is paid once and amortized. Fix committed
+(`tools/re/ork_bench` warmup → 32-token M>1 batch). ⇒ **NEON on the activation path is moot; the only
+residual prefill cost is the NPU run itself** (BCHAIN's domain; 3-core scaling is contention-capped ~1.6×).
+
 ## Perspective
 
 int4 prefill is still **0.093× of rkllm's w8a8** (27 vs 292 tok/s) — int4 is not prefill-competitive vs
