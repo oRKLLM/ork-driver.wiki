@@ -96,17 +96,24 @@ sweep 06-19's (now-deleted) `i4_multim_fuzz.c` did. Until then, W4A4 stays 1-sub
   gate; `i4_mcworker` native-multi-M branch (stride-2 de-tile) vs per-row; `ork_npu_probe_i4_mm` 2×-buffer fix.
 - `tools/i4_multim_probe.c`: 2×-buffer, stride-2 + surface layout candidates, per-64-block location map.
 
-## Benchmark — batch vs per-row (RK3588, `./i4 ORK_I4_BENCH`, warm, 100 reps)
-Matmul-level W4A4 prefill, `ORK_I4_MSCHED=1` (batch) vs `=0` (per-row PC-chain):
+## Benchmark — batch vs per-row (RK3588, `./i4 ORK_I4_BENCH`, warm, 100 reps, **DDR governor pinned @ performance**)
+Matmul-level W4A4 prefill, `ORK_I4_MSCHED=1` (batch) vs `=0` (per-row PC-chain). CORE batch = whole N-slice
+fits the weight budget (`Ncore·K ≤ 131072`), single submit, no sub-slice:
 
 | M | K | N | batch (ms) | per-row (ms) | speedup |
 | :-- | :-- | :-- | :-- | :-- | :-- |
-| 32 | 512 | 256 | 0.272 | 0.445 | **1.64×** |
-| 48 | 512 | 512 | 0.434 | 0.702 | **1.62×** |
-| 32 | 2048 | 64 | 0.290 | 0.420 | **1.45×** |
-| 32 | 2048 | 2048 | 2.582 | 2.614 | 1.00× (wide-N → weight-fit guard → per-row) |
+| 32 | 512 | 256 | 0.289 | 0.389 | **1.35×** |
+| 48 | 512 | 512 | 0.409 | 0.645 | **1.58×** |
+| 32 | 2048 | 64 | 0.311 | 0.504 | **1.62×** |
 
-1.45–1.64× where the batch engages (weight `Ncore·K ≤ 131072`); neutral (no regression) on wide-N where the
-guard falls back to per-row. Below the theoretical 8–16× row-amortization because only weight-DMA shrinks
-(A re-tile / submit / de-tile costs don't). End-to-end prefill gain is gated on the N-subslice loop (roadmap ⑤),
-since production matmuls are wide-N/large-K and currently take the per-row fallback.
+**Core batch = 1.35–1.62×, governors pinned — the real, validated win** (default-on `ORK_I4_MSCHED`). Below the
+theoretical 8–16× row-amortization because only weight-DMA shrinks (A re-tile / submit / de-tile costs don't).
+
+### N-subslice (wide-N) is NOT a win — a governor cautionary tale
+Extending batch to wide-N (`Ncore·K > 131072`) via N-subslicing (`ORK_I4_NSUB`) first *looked* like 1.10–1.19×
+(K512/K1024, N=2048) — **but that bench ran on an unpinned `dmc_ondemand` boot.** Re-run with DDR **pinned @
+performance**, N-subslice is **~neutral (K512 0.948 vs 0.938, K1024 1.483 vs 1.431)** and loses at K=2048
+(1 block/submit → submit-bound). With fast DDR the weight-DMA saving is small and the extra submits cancel it.
+So `ORK_I4_NSUB` ships **default OFF** (opt-in, correct + bit-exact, just not faster). Lesson: **always pin the
+DDR governor before timing** — a parked governor inverted the sign of this result. The real end-to-end prefill
+lever is elsewhere (CBUF bank re-partition / int4 streaming — see roadmap), not N-subslicing.
