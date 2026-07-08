@@ -639,3 +639,13 @@ int4 uses true batch because it has no working streaming schedule (int8-stream c
 int8 uses streaming (16x more rows, no activation-residency cap). Whether int8 has a SEPARATE true-batch mode
 (real D_BATCH_NUMBER config, not int4's stride-2 recipe) is UNTESTED — my i8 experiment used int4's recipe,
 which is int4-output-specific and garbled int8's native-int32 output, so it says nothing about int8 true-batch.
+
+## NVDLA confirms: true batch mode IS supported in INT8 (2026-07-08)
+NVDLA hwarch spec: batching is precision-AGNOSTIC — "Feature supporting: batch (Yes/No), affects Convolution";
+"MAX Batch number 1~32, limited by convolution buffer size" (not precision); and the small NVDLA config is
+INT8 and ships D_BATCH_NUMBER/D_BATCH_STRIDE. So int8+batch is documented/shipping.
+=> RK3588's int8 datapath SHOULD have a real D_BATCH_NUMBER true-batch mode; ork just uses STREAMING instead
+(weight-stationary M-scheduler, 128 rows > batch's ~8 — no perf reason to use int8 batch). int8-true-batch on
+RK is untested (would be D_BATCH_NUMBER in the CDMA/0x50xx block, never swept); pure architectural completeness.
+Sharper open puzzle: NVDLA gives BOTH modes generally, RK int8 streams, but RK int4 CANNOT stream (tested) —
+so the anomaly is RK's int4 datapath lacking a streaming schedule (likely a Rockchip impl choice), not batch.
