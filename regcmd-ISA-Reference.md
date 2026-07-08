@@ -197,10 +197,20 @@ The vendor submits task_number=96 and it runs. Multi-task-per-submit IS supporte
 have malformed the descriptor. **Lever:** packing multiple independent matmuls' tasks into one submit could
 amortize the ~submit-floor that dominates M=1 decode / per-expert MoE GEMV dispatch — a real follow-up.
 
-### Runnable type × layout matrix (RK3588, rknn_matmul_api)
-OK direct (B_layout=0, per-layer): 1 (fp16→f32), 2 (int8→i32), 3 (int8→i8), 4 (fp16→f16).
-OK with B_layout=1 (native prepack): 10 (int4→i16). NOT-yet-runnable (need native B prepack / mixed setup):
-5,6 (fp16×int8), 7,8 (fp16×int4 = w4a16), 9 (int8→f32), 11 (int8×int4), 12,15 (int4→bf16/f16).
+### Platform support matrix (RK3588, rknn_matmul_api) — SYMMETRIC MODES ONLY
+Probed every enum type via create(); RK3588 rejects all MIXED-precision types with
+`rknn_matmul_create_dynamic_shape, unsupported matmul dtype : <T> in this platform` (ret -5).
+- **SUPPORTED (symmetric MAC only):** 1 fp16×fp16→f32, 2 int8×int8→i32, 3 int8×int8→i8,
+  4 fp16×fp16→f16, 10 int4×int4→i16 (requires B_layout=1 native prepack).
+- **UNSUPPORTED on RK3588 (-5, NOT a prepack issue):** 5 fp16×int8→f32, 6 fp16×int8→f16,
+  7 fp16×int4→f32 (**w4a16**), 8 fp16×int4→f16 (**w4a16**), 11 int8×int4→i32 (**w4a8**),
+  12 fp16×int4→bf16 (**w4a16**), 15 (UNKNOW). 9 (int8→f32) inconclusive (no create error, no run).
+
+**⇒ Confirms the datapath is SYMMETRIC-ONLY: no native w4a16 / w4a8 / w8a16 on RK3588.** The RKNN enum
+is cross-platform header boilerplate (RK3562/66/68/76/88); other SoCs may support the mixed modes.
+"w4a16" as used by rkllm = int4 weight STORAGE decompressed to a symmetric compute precision (fp16 or
+int8) before the MAC — a storage/bandwidth scheme, not a native NPU matmul mode. Sensitive-tensor
+precision on RK3588 = use the native fp16×fp16 path (type 1/4) for those tensors.
 
 ### D_BANK: not here
 D_BANK (CBUF weight/data bank split; NVDLA CDMA 0x50bc/CSC 0x605c) does NOT appear in this bankless matmul
