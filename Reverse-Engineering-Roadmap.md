@@ -797,3 +797,15 @@ resident elements (batch-mode CBUF budget); no register combination escapes it. 
 stream like int8 — a genuine HW datapath property, NOT a driver/librknnrt gap (kernel is dtype-uniform; fuzz
 bypasses librknnrt). So the vendor's 96-task pattern is int4's NATIVE streaming (weight-stationary via
 multi-task), and STRATEGY C (multi-core incremental) is the correct & only many-row int4 path. Question CLOSED.
+
+## TODO: RK3576 int4 datapath comparison (blocked on hardware access)
+User has an RK3576 board at a remote site (offline until a technician restores internet). When reachable,
+run on it to settle "generation-wide int4 resident-cap vs RK3576-completed-it":
+1. `i4_multim_fuzz stream2` (K2048 M32, K4096 M16) — does RK3576 exceed the 16384/K int4 activation cap
+   (= single-submit int4 streaming that RK3588 lacks)?
+2. `mm_cap` create-probe of the mixed types (7/8/12 w4a16, 11 w4a8) — does RK3576 ACCEPT native w4a16 where
+   RK3588 rejects (-5)? (Web hint: "larger models benefit from W4A16 memory efficiency on RK3576" — untested.)
+3. Validate src/soc/rk3576.c params (currently validated=0, inherited from RK3588): cbuf_elems, nmax, ks.
+Reachable evidence so far argues these chips share the SAME int4 generation (RKNN header groups RK3588/3576
+identically for int4 alignment; "fundamentally same NPU architecture") — so expect the same cap; the w4a16
+create-probe is the most likely place to find a real per-SoC difference.
