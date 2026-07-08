@@ -38,7 +38,7 @@ later copy, so first-match-only leaves a stale value (only shows up on multi-M-t
 | `0x1034` (0201) | K stride | `K*2` (fp16) / `K` (int8) |
 | `0x1044` (0201) | K passes | `K/32` (fp16) / `ceil(K/64)` (int8) |
 | `0x1088` (0201) | K | `K` |
-| `0x107c` (0201) | — | `K/8` (fp16) / `K/16` (int8) |
+| `0x107c` (0201) | **CBUF entries per activation slice** (NVDLA `D_ENTRY_PER_SLICE`) | `K/8` (fp16) / `K/16` (int8) / `K/16` (int4) — elements/entry = 8 / 16 / 16 |
 | `0x1020 / 0x102c / 0x1084` (0201) | M (rows) | `M`, `0x10000\|M` |
 | `0x1010` (0201) | **rows per internal M-tile** | `16 * min(M+1, R)` |
 | `0x1040` (0201) | **M-tile schedule** | see below |
@@ -51,6 +51,15 @@ later copy, so first-match-only leaves a stale value (only shows up on multi-M-t
 | `0x000d / 0x000f` (1001), `0x00810000` | **CORE_CTRL (execution start)** | `0x000d` (start), `0x000f` (start and **WAIT** for MAC array to finish) |
 | `0x0101:0x10` (0101) | PC-chain: next regcmd addr | dma / 0 to end |
 | `0x0101:0x14` (0101) | PC-chain amount | `0x37` (non-last) / `0` (last) |
+
+### `0x107c` — entries per activation slice (NVDLA `D_ENTRY_PER_SLICE`)
+Sizes the CBUF slice for the K input channels: **value = K / (elements per CBUF entry)**, where
+elements/entry = **8 (fp16), 16 (int8), 16 (int4)** — a 128-bit entry for fp16/int8, and int4 **reuses
+int8's 16-element entry** (only 64 of 128 bits used; it does *not* double-pack to 32/entry). fp16 (`K/8`)
+and int8 (`K/16`) are the production-validated values; int4 (`K/16`) matches int8 and was confirmed by fuzz
+(Exp-2026-07-07). This register **gates int4 native multi-M batch mode**: at `K/16` it opens the activation
+budget to `rows×K ≤ 16384`, enabling `min(M/2, 16384/K)` rows/submit (8 @ K=2048, 32 @ K=512). A dense int4
+entry (`K/32`) — if the HW supports it — would double that; open RE (see [Reverse-Engineering-Roadmap]).
 
 ### The M-tiling scheduler (`0x1010`, `0x1040`)
 
