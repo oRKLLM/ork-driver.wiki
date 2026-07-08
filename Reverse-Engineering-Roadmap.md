@@ -664,3 +664,17 @@ from the int8 mm regcmd — can't inject a whole foreign block the sequencer doe
 (2) zero perf value (int8 streaming beats batch 16x); (3) injection is hard-wedge-prone. The DEFINITIVE test is
 not a fuzz — it's a librknnrt CAPTURE (LD_PRELOAD regcmd_capture): does the vendor ever emit an int8 regcmd with
 D_BATCH_NUMBER set? If the vendor's int8 is always M-scheduler/streaming, int8 true-batch isn't used in practice.
+
+## RKNPU per-precision MODE-SUPPORT MATRIX (2026-07-08) — the mapping goal
+NVDLA describes both modes for all precisions; RKNPU is a Rockchip impl that may expose them selectively. Map:
+| dtype | weight-stationary STREAMING (M-scheduler) | true BATCH (resident, D_BATCH_NUMBER) |
+|-------|-------------------------------------------|----------------------------------------|
+| int4  | NO  (tested: int8-stream cfg -> 1 row)    | YES (0x107c=K/16, stride-2, 8 rows@K2048) |
+| int8  | YES (mg_max*64, 128 rows@K2048)           | ? (i8fuzz: sweep present regs for a layout-change/batch toggle) |
+| fp16  | YES (M-scheduler)                         | ? (untested — fp16 batch probe TODO)   |
+Reasoning so far: RKNPU STREAMING is NOT precision-agnostic — int8/fp16 have it, int4 does NOT (likely int4
+was a later/narrower add for LLM-weight compression: Rockchip wired only the resident-batch path for int4, not
+the streaming M-scheduler the NVDLA base gives int8/fp16). The BATCH axis: int4 YES; i8fuzz + a fp16 probe pin
+down whether batch is precision-agnostic on RKNPU or also selectively exposed. Note: the 0x2001/0x50xx CDMA
+block (NVDLA D_BATCH_NUMBER) is ABSENT from REGCMD_I8/I4 — so if int8 batch isn't reachable via a present reg,
+its D_BATCH_NUMBER lives in a block the mm regcmd doesn't carry (definitive answer = a librknnrt capture).
