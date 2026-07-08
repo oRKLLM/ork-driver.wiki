@@ -16,9 +16,22 @@ A new int4 prefill path — **chain the H-row native batches, tiled at the weigh
   portion 3545 → 1929 ms (1.84×). Prefill is now becoming quant-bound (quant 36% / run 57%).
 
 Multi-core = split the bank-width N-chunks across cores (`i4_bchain_worker`, `core_mask=1<<i`, per-core
-scratch — the safe independent-submit pattern). Follow-on: **CBATCH** (carry the H-row batch in the lean
-12–16-reg compact/STRATEGY-C task instead of full 116-reg tasks, ~7× less regcmd/task) — RE-gated on which
-`mc>1` regs the compact must hold with the weight resident.
+scratch — the safe independent-submit pattern).
+
+## CBATCH (batch-in-compact) — NOT VIABLE on RK3588 (2026-07-08)
+
+Follow-on attempt: carry the H-row batch in the lean compact/STRATEGY-C incremental task (weight-DMA regs
+not re-issued → resident) instead of BCHAIN's full 116-reg batch tasks, to trim per-task regcmd ~7×.
+**Hardware rejects it.** A multi-row (`mc_phys>1`) compact returns **errno-110** (chain-walk timeout) for
+*every* register configuration swept (`ORK_I4_CB_REGS` bitmask over `0x107c`/`0x1020`/`0x102c`/`0x1010`/
+`0x4034`/`0x4038`/`0x3014`; `ORK_I4_CB_AMT` chain-amount) — while the same base format with `mc=1` (the
+proven STRATEGY-C 1-row compact) works. The batch needs the full task's weight-DMA context; a compact
+that omits it can't sustain `mc>1`. This matches the vendor: their int4 batch is `task_number=96` of
+**1-row** compacts, never multi-row.
+
+⇒ **The duality is asymmetric on this silicon: you can *chain batches* (BCHAIN, full tasks) but not
+*batch chains* (CBATCH).** BCHAIN's full-task-per-batch is REQUIRED, not an inefficiency — the per-task
+regcmd cost is inherent to how the NPU batches int4. BCHAIN is the final form.
 
 ## Mechanism
 
