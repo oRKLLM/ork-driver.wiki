@@ -9,10 +9,16 @@ A new int4 prefill path — **chain the H-row native batches, tiled at the weigh
   - M=128 N=2048: **10.88 → 6.69 ms/matmul (1.63×)**
   - M=128 N=6144: **28.61 → 20.29 ms (1.41×)**
   - M=256 N=2048: **23.86 → 13.41 ms (1.78×)**
-- **End-to-end** (`ork_bench`, Qwen3-1.7B-UD-Q4_K_XL, hadamard W4A4, `.orkpack`):
-  **prefill 22.28 → 27.11 tok/s (+21.7%)**, decode unchanged, **PPL 1.8991 → 1.8991 (identical, bit-exact)**.
+- **Matmul, multi-core** (N-chunks split across 3 cores): M=128 N=2048 **10.89 → 4.15 ms (2.62×)**,
+  M=128 N=6144 **28.85 → 12.42 ms (2.32×)** vs default.
+- **End-to-end** (`ork_bench`, Qwen3-1.7B-UD-Q4_K_XL, hadamard W4A4, `.orkpack`), all **PPL 1.8991 (bit-exact)**:
+  baseline **22.28** → 1-core bchain **27.11 (+21.7%)** → **3-core bchain 31.02 tok/s (+39.2%)**; NPU run
+  portion 3545 → 1929 ms (1.84×). Prefill is now becoming quant-bound (quant 36% / run 57%).
 
-Single-core; multi-core (split N-chunks across the 3 cores) is the follow-up.
+Multi-core = split the bank-width N-chunks across cores (`i4_bchain_worker`, `core_mask=1<<i`, per-core
+scratch — the safe independent-submit pattern). Follow-on: **CBATCH** (carry the H-row batch in the lean
+12–16-reg compact/STRATEGY-C task instead of full 116-reg tasks, ~7× less regcmd/task) — RE-gated on which
+`mc>1` regs the compact must hold with the weight resident.
 
 ## Mechanism
 
