@@ -95,3 +95,18 @@ sweep 06-19's (now-deleted) `i4_multim_fuzz.c` did. Until then, W4A4 stays 1-sub
 - `src/npu.c`: `synth_i4` mc>1 = `ORK_I4_MREGS`(def 0x1f)+`ORK_I4_1040`/`ORK_I4_1010` overrides; `ork_i4_msched()`
   gate; `i4_mcworker` native-multi-M branch (stride-2 de-tile) vs per-row; `ork_npu_probe_i4_mm` 2×-buffer fix.
 - `tools/i4_multim_probe.c`: 2×-buffer, stride-2 + surface layout candidates, per-64-block location map.
+
+## Benchmark — batch vs per-row (RK3588, `./i4 ORK_I4_BENCH`, warm, 100 reps)
+Matmul-level W4A4 prefill, `ORK_I4_MSCHED=1` (batch) vs `=0` (per-row PC-chain):
+
+| M | K | N | batch (ms) | per-row (ms) | speedup |
+| :-- | :-- | :-- | :-- | :-- | :-- |
+| 32 | 512 | 256 | 0.272 | 0.445 | **1.64×** |
+| 48 | 512 | 512 | 0.434 | 0.702 | **1.62×** |
+| 32 | 2048 | 64 | 0.290 | 0.420 | **1.45×** |
+| 32 | 2048 | 2048 | 2.582 | 2.614 | 1.00× (wide-N → weight-fit guard → per-row) |
+
+1.45–1.64× where the batch engages (weight `Ncore·K ≤ 131072`); neutral (no regression) on wide-N where the
+guard falls back to per-row. Below the theoretical 8–16× row-amortization because only weight-DMA shrinks
+(A re-tile / submit / de-tile costs don't). End-to-end prefill gain is gated on the N-subslice loop (roadmap ⑤),
+since production matmuls are wide-N/large-K and currently take the per-row fallback.
