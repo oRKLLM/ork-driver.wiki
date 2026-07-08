@@ -841,3 +841,19 @@ EXPERIMENT once enabled: alloc a hot weight tile / activation in the 1MB SRAM, r
 bandwidth vs DRAM (~11GB/s) — directly targets the weight-DMA-bound decode wall. CAVEAT: 1MB holds only a hot
 TILE (int8 K2048 -> N<=512; int4 K2048 -> N<=1024), not the full per-token weight stream, so the benefit is a
 hot-subset / activation-residency win, not a whole-model one. Still the one on-chip-bandwidth lever RK3588 has.
+
+## Sparse/weight-compression: CLOSED on RK3588 (toolkit-authoritative, 2026-07-08)
+Checked whether the sparse-weight NVDLA lever is real on RK3588 via the vendor toolkit (rknn-toolkit2 2.3.2,
+which exposes sparse_infer / compress_weight / model_pruning in rknn.config):
+- **sparse_infer=True → EXPLICITLY REJECTED**: `E config: rk3588 does not support sparse inference` (ValueError).
+- **compress_weight=True / model_pruning=True → NO-OP**: built fine but produced BYTE-IDENTICAL .rknn size
+  (317638) even on a 60%-zeroed conv weight (would shrink hugely if compression engaged). So no compression.
+⇒ RK3588 has no usable weight sparsity/compression. Vendor toolkit (which enables sparse_infer for OTHER
+family SoCs) disables it for rk3588 specifically — authoritative that the datapath isn't wired.
+Considered a fuzz approach (user idea): fuzz for a register that makes a DENSE op produce garbage (=candidate
+sparse-enable), then validate with compressed weights. SOUND in general, but not completable on RK3588: (1)
+"produces garbage" is too noisy — nearly any mis-set mode reg garbles output, can't isolate sparse; (2) phase-2
+validation needs weights in the real compressed format, which the RK3588 toolkit refuses to produce (no oracle);
+(3) vendor says unsupported. So the garbage-fuzz + validate-with-compressed strategy is the RIGHT method to try
+on a chip where sparse EXISTS — add it to the RK3576 task (does rknn-toolkit2 ACCEPT sparse_infer for rk3576?
+if so, capture its compressed regcmd+format there).
