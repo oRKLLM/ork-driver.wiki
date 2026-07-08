@@ -627,3 +627,15 @@ whole small matmul independently → (a) fits the per-core weight budget, (b) NO
 prefill-parity wall), (c) cross-matmul overlap (one core's submit hides another's CPU tile/de-tile). Hybrid
 dispatcher: big matmuls → multi-core N-split batch (current); many small → round-robin single-core batch.
 This is a scheduling change in run_i4/dispatch, orthogonal to the batch mechanism. Highest-value int4 lever now.
+
+## Terminology fix (2026-07-08): batch vs streaming = activation RESIDENCY (not loose "int8 batches")
+Prior entries loosely called int8's M-scheduler "batching." Corrected, rigorously:
+- TRUE BATCH (NVDLA D_BATCH_NUMBER) = weight resident AND all rows' activations RESIDENT in CBUF; capped by
+  BOTH budgets. int4's multi-M (0x405c=0/stride-2, rows*K<=16384 & Ncore*K<=131072) IS true batch → 8 rows@K2048.
+- WEIGHT-STATIONARY STREAMING (the M-scheduler) = weight resident, activations STREAMED (not CBUF-resident;
+  AGENTS.md "activations need not be CBUF-resident, mg_max*64 is the ceiling"). int8/fp16 use this → 128 rows@K2048.
+  This is NOT batch mode — I was wrong to call it that.
+int4 uses true batch because it has no working streaming schedule (int8-stream config on int4 → 1 row).
+int8 uses streaming (16x more rows, no activation-residency cap). Whether int8 has a SEPARATE true-batch mode
+(real D_BATCH_NUMBER config, not int4's stride-2 recipe) is UNTESTED — my i8 experiment used int4's recipe,
+which is int4-output-specific and garbled int8's native-int32 output, so it says nothing about int8 true-batch.
