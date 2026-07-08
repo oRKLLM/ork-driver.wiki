@@ -758,3 +758,25 @@ Production-path perf (ork_mm_run_i4, ms/matmul):
 ⇒ **Single-core STRATEGY C only wins at N=64** (or the batched-verify M>1/single-tile regime). To beat the
 multi-core STRATEGY A at realistic wide N, STRATEGY C must go MULTI-CORE (split the N-blocks across the 3-core
 pool, mirroring run_i4_mc's threading) — the clear next step. Committed gated/default-off as a validated primitive.
+
+## NVDLA documented optimization techniques -> ork-driver primitives (2026-07-08)
+NVDLA (which the RK3588 NPU derives from) documents a technique list (hwarch.html / unit_description) worth
+mining to optimize our primitives. RK3588 is NVDLA-DERIVED not identical, so each is a PROBE candidate, not
+assumed present. Mapping:
+| NVDLA technique | NVDLA description | ork-driver status |
+|---|---|---|
+| Direct Convolution (DC) | wide MAC pipeline, base mode | HAVE — our matmul path |
+| **Batching / multi-batch DC** | fetch multiple input cubes for ONE weight set; weights reused, weight-load hidden | **HAVE — int8 M-scheduler + int4 STRATEGY C** (exactly this: weight loaded once, amortized over M rows). The int4 96-task pattern IS NVDLA batching. |
+| Winograd | reduces multiplications for certain filters | conv-only; unexploited (only if we do on-NPU conv) |
+| **Sparse weight/feature compression** | 60% sparse ~= half the memory bandwidth | **UNEXPLOITED + high-value**: decode is weight-DMA-BANDWIDTH-bound ([[npu-chaining]] 07-02d), so sparse-weight streaming directly attacks the decode wall for pruned/2:4 models. PROBE whether RK3588 wires it. |
+| Second memory interface | on-chip buffering, weight prefetch, more BW / less latency | possibly the SRAM path; unexplored — weight-prefetch lever |
+| CBUF banking (D_BANK) | configurable #data vs #weight banks, 2-32 banks x 4-32KB | RK3588 has NO explicit D_BANK register (dim-derived; see D_BANK finding above) — diverges from NVDLA here |
+| Atomic-C / Atomic-K | MAC parallelism, C=16-128, K=4-16 | HW-fixed on RK3588 |
+
+Kernel-source note (rknpu_job.c, rockchip develop-6.1): the submit path is DTYPE-UNIFORM — no int4/DT_I4
+branch, no stub/TODO. So the int4-vs-int8 asymmetry (int4 multi-task vs int8 single-submit M-scheduler) is
+NOT a kernel gap; it's either a librknnrt userspace choice (bypassable by crafting our own regcmd) or a HW
+datapath property. Decisive open test: fuzz int4 with int8-style in-task-batch regs (0x4034=M-1, 0x405c=
+(M-1)<<16) for >1 row in one task.
+TOP UNEXPLOITED LEVERS from this list: (1) sparse weight compression (decode-bandwidth), (2) second memory
+interface / weight prefetch. Both PROBE candidates on RK3588.
