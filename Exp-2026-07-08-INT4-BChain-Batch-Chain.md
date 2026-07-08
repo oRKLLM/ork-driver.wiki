@@ -1,0 +1,53 @@
+# Exp 2026-07-08 — INT4 batch×chain (`ORK_I4_BCHAIN`): bit-exact multi-M prefill at production K
+
+## Result
+
+A new int4 prefill path — **chain the H-row native batches, tiled at the weight-bank width** — is
+**bit-exact and beats the default** `run_i4_mc`:
+
+- **Microbench** (`i4` `ORK_I4_BENCH`, single-core vs 3-core default, K=2048):
+  - M=128 N=2048: **10.88 → 6.69 ms/matmul (1.63×)**
+  - M=128 N=6144: **28.61 → 20.29 ms (1.41×)**
+  - M=256 N=2048: **23.86 → 13.41 ms (1.78×)**
+- **End-to-end** (`ork_bench`, Qwen3-1.7B-UD-Q4_K_XL, hadamard W4A4, `.orkpack`):
+  **prefill 22.28 → 27.11 tok/s (+21.7%)**, decode unchanged, **PPL 1.8991 → 1.8991 (identical, bit-exact)**.
+
+Single-core; multi-core (split N-chunks across the 3 cores) is the follow-up.
+
+## Mechanism
+
+Two int4 primitives were each leaving throughput on the table:
+- **STRATEGY A** (in-task multi-M batch, `synth_i4` `mc>1`): computes H = `16384/K` rows/submit but
+  **re-loads the weight every submit** → `M/H` weight streams.
+- **STRATEGY C** (`ORK_I4_INCR`, incremental-task chain): weight loaded **once**, but each chained task
+  is **a single row** → `M` tasks of per-task overhead. Measured *slower* than default at wide-N.
+
+`ORK_I4_BCHAIN` is the union: **chain the H-row batches** so the weight loads once *and* each task does H
+rows — `M/H` batch-tasks, one weight stream per bank.
+
+### The bank-width tiling (the crux)
+
+The naïve "chain full-N batches" **fails** at K=2048, N>64 — it hits the `0x1040` K-reduction "poison
+pill" wall (only row 0 computes). Diagnosis: a native multi-M batch is valid **only within one weight
+bank**. One 64-block int4 weight at K=2048 = 64×2048×0.5 B = **64 KB = exactly one CBUF bank**, and there
+is **no D_BANK** to hold a second (see [regcmd-ISA-Reference](regcmd-ISA-Reference.md)). So the batch must
+not straddle banks.
+
+⇒ **Tile N by the bank width `Wb = 131072/K` columns** (64 @ K=2048, 128 @ K=1024, 256 @ K=512) — each
+chunk is a wall-free single-bank batch. Chain H-row batches across all `(M-group × N-chunk)` tasks in one
+submit. This matches the pass/fail exactly: `M=8 K512 N256` (Wb=256, one bank) always worked; `K2048
+N256` (needs 4 banks) failed until tiled into four 64-wide chunks. After tiling: **all shapes maxerr=0**.
+
+## Implementation
+
+`run_i4_bchain` in `src/npu.c`, routed from `ork_mm_run_i4`, gated `ORK_I4_BCHAIN` (default OFF,
+single-core). RE knobs `ORK_I4_BCH_H` (batch rows), `ORK_I4_BCH_W` (chunk width). Reuses the validated
+STRATEGY-A `synth_i4(mc>1)` regcmd + stride-2 A-pack + de-tile verbatim (no new register RE); the only
+new structure is the chaining + the bank-width N-tiling.
+
+## Perspective
+
+int4 prefill is still **0.093× of rkllm's w8a8** (27 vs 292 tok/s) — int4 is not prefill-competitive vs
+W8A8 on RK3588, and this doesn't change that. But it is the **first structural int4-prefill gain** that is
+both faster than the default and bit-exact, and it composes with the multi-core split. It's most valuable
+in the small-N/MoE/verify regime where int4 batching already pays off.
