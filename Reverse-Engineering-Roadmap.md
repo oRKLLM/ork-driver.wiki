@@ -525,3 +525,12 @@ The automated test `examples/test_layouts.c` was expanded to test large shapes (
 
 This completely eliminates the need for the slow, row-by-row PC-chaining fallback (`run_chain_i4`), unlocking massive prefill performance for INT4.
 
+
+## Open RE — int4 DENSE entry packing (2026-07-07)
+`0x201/0x107c` = D_ENTRY_PER_SLICE, elements/entry = fp16:8, int8:16, **int4:16** (production-verified for
+fp16/int8; int4 K/16 confirmed this session). int4 rides int8's 16-element entry (64 of 128 bits used) — it
+does NOT double-pack to 32/entry despite being 4-bit. **Hypothesis:** if the HW supports a dense int4 entry
+(`0x107c=K/32`, 32 elems/128-bit entry), the int4 activation budget doubles (16384→32768 elems) → **2× the
+batch rows** (16 @ K=2048 instead of 8). Test: `tools/i4_multim_fuzz.c vsweep 0x201 0x107c` already showed only
+K/16 hits at the current entry config; a dense-packing test needs the companion width/atom reg set for 32/entry
+(likely `0x100c` precision-mode or `0x1044` K-passes co-varied). Orthogonal to streaming; smaller (2×) but lower-risk.
