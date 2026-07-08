@@ -8,6 +8,19 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-07-08 — ★★★★ INT4 batch×chain (`ORK_I4_BCHAIN`): bit-exact multi-M prefill, +39.2% — sidesteps the `0x1040` wall by bank-width tiling
+**Commit:** ork-driver `main` `848c6f7` (+ CI `e98e30e`) · `src/npu.c` (`run_i4_bchain`/`i4_bchain_worker` `ORK_I4_BCHAIN`; `run_i4_cbatch` `ORK_I4_CBATCH` gated scaffold; knobs `ORK_I4_BCH_H`/`_W`, `ORK_I4_CB_REGS`/`_AMT`). Fork `master` `2935a75d7` (sub v0.6.62). Full writeup: **[Exp-2026-07-08-INT4-BChain-Batch-Chain](Exp-2026-07-08-INT4-BChain-Batch-Chain)**.
+
+Unified STRATEGY A (in-task H-row batch, `H=16384/K`) with STRATEGY C (chained tasks, weight loaded once): **chain the H-row batches**, `M/H` tasks per weight stream. The naïve full-N batch hits the `0x1040` K-reduction wall (only row 0 at K=2048, N>64); the fix is **tiling N by the weight-bank width `Wb=131072/K`** (=64 @ K=2048, since one 64-block int4 weight at K=2048 = exactly one 64 KB CBUF bank, and there is no D_BANK) so each chunk is a wall-free single-bank batch, chained across `(M-group × N-chunk)`. Multi-core splits the chunks across the 3 cores (`core_mask=1<<i`).
+
+| Qwen3-1.7B-UD-Q4_K_XL, hadamard W4A4, `.orkpack` | prefill | decode | PPL |
+|---|---|---|---|
+| baseline (default `run_i4_mc`) | 22.28 | 17.59 | 1.8991 |
+| `ORK_I4_BCHAIN=1` (1-core) | 27.11 (+21.7%) | 17.96 | 1.8991 |
+| **`ORK_I4_BCHAIN=1` (3-core)** | **31.02 (+39.2%)** | 17.85 | **1.8991** |
+
+All **bit-exact** (PPL identical to 4 dp; `i4` example maxerr=0). Matmul: 2.62× @N2048, 2.32× @N6144. **CBATCH** (the *batching-chains* dual — carry the batch in the lean compact task) is **HW-rejected on RK3588**: a multi-row compact errno-110s for every register config (kept gated for other NPUs). ⇒ the duality is asymmetric — *chain-batches* ✓, *batch-chains* ✗; BCHAIN's full-task-per-batch is required. 3-core scaling is sublinear (~1.6×, contention-bound), and with the run halved the prefill is now **quant-bound** (quant 36% / run 57%) — the next lever is CPU-side activation FWHT+int4-quant (NEON / reuse / overlap), not the NPU.
+
 ### 2026-07-07 — ⏳ INT4 Multi-M schedule RE: `0x1040` is the K-schedule wall (native batch mode bit-exact at K=64)
 **Commit:** ork-driver `main` `473b90e` · `src/npu.c` (`ork_i4_msched`, `synth_i4` mc>1 `ORK_I4_MREGS`/`ORK_I4_1040`/`ORK_I4_1010`, `i4_mcworker` native-multi-M branch, `ork_npu_probe_i4_mm` 2× fix) · `tools/i4_multim_probe.c` · fuzzer `tools/i4_multim_fuzz.c`. Full writeup: **[Exp-2026-07-07-INT4-Multi-M-Schedule-RE](Exp-2026-07-07-INT4-Multi-M-Schedule-RE)**.
 Resurrected native int4 batch mode (Exp-2026-06-19) behind `ORK_I4_MSCHED` (OFF; per-row path unchanged). Fuzzing proved reg `0x1040` (K-reduction schedule) is decisive — the int8 formula corrupts int4; without it (`mregs=0x1f`) batch mode is **bit-exact at K=64** (disproves the 06-20 "structurally single-row" verdict). Remaining wall: row count is capture-K-tuned (K=64→4 rows, K≥512→1) so production K=2048 computes only row 0 — needs a systematic `0x1040 × K × mc × CBUF` sweep.
