@@ -873,3 +873,16 @@ DietPi ships NEITHER, Armbian ships BOTH:
    this requires a KERNEL REBUILD (or booting an Armbian kernel that has it).
 Status: DT done+verified; blocked on kernel rebuild with CONFIG_ROCKCHIP_RKNPU_SRAM=y. Payoff still bounded
 (956KB = hot tile). Revertible via the .bak DTB.
+
+## NPU SRAM: NO stock kernel enables it (Armbian == DietPi) — custom rebuild is the ONLY path (2026-07-08)
+Tested the "swap to Armbian's vendor kernel" idea by pulling Armbian's linux-headers + linux-dtb
+vendor-rk35xx .debs (v26.5.1, SAME 6.1.115-vendor-rk35xx base as the board):
+- Armbian .config: `# CONFIG_ROCKCHIP_RKNPU_SRAM is not set` — IDENTICAL to DietPi (off).
+- Armbian rk3588-rock-5b.dtb: npu node has NO rockchip,sram; rkvdec0/1 claim the whole syssram — IDENTICAL
+  to DietPi/vendor-default.
+⇒ CONFIG_ROCKCHIP_RKNPU_SRAM is a `bool` with no `default y` (Kconfig), absent from the rockchip base
+defconfig AND both distros' configs. So NO stock kernel (DietPi or Armbian vendor) ships it. The
+"Armbian has it" recollection = a PATCHED image (ezrknpu / manual RK3588_NPU_SRAM_usage.md), not stock.
+A kernel SWAP won't enable SRAM. ONLY path: custom kernel rebuild with CONFIG_ROCKCHIP_RKNPU_SRAM=y (rknpu
+is built-in, tristate but =y, so an out-of-tree module can't override it — needs a real image rebuild) + the
+DT (already done on the board, revertible via .bak). Weigh against the bounded 956KB (hot-tile) payoff.
