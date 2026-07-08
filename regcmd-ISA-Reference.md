@@ -274,3 +274,17 @@ PDP (0x4001) pooling regs (maxpool, in=64×16×16, k2s2): 0x6004=mode(0xe), 0x60
 Takeaways: activations are **LUT-based** (SDP, block 1001 — matches regcmd_silu_lut_f16.h); elementwise
 add/mul run on the PPU; pooling has its **own PDP engine** (0x4001/0x8001) untouched by matmul/conv;
 layernorm decomposes across CNA+DPU+PPU+CDMA (reduction on the conv engine).
+
+### Op map — expanded battery (2026-07-08, 24 ops total)
+Additional single-ops captured (build_ops.py). Refinements to the map above:
+- **Activation dispatch splits by smoothness:** relu / relu6 / leakyrelu = PPU clamp, **NO LUT**
+  (1001·51 + 2001·18). Smooth (sigmoid / gelu / silu / tanh / hardswish) = **SDP LUT** (1001·1079).
+- **Reductions** reducemean / globalavgpool = **0201 CNA + 0801 DPU + 0x4001 PDP** (mean via the conv +
+  pooling engines). reducemax fell to CPU (empty regcmd). dwconv = the conv engine (0201+0801+1001+2001).
+- **Data-movement** concat / transpose / resize / batchnorm / lrn = **PPU (1001) + CDMA (2001)** — no
+  dedicated reformat block observed. gemm(Linear) = 1001+2001+0101.
+- **Block 0x0401 (k=2 in the (2^k<<8)|1 series) was NOT observed** across all 24 ops — it stays
+  unmapped (possibly a RUBIK/reshape or an engine RK3588 doesn't exercise via these ops).
+
+Engine blocks confirmed in use on RK3588: 0101 PC · 0201 CNA · 0801 DPU · 1001 PPU/SDP · 2001 CDMA ·
+0x4001 PDP(pool) · 0x8001 pool-output. (0x0401 unobserved.)
