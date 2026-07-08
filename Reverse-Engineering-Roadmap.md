@@ -564,3 +564,19 @@ that *exceeds* one budget while the other is at its limit.
 - **★ Open lever: enlarge the WEIGHT budget.** Never hunted. If a weight-bank register lifts `131072`, wide-N
   batches in a SINGLE submit (no N-subslice needed). Natural extension of the (activation-only) bank hunt —
   sweep for a reg that raises the `Ncore·K` ceiling at fixed K (e.g. K=2048: does any reg let 2+ blocks compute?).
+
+## NVDLA resolves the bank question + a new lever (2026-07-08)
+NVDLA CBUF spec (nvdla.org/hw/v1/hwarch.html): CBUF = **2–32 banks × 4–32 KB**, storing BOTH weight and
+feature data; register **`D_BANK` (`0x50bc`, CDMA block) = "Number of data banks and weight banks in CBUF."**
+- **Resolves "independent vs coupled":** the two budgets are **separate bank pools** (weight banks vs data
+  banks) — NOT one shared bank. Drops the earlier one-data-point hedge; the coupling check passed *because*
+  they're distinct pools. Our numbers fit: activation 16384 int4 = **8 KB ≈ 1 data bank**; weight 131072 int4
+  = **64 KB ≈ 2 banks**.
+- **Why no register lifted either budget:** NVDLA says max batch is *"a hardware limitation in the design
+  specification"* — the CBUF total is FIXED; a split register only **re-partitions** it, can't grow it.
+- **★ New untried lever — the bank SPLIT (`D_BANK`).** We only fuzzed the CNA/DPU/PPU present-registers
+  (`0x201`/`0x801`/`0x1001`); the split control lives in NVDLA's **CDMA (`0x50xx`) block** — un-swept, or set
+  at init (NVDLA notes per-op programmability "isn't fully detailed"). Finding the RK `D_BANK` equivalent would
+  let us **trade weight banks ↔ data banks**: more data banks → more rows at K=2048 (past 8) at the cost of
+  narrower N/submit (fewer weight banks); or the reverse for wide-N. A workload-tunable partition, not free
+  capacity. Fuzz target: the `0x50xx` region (if present in the int4 regcmd) + the ACTION/init path.
