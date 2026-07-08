@@ -744,3 +744,17 @@ Hcap cap (16384/K rows): at M=64/K=512, incr = 2.71× (per-row cost 9.6→4.1→
 weight is loaded once and amortized — STRATEGY A re-streams per capped submit). NOT Hcap-capped: batches
 arbitrary M with one weight load. Still matmul-level (dummy data, correctness-checked); end-to-end model
 validation + production wiring (ork_mm_run_i4 M>1, multi-core) are the follow-ups.
+
+### STRATEGY C wired into ork_mm_run_i4 (ORK_I4_INCR) + production-path perf (2026-07-08)
+Wired STRATEGY C into the public int4 path (gated ORK_I4_INCR, default off): N-block loop (one incremental
+chain per 64-wide N-block; A packed once, block-independent), int4 mode-reset on entry, Sk/Sn==1 guard
+(falls back to STRATEGY A otherwise). BIT-EXACT through the production path — i4 example passes all shapes
+(M up to 64, N up to 256) both default and ORK_I4_INCR=1.
+Production-path perf (ork_mm_run_i4, ms/matmul):
+- **N=64 (single N-block): C WINS 1.6-2.2x** — M64/K2048 0.900->0.550, M64/K512 0.457->0.205, M32/K512 0.236->0.128.
+- **N>64: C LOSES** — M64/K2048/N256 A 1.338 vs C 2.143; M128/K2048/N512 A 3.918 vs C 8.046. Reason: STRATEGY
+  A (run_i4_mc) splits N-blocks across 3 CORES; the wired STRATEGY C is SINGLE-CORE (serial N-blocks), so the
+  per-block weight-amortization win is outweighed by the lost 3-core N-parallelism.
+⇒ **Single-core STRATEGY C only wins at N=64** (or the batched-verify M>1/single-tile regime). To beat the
+multi-core STRATEGY A at realistic wide N, STRATEGY C must go MULTI-CORE (split the N-blocks across the 3-core
+pool, mirroring run_i4_mc's threading) — the clear next step. Committed gated/default-off as a validated primitive.
