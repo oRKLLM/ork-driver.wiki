@@ -678,3 +678,14 @@ the streaming M-scheduler the NVDLA base gives int8/fp16). The BATCH axis: int4 
 down whether batch is precision-agnostic on RKNPU or also selectively exposed. Note: the 0x2001/0x50xx CDMA
 block (NVDLA D_BATCH_NUMBER) is ABSENT from REGCMD_I8/I4 — so if int8 batch isn't reachable via a present reg,
 its D_BATCH_NUMBER lives in a block the mm regcmd doesn't carry (definitive answer = a librknnrt capture).
+
+## RKNPU batch is NOT precision-agnostic in the matmul regcmd (2026-07-08, i8fuzz result)
+i8fuzz swept ALL present int8 regs (1504 candidates) for a batch toggle via the layout-change signal. Only
+0x1068 relocated cleanly — and it's a uniform output ROW-OFFSET (physrow=m+v), NOT a batch stride (mapped via
+i8map: v=1→rows shift +1, v=4→+4). 0x1014/0x1028 = partial stride scrambles. NO coherent D_BATCH_NUMBER among
+present int8 regs. Combined with the 0x2001/0x50xx CDMA block being ABSENT from REGCMD_I8:
+=> RKNPU exposes conv modes PRECISION-SELECTIVELY in the matmul regcmd: int4 = batch-only (0x405c/0x107c
+present; int4 can't stream), int8/fp16 = streaming-only (M-scheduler; the batch/CDMA block isn't in their mm
+regcmd). NVDLA supports both for all precisions in the abstract; Rockchip wired each precision for one mode.
+Matrix: int4 {stream:NO, batch:YES}; int8 {stream:YES, batch:NOT-in-mm-regcmd}; fp16 {stream:YES, batch:untested}.
+Definitive int8-batch-exists check = librknnrt capture (is D_BATCH_NUMBER/0x50xx ever emitted?), not a board fuzz.
