@@ -152,3 +152,10 @@ random data.
 - **General-M large-K via M-tile PC-chaining** works but re-reads the full weights per M-tile
   (~22× for M=512,K=4096) → bandwidth-bound, slower than K-split on RK3588. Kept as a reference
   primitive for future NPUs with more bandwidth.
+
+### `0x1068` (0201) — int8 output row-offset (`D_DST` Y-offset analog)
+Found by the i8fuzz sweep (2026-07-08). 0 in the captured int8 regcmd (`REGCMD_I8`). Setting it to `v`
+shifts EVERY output row uniformly: `physrow = m + v` (m=logical row). Confirmed at K=512/M=8/N=64: v=1 → rows
+at physrow 1..8, v=4 → 4..11, etc. (rows shifted past the M-row output buffer are lost). It's a destination
+base-row offset, NOT a batch stride — do not confuse with int4's `0x405c` batch trigger. (`0x1014`/`0x1028`
+also perturb int8 output layout — stride/count-related — but not coherently.)
