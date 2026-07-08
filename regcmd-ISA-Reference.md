@@ -215,3 +215,22 @@ precision on RK3588 = use the native fp16×fp16 path (type 1/4) for those tensor
 ### D_BANK: not here
 D_BANK (CBUF weight/data bank split; NVDLA CDMA 0x50bc/CSC 0x605c) does NOT appear in this bankless matmul
 engine. It belongs to the conv/CNA (domain 201) path — capture a single-conv .rknn (RKNN toolkit) to find it.
+
+## Conv path (domain 2001 / 0x50xx CDMA block) + D_BANK is IMPLICIT on RK3588 (2026-07-08)
+Captured single-Conv .rknn (tools/re/models/build_conv.py) on the board via run_rknn + rknpu_dump.so,
+sweeping Cout/Cin (weight) and H/W (data). Conv = domain 1001 (0x40xx core engine, 51 regs) + **domain
+2001 (0x50xx CDMA/input-feed block, 18 regs)** — the 0x50xx block the matmul-API path never emits.
+
+domain-2001 semantics (from sweep diffs): 0x5004=0xe (mode const), 0x500c=H-1, 0x5010=W-1,
+0x5014=Cout-1, 0x5020=input base addr, 0x5044=stride/size, 0x5068=input fill. Everything tracks a
+DIMENSION linearly. (0x40xx in conv: 0x4030/0x4034/0x405c=spatial, 0x4024/0x40c0=output byte-size,
+0x4058/0x403c=Cout-1.)
+
+**D_BANK: there is NO programmable bank register on RK3588.** Decisive test: conv_big (Cin256 Cout1024
+weight ~4.7MB >> 1MB CBUF) still emits 1 submit / 3-core split / no extra tasks and NO new register —
+the 0x50xx block changed only dimensionally. int8 conv uses the IDENTICAL register set as fp16 (no
+added bank/requant block). No literal 0x50bc/0x605c anywhere. ⇒ unlike NVDLA (explicit D_BANK at CDMA
+0x50bc), RK3588's rknpu **partitions CBUF implicitly** — the regcmd carries only layer dims + DMA
+addresses/strides; the weight/data bank split and the streaming of an oversized weight are derived by
+the driver/HW, NOT set by a register. CONSEQUENCE: the int4 ~8-row batch cap is NOT liftable via a bank
+knob (it doesn't exist); the vendor's real int4-batch lever is the multi-task submit (task_number=rows).
