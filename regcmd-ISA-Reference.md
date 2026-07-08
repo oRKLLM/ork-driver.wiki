@@ -159,3 +159,49 @@ shifts EVERY output row uniformly: `physrow = m + v` (m=logical row). Confirmed 
 at physrow 1..8, v=4 → 4..11, etc. (rows shifted past the M-row output buffer are lost). It's a destination
 base-row offset, NOT a batch stride — do not confuse with int4's `0x405c` batch trigger. (`0x1014`/`0x1028`
 also perturb int8 output layout — stride/count-related — but not coherently.)
+
+## Domain-1001 matmul engine (0x40xx block) — vendor RKNN matmul-API capture (2026-07-08)
+Captured programmatically from librknnrt's `rknn_matmul_run` across all runnable types × a shape grid
+(tools: ~/rknn_sdk/mm_cap.c + rknpu_dump.so + decode_reg). The RKNN matmul API emits ONE self-contained
+engine block: **domain 1001, addrs 0x4004–0x412c (~47 reg writes, regcfg_amount=108)**. No CNA (0x10xx)
+or CDMA/CSC (0x50xx/0x60xx) block appears — this matmul engine is BANKLESS streaming.
+
+### (value,target) encoding (calibrated from regcmd_i8.h)
+Each entry = 2 u32: `addr=w0&0xffff`, `value=((w1&0xffff)<<16)|(w0>>16)`, `domain=w1>>16`
+(0x0201=CNA, 0x0801=DPU, 0x1001=this matmul/PPU engine).
+
+### Register semantics (from shape-sweep diffs)
+| reg | meaning |
+|---|---|
+| 0x4010 | **precision/mode**: fp16→f32 a8000002 · fp16→f16 48000002 · int8→i32 80000000 · int8→i8 0 · int4→i16 38000006 |
+| 0x4020 / 0x4010[hi] | A base address (steps per task/tile) |
+| 0x4034 | **row count = M-1** (in-task batch) |
+| 0x405c[31:16] | **batch dim = M-1** (same reg as int4 "stride"); 0 in multi-task int4 |
+| 0x403c | output width: (N-1)|((N-1)<<16) |
+| 0x4058 | N-1 |
+| 0x4038 | output tiling: (N/4-1)|((N/4-1)<<16); nonzero only when in-task M>1 |
+| 0x4050 | weight stride: int8 0x7fc, int4 0x7fe |
+| K | NOT in the regcmd — carried by the task descriptor; only the A base addr moves with K |
+| const | 0x4004=0xe, 0x400c=0x1e4, 0x4024=0x10, 0x4040=0x53, 0x4060=0x53, 0x4070=0x383, 0x40c0=0x80 |
+
+### TWO distinct batch mechanisms (major finding)
+- **int8 / fp16 (types 1,2,3,4): in-task batch.** M rows in a SINGLE task via 0x4034=M-1 & 0x405c=(M-1)<<16.
+  1 submit, 1 real regcmd block (108 regs). This IS our int8 M-scheduler — same block, same encoding.
+- **int4 (type 10, needs B_layout=1 native): MULTI-TASK submit.** M=32 → **task_number=96 (32 tasks/core × 3
+  cores) in ONE submit ioctl**; each task = 1 row (0x405c=0). task[0,1] full (108 regs), task[2+] lightweight
+  **12-reg incremental** (update A addr only). The vendor amortizes submit overhead by packing many tasks
+  per submit, NOT by 0x405c row-count.
+
+### ⇒ REFUTES the old batch_probe finding "kernel rejects task_number>1"
+The vendor submits task_number=96 and it runs. Multi-task-per-submit IS supported; our batch_probe must
+have malformed the descriptor. **Lever:** packing multiple independent matmuls' tasks into one submit could
+amortize the ~submit-floor that dominates M=1 decode / per-expert MoE GEMV dispatch — a real follow-up.
+
+### Runnable type × layout matrix (RK3588, rknn_matmul_api)
+OK direct (B_layout=0, per-layer): 1 (fp16→f32), 2 (int8→i32), 3 (int8→i8), 4 (fp16→f16).
+OK with B_layout=1 (native prepack): 10 (int4→i16). NOT-yet-runnable (need native B prepack / mixed setup):
+5,6 (fp16×int8), 7,8 (fp16×int4 = w4a16), 9 (int8→f32), 11 (int8×int4), 12,15 (int4→bf16/f16).
+
+### D_BANK: not here
+D_BANK (CBUF weight/data bank split; NVDLA CDMA 0x50bc/CSC 0x605c) does NOT appear in this bankless matmul
+engine. It belongs to the conv/CNA (domain 201) path — capture a single-conv .rknn (RKNN toolkit) to find it.
