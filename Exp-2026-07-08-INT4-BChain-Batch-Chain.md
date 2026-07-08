@@ -80,6 +80,23 @@ never evicts at this budget) prefill runs warm — the load is paid once and amo
 (`tools/re/ork_bench` warmup → 32-token M>1 batch). ⇒ **NEON on the activation path is moot; the only
 residual prefill cost is the NPU run itself** (BCHAIN's domain; 3-core scaling is contention-capped ~1.6×).
 
+## The `0x1040` K-widening / bank-widening RE — CLOSED as a hardware wall (2026-07-08)
+
+The one remaining lever was to make the NPU *run* cheaper by fewer/wider submits (the warm prefill floor is
+~1.9 s = 74k tasks of 8 rows × 1 bank). Two axes to widen a submit; both proved hardware-capped:
+- **Rows/submit:** `16384/K` = 8 @ K=2048 (activation cube, exhaustively fuzzed) — and BCHAIN already uses it.
+- **N-cols/submit (banks):** probed exhaustively with the repaired `ork_npu_probe_i4_mm` + `i4_multim_fuzz`
+  (`ORK_FUZZ_N`): base multi-M is **1-bank-only** at K=2048 (2/4/8/16 banks → 0 full-width rows); a `0x1040`
+  sweep at all-banks (N=1024) and the **`full` sweep of every present register** at 2 banks **both found no
+  config spanning >1 bank**. No reachable register escapes it (consistent with no-D_BANK). Harness note: the
+  probe had regressed to errno-22 (int8 `regcfg_amount` on the shared `c->task`); fixed to `REGCMD_I4_N/2`.
+  Run base with `ORK_I4_PROBE_TO_MS` low — a 60 s-timeout hang + SIGTERM-mid-submit hard-wedged the board once.
+
+⇒ A single int4 submit is hardware-locked to **8 rows × 1 bank**; **BCHAIN's per-bank tiling is the optimal
+int4 schedule** and the ~1.9 s run floor is genuine hardware. The int4-prefill lever landscape is fully
+mapped and closed: code (BCHAIN), benchmark honesty (warm), config (ubatch) → ~47 tok/s ceiling; no further
+register lever exists. (Absent-block D_BANK would need the capture path, already concluded absent.)
+
 ## Perspective
 
 int4 prefill is still **0.093× of rkllm's w8a8** (27 vs 292 tok/s) — int4 is not prefill-competitive vs
