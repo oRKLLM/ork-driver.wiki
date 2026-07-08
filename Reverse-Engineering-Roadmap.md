@@ -780,3 +780,20 @@ datapath property. Decisive open test: fuzz int4 with int8-style in-task-batch r
 (M-1)<<16) for >1 row in one task.
 TOP UNEXPLOITED LEVERS from this list: (1) sparse weight compression (decode-bandwidth), (2) second memory
 interface / weight prefetch. Both PROBE candidates on RK3588.
+
+## int4 single-submit streaming: DEFINITIVELY closed (2026-07-08, broadened sweep)
+Q (from the NVDLA unified-datapath reading): NVDLA lists INT4 as a supported precision and implies ONE
+datapath across precisions (Atomic-C/K parallelism scales inversely with width; no per-precision pipeline)
+— so int4 "should" stream like int8. Does RK3588 hide it in the driver?
+Test: `i4_multim_fuzz stream2` — beyond the earlier `stream` (which fixed int4's 0x1044/0x107c + swept
+0x1040 -> 1 row), this sweeps the two precision-SIZING regs it held fixed: 0x107c (entries-per-slice =
+activation-residency/Hcap source) x 0x1044 (K-passes) x 0x1040, with int8's contiguous streaming row-encoding,
+both A-layouts. Crafts the regcmd DIRECTLY (bypasses librknnrt), so a driver gap can't hide the HW capability.
+Result: best contiguous rows == the cap EXACTLY (K2048 M32: 8=16384/2048; K4096 M16: 4=16384/4096); NO combo
+exceeds it. (Mild positive: with the right 0x107c/0x1044, int4 emits CONTIGUOUS output up to the cap, not just
+stride-2 — but still capped.)
+⇒ **RK3588 int4 DIVERGES from NVDLA's unified-streaming model.** int4 activations are HARD-capped at 16384
+resident elements (batch-mode CBUF budget); no register combination escapes it. int4 does NOT single-submit
+stream like int8 — a genuine HW datapath property, NOT a driver/librknnrt gap (kernel is dtype-uniform; fuzz
+bypasses librknnrt). So the vendor's 96-task pattern is int4's NATIVE streaming (weight-stationary via
+multi-task), and STRATEGY C (multi-core incremental) is the correct & only many-row int4 path. Question CLOSED.
