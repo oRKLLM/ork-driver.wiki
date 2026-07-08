@@ -241,3 +241,36 @@ the real lever (open RE item), and the vendor's other int4-batch lever is the mu
 (task_number=rows). *(Correction: an earlier version said "D_BANK is implicit / no bank register / conv
 emits only dim-linear regs" — that read the CNA block as absent due to the decode_reg filter bug; the
 0201 CBUF-size regs above were there all along.)*
+
+## Op → engine-block map (single-op .rknn capture, 2026-07-08)
+Built single-op .rknn (tools/re/models/build_ops.py, fp16) in the rknn-toolkit2 container, captured each
+on the board (run_rknn + rknpu_dump.so), decoded with the fixed decode_reg. Block IDs follow `(2^k<<8)|1`:
+
+| block id | engine | addr range |
+|---|---|---|
+| 0x0101 | PC (program control / chain) | — |
+| 0x0201 | CNA (conv/feature) | 0x10xx/0x11xx |
+| 0x0801 | DPU | 0x30xx |
+| 0x1001 | PPU / core output (+ SDP LUT) | 0x40xx |
+| 0x2001 | CDMA (input feed) | 0x50xx |
+| **0x4001** | **PDP (pooling)** — NEW | **0x60xx** |
+| **0x8001** | **pool output / 2nd PDP stage** — NEW | **0x70xx** |
+
+Per-op block signature (regs per block):
+| op | blocks used | notes |
+|---|---|---|
+| matmul (int8/fp16) | 0201·52 + 0801·5 + 1001·51 = 108 | CNA+DPU+PPU |
+| conv | 0201 + 0801 + 1001 + 2001 | adds CDMA input feed |
+| softmax | 0101 + 1001 + 2001 (27 tasks) | PPU-based, PC-chained |
+| add / mul (elementwise) | 1001·51 + 2001·18 | PPU + CDMA, no CNA |
+| sigmoid / gelu / silu | 0101 + **1001·1079** + 2001 | 1001·1079 = **SDP LUT** (~1024 table entries) |
+| **avgpool / maxpool** | **4001·18 + 8001·8** | dedicated PDP engine, no PPU/CNA |
+| layernorm | 0101 + 0201·108 + 0801·10 + 1001·102 + 2001 (57 tasks) | full multi-engine chain |
+
+PDP (0x4001) pooling regs (maxpool, in=64×16×16, k2s2): 0x6004=mode(0xe), 0x600c/0x6010=H-1/W-1(in),
+0x6014/0x6020=Cin-1, 0x6018/0x601c=H-1/W-1(out), 0x6034=0x00110101 (kernel/stride), 0x6070=input IOVA,
+0x60dc=3. 0x8001 (0x70xx) = the output-write stage.
+
+Takeaways: activations are **LUT-based** (SDP, block 1001 — matches regcmd_silu_lut_f16.h); elementwise
+add/mul run on the PPU; pooling has its **own PDP engine** (0x4001/0x8001) untouched by matmul/conv;
+layernorm decomposes across CNA+DPU+PPU+CDMA (reduction on the conv engine).
