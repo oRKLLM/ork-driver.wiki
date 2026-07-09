@@ -8,6 +8,11 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-07-08 — ✅ Graceful SIGTERM/SIGINT teardown: killed multi-domain runs no longer leak IOMMU domains
+**Commit:** ork-driver `main` v0.6.66 · `src/npu.c` (live-buffer registry `live_add`/`live_del` in `bcreate`+`bimport`+`bdestroy`; `ork_sig_teardown` handler; `sigaction` in `ork_npu_init`; env `ORK_NO_SIGCLEAN`). Fork `master` (sub v0.6.66).
+
+Surfaced wiring Ornith-1.0-9B (dense qwen35, W4A8 inflated int8 ≈ 9–19 GiB across 5–7 IOMMU domains). A process killed mid-run (`timeout` SIGTERM, Ctrl-C) that skips `MEM_DESTROY` **strands its multi-domain IOVA mappings** — the kernel's fd-close cleanup doesn't reclaim the domain-allocator state, so the NEXT run fails `PRIME_FD_TO_HANDLE: Cannot allocate memory` / `domain N full` / `bcreate failed` **while RAM & CMA are free** (it's IOVA, not memory). Single-domain (≤4 GiB) never hits it. Fix: track every live handle and, on SIGTERM/SIGINT, `MEM_DESTROY` them all + `ACT_RESET` before re-raising — the same reclaim a clean exit does. **Validated:** SIGTERM a fully-loaded 9B mid-decode (`exit 143`) → immediate re-run **clean, no leak, no reboot** (previously required `sudo reboot`); single-domain `i4` still bit-exact. Also observed (open bug): multi-domain layout is **non-deterministic** — the same 9B W4A8 orkpack loads to 10 GiB/5-domain (46 tok/s, NPU active) or 19 GiB/7-domain (4.3 tok/s, swap-bound, NPU 0.4%) via `Bf` (wide-K inflate) bloat. Full-system telemetry (good layout, `bench_monitored.sh`): NPU 12.8%/32%, RAM-BW 23/61%, CPU 23/54% — nothing saturates; multi-domain is swap/orchestration-bound.
+
 ### 2026-07-08 — ★★★★ INT4 batch×chain (`ORK_I4_BCHAIN`): bit-exact multi-M prefill, +39.2% — sidesteps the `0x1040` wall by bank-width tiling
 **Commit:** ork-driver `main` `848c6f7` (+ CI `e98e30e`) · `src/npu.c` (`run_i4_bchain`/`i4_bchain_worker` `ORK_I4_BCHAIN`; `run_i4_cbatch` `ORK_I4_CBATCH` gated scaffold; knobs `ORK_I4_BCH_H`/`_W`, `ORK_I4_CB_REGS`/`_AMT`). Fork `master` `2935a75d7` (sub v0.6.62). Full writeup: **[Exp-2026-07-08-INT4-BChain-Batch-Chain](Exp-2026-07-08-INT4-BChain-Batch-Chain)**.
 
