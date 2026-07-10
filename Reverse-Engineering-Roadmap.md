@@ -414,12 +414,21 @@ that fine. ⇒ **ork-driver's existing `run_chain_i8/i4` + `run_multicore` PC-ch
 words) is CORRECT for its target driver** — no change needed; the rocket kernel-re-arm model is rocket-specific
 and does not port. Confirmed working paths stay as-is.
 
-**Remaining open (spun off):** the multi-task **softmax** replay — the *per-task* form (9 separate `task_number=1`
-ioctls, no chain) runs **bit-exact on-NPU** but pays **9× the submit floor (~2 ms)**; the cheap *single-submit*
-form needs rknpu's hardware PC-chain, and that chain **stalls at the LUT-load task (task4 DMA read error)**.
-Cracking the LUT-in-hardware-chain is the one remaining unknown for a cheap fully-on-NPU softmax — but note
-standalone softmax is submit-floor-bound regardless; the real win is **fusing `exp` into an adjacent matmul's
-SDP output stage** (zero extra submits), so this is lower priority than fusion.
+**Hardware-chain MECHANISM cracked (2026-07-10, from the vendor `rknpu` kernel `rknpu_job_commit_pc`):** the
+kernel programs the HW from the **first task only** — `PC_DATA_ADDR=first->regcmd_addr`, `PC_DATA_AMOUNT` from
+`first->regcfg_amount`, `INT_MASK` from the **last** task, `PC_TASK_CONTROL=task_number` — then the **hardware
+walks the chain** via the in-regcmd descriptor **`0101:0x0010` = next regcmd addr**, **`0101:0x0014` = next
+register-amount `=(n+3)/2`** (== kernel `(n+EXTRA+scale-1)/scale-1`, EXTRA=4, RK3588 `pc_data_amount_scale=2`).
+This is the general rule behind `run_chain_i8`'s hardcoded `0x0014=0x0037` (=(108+3)/2, its uniform tasks).
+
+**Softmax hardware-chain status:** fixed a real bug (was zeroing `0x0014` → hung at the FIRST transition); with
+`0x0014=(next_amt+3)/2` the capture-order chain **advances through tasks 0-3** then hits two genuine walls: (a)
+the **LUT-load task cannot be a chain member** (hangs; runs fine standalone), and (b) a **reordered** chain
+(LUT-standalone + 8 compute tasks) hangs at task3 — a layout/uniform-size dependency (run_chain needs uniform
+108-reg tasks; softmax tasks vary 24…1097). Characterized HARD WALL; needs deeper rknpu LUT-in-chain internals.
+**Remaining working form = the per-task softmax (9 `task_number=1` ioctls, bit-exact, ~2 ms = 9× floor).** Nil
+payoff to pursue further: softmax is submit-floor-bound; the **fused output-stage** path (M4.8 `ork_mm_run_f16_act`)
+is the real win and is done. `ORK_SM_1SUBMIT`/`ORK_SM_NTASK` preserve the chain experiments (gated).
 
 ---
 
