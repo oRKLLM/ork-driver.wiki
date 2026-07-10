@@ -395,6 +395,30 @@ to per-row for wide N at large K (per-core `Ncore×K > 131072` weight budget). A
 
 ---
 
+## Open RE — audit ork-driver chaining vs the kernel's task-sequencing model (2026-07-10)
+Spun out of the forward-softmax replay ([[fwd-softmax|FWD_SOFTMAX_RE_WIP.md]]). The mainline open-source
+**`drivers/accel/rocket`** driver (see AGENTS.md §4 "Open-source reference") shows the NPU runs **one task per
+PC program** (`TASK_CON`/`OPERATION_ENABLE`, `TASK_NUMBER(1)`), and the **kernel IRQ handler re-arms the next
+task** from the job's task array — sequencing is **kernel-driven via completion interrupts**
+(`PC_INTERRUPT_*_DPU_0/DPU_1` = `0x300`), NOT the hardware walking a concatenated regcmd buffer via an
+in-regcmd "next-PC" (`0101:0x0010`). DMA faults surface as `PC_INTERRUPT_RAW_STATUS_DMA_READ_ERROR` (the
+softmax-replay hang's `raw_status 0xc0000000` with `require 0x300` = a DMA read error on a chained task, not a
+completion-on-a-different-bit).
+
+**Action — audit all chaining paths** (`run_chain_i8`/`run_chain_i4`, `run_stream_*`, `run_multicore`'s
+PC-chained prefill at `npu.c:2820`) to CONFIRM they match the kernel's sequencing model and reconcile the
+`0101:0x0010` writes (redundant with kernel re-arm? or a genuine hardware chain the vendor `rknpu` driver
+honors?). **Important nuance:** these paths are **validated and work in production** — do NOT assume they are
+broken. Also: `rknpu` (the vendor DRM driver ork-driver targets) and `rocket` (mainline) are **different kernel
+drivers for the same silicon**; the vendor one may support a hardware PC-chain that rocket does not replicate.
+So the audit is: (a) determine which mechanism `rknpu` actually uses (instrument `task_number`/IRQ, or read the
+vendor kernel), (b) confirm ork-driver's chaining is consistent with it, (c) if hardware-chaining is NOT real,
+simplify to pure kernel-sequenced task arrays (and it unblocks the multi-task softmax/exNorm replay — the
+per-task interrupt-mask issue the Feb-2026 rocket patch "per-task flags and interrupt mask" addresses). Value:
+correctness confidence across every multi-submit path + unblocks the fully-fused forward softmax.
+
+---
+
 ## Risks & honest framing
 - **Multi-month, mostly reverse-engineering.** M1.3 + M2.2 are the make-or-break;
   if regcmd can't be generalized across shapes, the project caps at fixed-shape replay.
