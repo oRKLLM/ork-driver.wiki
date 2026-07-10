@@ -405,17 +405,19 @@ in-regcmd "next-PC" (`0101:0x0010`). DMA faults surface as `PC_INTERRUPT_RAW_STA
 softmax-replay hang's `raw_status 0xc0000000` with `require 0x300` = a DMA read error on a chained task, not a
 completion-on-a-different-bit).
 
-**Action — audit all chaining paths** (`run_chain_i8`/`run_chain_i4`, `run_stream_*`, `run_multicore`'s
-PC-chained prefill at `npu.c:2820`) to CONFIRM they match the kernel's sequencing model and reconcile the
-`0101:0x0010` writes (redundant with kernel re-arm? or a genuine hardware chain the vendor `rknpu` driver
-honors?). **Important nuance:** these paths are **validated and work in production** — do NOT assume they are
-broken. Also: `rknpu` (the vendor DRM driver ork-driver targets) and `rocket` (mainline) are **different kernel
-drivers for the same silicon**; the vendor one may support a hardware PC-chain that rocket does not replicate.
-So the audit is: (a) determine which mechanism `rknpu` actually uses (instrument `task_number`/IRQ, or read the
-vendor kernel), (b) confirm ork-driver's chaining is consistent with it, (c) if hardware-chaining is NOT real,
-simplify to pure kernel-sequenced task arrays (and it unblocks the multi-task softmax/exNorm replay — the
-per-task interrupt-mask issue the Feb-2026 rocket patch "per-task flags and interrupt mask" addresses). Value:
-correctness confidence across every multi-submit path + unblocks the fully-fused forward softmax.
+**RESOLVED (2026-07-10) via the forward-softmax replay experiments:** the vendor **`rknpu` driver uses HARDWARE
+PC-chaining** (`0101:0x0010` next-regcmd), **NOT** rocket's kernel-re-arm-on-IRQ. Evidence: a `task_number=9`
+job with only the descriptor array + zeroed chain **fails `errno=110`** on rknpu, whereas rocket kernel-iterates
+that fine. ⇒ **ork-driver's existing `run_chain_i8/i4` + `run_multicore` PC-chaining (which sets the `0101`
+words) is CORRECT for its target driver** — no change needed; the rocket kernel-re-arm model is rocket-specific
+and does not port. Confirmed working paths stay as-is.
+
+**Remaining open (spun off):** the multi-task **softmax** replay — the *per-task* form (9 separate `task_number=1`
+ioctls, no chain) runs **bit-exact on-NPU** but pays **9× the submit floor (~2 ms)**; the cheap *single-submit*
+form needs rknpu's hardware PC-chain, and that chain **stalls at the LUT-load task (task4 DMA read error)**.
+Cracking the LUT-in-hardware-chain is the one remaining unknown for a cheap fully-on-NPU softmax — but note
+standalone softmax is submit-floor-bound regardless; the real win is **fusing `exp` into an adjacent matmul's
+SDP output stage** (zero extra submits), so this is lower priority than fusion.
 
 ---
 
