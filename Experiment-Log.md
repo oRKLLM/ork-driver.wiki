@@ -8,6 +8,13 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-07-10 — ⚖️ On-NPU batched-GEMM (attention/GDN) + normalization primitives: built + validated, perf-gated
+**Commit:** ork-driver `main` `32db14c` (+ `f4b0154`) · `src/npu.c`, `src/neon_activations.{c,h}`, `examples/test_bmm.c` (in `make test`), `tools/re/test_rsqrt_lut.c`. Gates `ORK_NORM_NPU` / `ORK_ATTN`. Full writeup: **[Exp-2026-07-10-On-NPU-Attention-Batched-GEMM-and-Norm](Exp-2026-07-10-On-NPU-Attention-Batched-GEMM-and-Norm)**.
+
+New primitives for the ops the static-weight matmul path can't serve: **`ork_bmm_i8/i4/fp16`** (batched dynamic GEMM — both operands dynamic, the attention QKᵀ/AV + Gated-Delta-Net chunked-matmul primitive; i8/i4 exact, fp16 4e-4); **`ork_npu_rmsnorm_f16`/`l2norm_f16`** (the full-channel `Σx²` reduction runs on the NPU as a matmul contraction, any n via K-split, + on-NPU rsqrt; 1.3e-3); **`ork_mm_build_f16_rsqrt_lut`** (bakes `1/√(ss/n+ε)` into the fp16 fused-output LUT — the fp16 fused-into-the-reduce twin of the standalone `ork_npu_rsqrt` from [Exp-2026-07-04](Exp-2026-07-04-PPU-Elementwise-Activation-Ops); fused K=n≤2048 6e-4 / decoupled K=512 any-n 5e-4); **`ork_l2norm_f32`** (NEON CPU). All gated off + self-validating in `make test`.
+
+**Perf verdict: neutral end-to-end.** `ORK_ATTN` on Ornith-9B: GDN chunked matmuls route but NPU stays 1.6% / prefill unchanged — the CPU wall is the *sequential* GDN recurrence (`gated_delta_net`/`solve_tri`/`cumsum`/`exp`), not matmuls. Pure-attention (Qwen3-1.7B): the real QKᵀ/AV are non-contiguous → declined, not offloaded. A standalone norm/attention op is submit-floor-bound and loses to the fused CPU/NEON pass; the win needs fusing into an adjacent matmul's output stage. **RE landed:** the DPU output-stage registers are named against the mainline `accel/rocket` header (`0x4040 DPU_BS_CFG`, `0x4070 DPU_EW_CFG+LUT`, `DATA_CUBE_*` geometry), and NVDLA's **CDP LRN window is HW-capped at n∈{3,5,7,9}** — why a full-channel norm reduction must ride a matmul contraction, not the fixed-function LRN.
+
 ### 2026-07-08 — ✅ Graceful SIGTERM/SIGINT teardown: killed multi-domain runs no longer leak IOMMU domains
 **Commit:** ork-driver `main` v0.6.66 · `src/npu.c` (live-buffer registry `live_add`/`live_del` in `bcreate`+`bimport`+`bdestroy`; `ork_sig_teardown` handler; `sigaction` in `ork_npu_init`; env `ORK_NO_SIGCLEAN`). Fork `master` (sub v0.6.66).
 
