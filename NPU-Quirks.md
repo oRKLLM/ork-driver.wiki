@@ -53,6 +53,30 @@ The >4 GiB sliding window keeps weights resident across several 32-bit IOMMU dom
 
 ---
 
+## Ping-pong (`RKNPU_JOB_PINGPONG`) races a chained task's un-banked side effect (e.g. a LUT-load)
+
+- **Symptom:** a multi-task hardware-chained submit (`task_number>1`, the HW walks `0101:0x0010`→next) that
+  contains a **LUT-load task** stalls **non-deterministically** at the LUT-load→consumer transition — the kernel
+  job times out (`errno=110`, `raw_status 0x80000000`/`0xc0000000` = a busy/hang state, NOT a maskable interrupt
+  bit) with the task counter flaky (e.g. 4↔5 across identical runs). Fewer chained tasks can stall *earlier*
+  than more — the giveaway that it's a race, not a deterministic wall.
+- **Root cause:** submit `flags` bit `RKNPU_JOB_PINGPONG` (`1<<2`, i.e. the `0x4` in the common `0x5`) enables
+  **double-buffered register banks** (NVDLA PRODUCER/CONSUMER groups): the HW loads task N+1's register config
+  into the alternate bank while task N runs, then **swaps banks the instant task N's register config is done**.
+  That's a throughput win for register-config-only tasks (uniform matmuls) — but a **LUT-load streams ~1000
+  entries into DPU LUT SRAM, a long-latency side effect NOT represented in the register bank**. Ping-pong's fast
+  swap advances to the consumer (e.g. the exp op) before the LUT SRAM has committed → the consumer reads a
+  half-written LUT → hang/race.
+- **Guard:** for any chain containing a LUT-load (or any task with an un-banked side effect), submit with
+  **ping-pong OFF** (`flags = RKNPU_JOB_PC` = `0x1`, not `0x5`). The HW then fully completes each task —
+  including the SRAM commit — before advancing. This is exactly what the vendor does: the captured softmax chain
+  uses `flags=0x1`, while pure int8-matmul chains (`run_chain_i8`, `flags=0x5`) safely keep ping-pong on because
+  their tasks are register-config-only. **Validated: the full 9-task forward-softmax graph runs as ONE submit,
+  bit-exact 9/9, ~471µs (vs ~2.5ms per-task) once ping-pong is off** (`ork_npu_replay_softmax_f16`). Full recipe
+  (all required): contiguous single-buffer image + single-delta rebase (so the LUT-load writes into the regcmd
+  region as the vendor lays it out) + `0101:0x0014` next-amount `=(n+3)/2` + ping-pong off. See
+  [regcmd ISA Reference](regcmd-ISA-Reference) / `FWD_SOFTMAX_RE_WIP.md`.
+
 ## Other established quirks (cross-references)
 
 - **int8 mode entry needs an NPU reset.** The first int8 submit wedges unless the NPU is reset when switching *into* int8 (fp16 cold-starts stale and the warmup handles it; int8 does not). `run()` issues `RKNPU_ACT_RESET` on the fp16→int8 transition, then re-warms. Mixing dtypes on one context works but each mode switch triggers a one-time re-warm. See `src/npu.c` `run()` and AGENTS.md §5.

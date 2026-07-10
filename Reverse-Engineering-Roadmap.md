@@ -421,14 +421,22 @@ walks the chain** via the in-regcmd descriptor **`0101:0x0010` = next regcmd add
 register-amount `=(n+3)/2`** (== kernel `(n+EXTRA+scale-1)/scale-1`, EXTRA=4, RK3588 `pc_data_amount_scale=2`).
 This is the general rule behind `run_chain_i8`'s hardcoded `0x0014=0x0037` (=(108+3)/2, its uniform tasks).
 
-**Softmax hardware-chain status:** fixed a real bug (was zeroing `0x0014` → hung at the FIRST transition); with
-`0x0014=(next_amt+3)/2` the capture-order chain **advances through tasks 0-3** then hits two genuine walls: (a)
-the **LUT-load task cannot be a chain member** (hangs; runs fine standalone), and (b) a **reordered** chain
-(LUT-standalone + 8 compute tasks) hangs at task3 — a layout/uniform-size dependency (run_chain needs uniform
-108-reg tasks; softmax tasks vary 24…1097). Characterized HARD WALL; needs deeper rknpu LUT-in-chain internals.
-**Remaining working form = the per-task softmax (9 `task_number=1` ioctls, bit-exact, ~2 ms = 9× floor).** Nil
-payoff to pursue further: softmax is submit-floor-bound; the **fused output-stage** path (M4.8 `ork_mm_run_f16_act`)
-is the real win and is done. `ORK_SM_1SUBMIT`/`ORK_SM_NTASK` preserve the chain experiments (gated).
+**Softmax hardware-chain status: ✅ SOLVED (2026-07-10).** The full 9-task forward-softmax graph now runs as ONE
+hardware-chained submit, **bit-exact 9/9, ~471µs** (vs ~2.5ms per-task = 9× floor → ~5×) — `ork_npu_replay_softmax_f16`
+default. The full recipe (a COMBINATION, all required):
+1. **`0101:0x0014` next-amount `=(n+3)/2`** (was zeroing it → hung at transition 1).
+2. **Contiguous single-buffer image + single-delta blanket rebase** — replay the vendor's whole 5-buffer image in
+   ONE allocation so task4's LUT-load writes INTO the regcmd region (splitting buffers breaks the LUT chain).
+3. **★ PING-PONG OFF (`flags=0x1` not `0x5`)** — the final factor. `RKNPU_JOB_PINGPONG` (`1<<2`) double-buffers
+   the register banks and swaps to the next task the instant the current task's *register config* is done — but a
+   LUT-load has a long-latency **SRAM-commit side effect not in the register bank**, so ping-pong advances to the
+   exp task before the LUT commits → flaky task4↔task5 stall (non-det counter 4↔5). Off → HW fully completes each
+   task incl. the commit. **Rule: ping-pong OFF for any chain with a LUT-load; ON is safe only for register-config-
+   only tasks (uniform matmuls, `run_chain_i8`).** See [[NPU-Quirks]].
+Task alignment was a red herring (content-driven stride). "SRAM commit timing" was the right mechanism but the fix
+was disabling ping-pong, not adding a barrier. `ORK_SM_PERTASK`/`ORK_SM_1SUBMIT`/`ORK_SM_NTASK` preserve the
+alternate paths (gated). Still submit-floor-bound as a standalone op — the **fused output-stage** path
+(M4.8 `ork_mm_run_f16_act`) is the production win; this is the definitive chaining RE + a working single-submit softmax.
 
 ---
 
