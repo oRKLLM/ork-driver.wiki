@@ -85,6 +85,44 @@ what to attack. Only the **hard** ones gate the final submit count.
   **precompiled** regcmd (weights + activation buffers at fixed IOVA, built once, re-submitted per
   forward) — escaping ggml's per-node dispatch. The CPU boundary op runs between the submits.
 
+### 4b. Heterogeneous chaining — matmul → SDP (activation) in one submit *(validated 2026-07-12)*
+
+A "movable" boundary op (SiLU, GLU, RMSNorm) does **not** disappear by fusing it into the preceding
+matmul's output stage. It disappears by becoming **its own task in the same PC-chain**, right after the
+matmul. Three rules, all confirmed on RK3588:
+
+- **Data flows task→task by ADDRESS ALIASING, not a forwarding datapath.** Each task writes its result
+  to a scratch IOVA (matmul/DPU output `0x1001:0x4020`; CNA feature output); the next task names *that
+  same IOVA* as its input (SDP `0x2001:0x5018`, second operand `0x2001:0x5038`; CNA feature `0x0201:0x1070`).
+  There is no "chain the output to the next input" register — the PC descriptor (`0x0101:0x0010` next-addr,
+  `0x0101:0x0014` next-reg-amount `=(regcfg+3)/2`) only sequences *which regcmd runs next*; the data moves
+  through shared buffers in a persistent image, with **no `act(RESET)` between tasks**. It's a DAG (a task's
+  output can feed two later tasks), not a linear pipe. This is exactly how the vendor 9-task softmax chain
+  works (decoded: `t2` CNA-matmul → `t3` SDP reads `t2`'s output IOVA). See
+  [Exp-2026-07-10 Forward Softmax](Exp-2026-07-10-Forward-Softmax-and-RKNPU-Chaining).
+- **A FUSED-ACTIVATION matmul output stage will NOT chain.** A matmul whose output stage applies an
+  activation LUT (`set_i8_silu` = int8 requant **+** silu LUT) **wedges as any non-terminal task in a chain**
+  (and even as the terminal task in `run_chain_i8`). It only runs standalone (`ork_mm_run_i8_silu`, via
+  `submit1`'s warmed `c->Cc`). But a matmul with a **plain int8 output stage** (`set_i8_out8`, requant only,
+  no LUT) chains fine. **Rule: never fuse the activation into a chained matmul's output — emit plain int8 and
+  put the activation in the next SDP task.** (This mirrors the vendor: matmul tasks are register-config-only;
+  activation is always a separate `0x18` SDP task. See [Exp-2026-07-10 Fused-Output-Activation-No-Crossing-Chain](Exp-2026-07-10-Fused-Output-Activation-No-Crossing-Chain).)
+- **Build on `run_chain_i8`, don't hand-roll the submit.** A from-scratch chain submit to *fresh* buffers
+  returns `rc=0` but computes **nothing** (documented "hand-rolled submit to a fresh buffer gives bias-only
+  output"). `run_chain_i8`'s warmed-buffer + warm-up-reps + all-three-`subcore_task` recipe is the validated
+  path; extend it (add SDP/activation tasks) rather than reimplement. **Ping-pong OFF (`flags=0x1`) for any
+  chain containing an SDP/LUT task**; the silu LUT is streamed to SDP SRAM **once before** the chain.
+
+**Validated primitive:** `ork_mm_run_chain_i8_sdpsilu` chains `[gate matmul(int8-out via set_i8_out8) →
+standalone silu-SDP(reads gate output, aliased)]` in **one submit**, bit-coherent (gate int8 exact, silu int8
+exact, no wedge). The int8 matmul output cube matches the SDP `EWCUBE(m,n)=((n)/16)·(M·16)+(m)·16+((n)%16)`
+input — no repack. This is the reusable pattern for every matmul→activation hop in a segment.
+
+> Dead ends ruled out: **int16-output matmul** (`set_i16_out`) is multi-register-broken with no captured
+> reference (the only working 2-byte producer is fp16) — don't pursue it; the int8-out + standalone-SDP path
+> is the working bridge. The production `ORK_FFN_CHAIN` int16-silu accuracy path requants int32→int16 on the
+> **CPU** between the matmul and the silu (not a pure-NPU bridge) — confirming int16-out was never load-bearing.
+
 ### 5. Dispatch discipline (don't mis-route dynamic operands)
 Attention matmuls (`ne[2]/ne[3] > 1`) have **dynamic** operands (KV-cache activations), not static
 weights. Never let them fall into the int8 *weight*-resolve path (it tries to pack the KV activation
@@ -127,8 +165,13 @@ Dumped graph (`ORK_DUMP_GRAPH` + `ORK_ATTN_TRACE`). Shapes: hidden K=2048, Nff=6
 | S2 | QKᵀ scores | Q·Kᵀ per head | 128 → n_kv | fp16 bmm (M>1) | **softmax** | **hard (RE)** |
 | S3 | attention·V | softmax·V | n_kv → 128 | fp16 bmm (M>1) | reshape/permute | free |
 | S4 | output proj | attn_output | 2048 → 2048 | int8 | residual + RMSNorm | movable |
-| S5 | gate + up | ffn_gate · ffn_up | 2048 → 6144 | int8, HW-chain ×2 (`ORK_GU_CHAIN`) | **SiLU + glu** | movable |
+| S5 | gate + up | ffn_gate · ffn_up | 2048 → 6144 | int8, HW-chain ×2 (`ORK_GU_CHAIN`) | **SiLU + glu** | movable → chain as separate SDP tasks (§4b) |
 | S6 | down proj | ffn_down | 6144 → 2048 | int8, **K-split** (K=6144>4096) | residual + RMSNorm | movable |
+
+FFN inner as one chain (per §4b — activation is its own task, never fused into the matmul output):
+`[gate matmul(int8-out) → silu-SDP → up matmul(int8-out) → glu-ewmul-SDP(silu-out, up-out) → down matmul(K-split)]`.
+The `[gate → silu-SDP]` hop is validated one-submit + bit-coherent (`ork_mm_run_chain_i8_sdpsilu`); the rest
+is the same two primitives (plain int8 matmul; standalone SDP op) with data via aliased buffers.
 
 **Only softmax is hard.** Rebuild target — two mega-segments pivoting on softmax:
 
@@ -151,6 +194,10 @@ on-NPU. The single hinge is **softmax (2b, PPU RE)** — the [only load-bearing 
 - **Measured:** each enabler is coherent; matmul-only chaining is *neutral* on its own (prefill is
   CPU-bound). The win requires collapsing the movable boundaries — i.e. building mega-segment B and
   cracking softmax for the A|B pivot.
+- **Heterogeneous chaining validated (§4b, 2026-07-12):** `ork_mm_run_chain_i8_sdpsilu` — one-submit
+  `[gate matmul(int8-out) → standalone silu-SDP]`, bit-coherent, on `run_chain_i8`'s proven engine. This is
+  the mechanism that actually collapses the SiLU/GLU/norm movable boundaries into a segment (as separate SDP
+  tasks, not fused matmul outputs). Extends to the full FFN inner `[gate → silu → up → glu → down]`.
 
 ### Next
 1. **2b — softmax on the PPU** (the hinge). Re-source a softmax `.rknn` capture (.239 box) to interpose;
