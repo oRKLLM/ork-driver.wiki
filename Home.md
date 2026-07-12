@@ -25,6 +25,10 @@ and why the driver is shaped this way*.
 - **[Optimization Roadmap](Optimization-Roadmap)** — the prioritized next-steps for closing the
   open-vs-closed gap (prefill large-M multi-core; decode per-matmul submit; architectural), with
   status checkboxes and a progress log.
+- **[Building the Regcmd Graph](Building-the-Regcmd-Graph)** — the replicable methodology for turning
+  any model + NPU into the fewest-submit on-NPU regcmd graph: segments, the boundary taxonomy
+  (hard / movable / free), the chaining mechanics, and the "collapse to `#hard + 1` mega-segments"
+  principle. Includes the Qwen3-1.7B worked example (softmax is the one load-bearing boundary).
 - **[Benchmark Standards & Methodology](Benchmark-Standards-and-Methodology)** — the canonical
   procedure every perf number must follow (same model, `llama-bench` warm, governors verified,
   prefill + decode, ≥2 runs, librkllmrt on the same `.rkllm`) and the env knobs for A/B arms.
