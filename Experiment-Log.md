@@ -8,6 +8,20 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-07-12 — ★★★★ NPU mode/state-transition RE: the `exp`/`silu`→matmul wedge is a stale shared task descriptor, not a dataflow law (fixed)
+**Commit:** ork-driver `feat/ssm-npu` · `src/npu.c` (`ork_npu_probe_silu_std_i16` task save/restore fix; `mm_timeout_ms`/`ORK_MM_TIMEOUT`; `ork_npu_mode_invalidate`/`ork_npu_mode_reset` hooks) · `tools/mode_probe.c` (the 2-op transition probe) · reproducer `examples/test_ssd_chunk_npu.c`. Full writeup: **[Exp-2026-07-12-NPU-Mode-Transition-Task-Descriptor](Exp-2026-07-12-NPU-Mode-Transition-Task-Descriptor)**. See [NPU-Quirks](NPU-Quirks#lut-activation-op-poisons-the-shared-ctask-descriptor).
+
+`test_ssd_chunk_npu` mode 2 (whole SSD/Mamba-2 decay-elementwise path on NPU) reproducibly **wedged** (`errno=110`) on the fp16 CumBA `bmm` (K=64,N=16) mid-sequence, while mode 1 (same `exp`→`bmm`) survived and the CumBA shape was clean in isolation. A minimal 2-op transition probe (`tools/mode_probe.c`, sweeping {matmul dtype} × {SDP op} as separate submits, with a fast `ORK_MM_TIMEOUT` so wedges self-terminate) pinned it:
+
+| first op → second op (separate submits) | verdict |
+|---|---|
+| matmul → any SDP (`exp`/`silu`/`ewmul`/`add`) | SAFE |
+| `ewmul_i16`/`ewmul_f16`/`add_f16` → matmul | SAFE |
+| `exp_i16`/`silu_i16` (LUT act) → **multi-core** matmul | SAFE |
+| `exp_i16`/`silu_i16` (LUT act) → **single-core** matmul (small N) | **WEDGE** |
+
+**Root cause:** the LUT-activation ops (`act_lut_i16` → `ork_npu_probe_silu_std_i16`) overwrite the **shared** `c->task` descriptor (`regcfg_amount` 1097→**69**, `enable_mask` `0x18`) and never restored it; the **single-core** matmul path relies on the persistent init descriptor (`108`/`0xd`) and doesn't rebuild it, so it submits a 108-word matmul regcmd under a 69-reg SDP task → no task dispatched (`task counter 0x0`) → timeout. **Multi-core** matmuls rebuild per-core `c->mtk` (immune); `ewmul`/`add` already save/restore. This is why mode 1 (all N≥64 → multi-core) survived and mode 2 (adds CumBA N=16 → single-core) wedged. Confirmed **not** the NVDLA "SDP-can't-feed-MAC" ordering law (refines the earlier [Activation→matmul ordering](NPU-Quirks#activationmatmul-submit-ordering-the-pipeline-runs-one-way-sdp-is-downstream-of-the-mac) quirk): `ewmul→matmul` is same-direction yet safe, and `ACT_RESET`/`ORK_NO_PINGPONG`/mode-invalidate all **fail** to clear it (it's a poisoned software descriptor, not HW state). **Fix:** save/restore `c->task` in the LUT op exactly like `ewmul` does — every transition then SAFE with no interposed reset, and mode 2 goes to **PASS** (full-G1 rel-L2 5.8e-3, full-G2 5.9e-3, bit-coherent). Safe-sequencing rule: *every op must leave the shared `c->task` as it found it*; a fused single-submit chain is not required for per-op correctness.
+
 ### 2026-07-10 — ⚖️ On-NPU batched-GEMM (attention/GDN) + normalization primitives: built + validated, perf-gated
 **Commit:** ork-driver `main` `32db14c` (+ `f4b0154`) · `src/npu.c`, `src/neon_activations.{c,h}`, `examples/test_bmm.c` (in `make test`), `tools/re/test_rsqrt_lut.c`. Gates `ORK_NORM_NPU` / `ORK_ATTN`. Full writeup: **[Exp-2026-07-10-On-NPU-Attention-Batched-GEMM-and-Norm](Exp-2026-07-10-On-NPU-Attention-Batched-GEMM-and-Norm)**.
 

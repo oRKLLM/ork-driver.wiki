@@ -50,6 +50,28 @@ The >4 GiB sliding window keeps weights resident across several 32-bit IOMMU dom
   is the empirical proof that the activation→matmul asymmetry is a per-submit-*boundary/reset* effect, resolved
   by keeping the tasks in one un-reset sequence. **Interim `ork_npu_softmax_f16` (exp on NPU + Σ on CPU) still
   applies until the geometry-parameterized replay is wired as a primitive.**
+- **CORRECTION — the *standalone-op cross-submit* case has a concrete software root cause (2026-07-12, `tools/mode_probe.c`):** the "standalone SDP activation → separate matmul submit ETIMEDOUTs" case is **not** the NVDLA "no backward path" dataflow law — it is a **stale shared task descriptor** left by the LUT-activation op. Proof from a 2-op transition sweep: **`ewmul_i16`/`ewmul_f16`/`add_f16` → matmul is SAFE**, and **`exp_i16`/`silu_i16` → *multi-core* matmul is SAFE** — both impossible if SDP genuinely could not feed the MAC. Only **LUT activation (`exp`/`silu`) → *single-core* matmul** wedged. See the dedicated quirk **[LUT-activation op poisons the shared task descriptor](#lut-activation-op-poisons-the-shared-ctask-descriptor)** below and **[Exp-2026-07-12](Exp-2026-07-12-NPU-Mode-Transition-Task-Descriptor)**. (The single-submit PC-chain / kernel-sequenced replay above remains the right structure for real graphs like softmax for other reasons — LUT-load ping-pong, resident intermediates — but per-op interleave is now safe too.)
+
+---
+
+## LUT-activation op poisons the shared `c->task` descriptor → wedges the next single-core matmul
+
+- **Symptom:** a standalone on-NPU **LUT activation** (`ork_npu_exp_i16` / `ork_npu_silu_i16` / `gelu` / `rsqrt` — all via `act_lut_i16` → `ork_npu_probe_silu_std_i16`) followed — *not necessarily immediately* — by a **single-core matmul** (small N, e.g. the SSD **CumBA** `bmm` at N=16) `RKNPU_SUBMIT` **`errno=110`** (`task counter: 0x0` → soft reset). `dmesg` shows a real job timeout. The activation itself succeeds; the *matmul* wedges. **`ACT_RESET`, `ORK_NO_PINGPONG`, and a mode-invalidate do NOT clear it** (measured — `tools/mode_probe.c` E2/E3/E4) because it is not a hardware-pipeline state.
+- **This is why `test_ssd_chunk_npu` mode 2 wedged on CumBA "mid-sequence"** while mode 1 (same `exp`→`bmm`) survived: mode 1's matmuls (N≥64) all run **multi-core**; mode 2 adds the **CumBA (N=16), the only single-core matmul**, which reads the poisoned descriptor.
+- **Root cause:** the LUT op **memsets the SHARED context task descriptor `c->task`** to its own SDP program (`regcfg_amount` 1097 for the LUT-load, then **69** for the activation; `enable_mask=0x18`) and **left it that way** — it did not restore it. The **single-core** matmul path (`run()` → `submit1`) does **not** rebuild `c->task`; it relies on the init value (`regcfg_amount=108`, `enable_mask=0xd`, `regcmd_addr=c->regcmd.dma`, set once in `ork_npu_init`) **persisting**. So a later single-core matmul submits its 108-word matmul regcmd under the stale **69-reg / `0x18`** SDP descriptor → the NPU reads a truncated/mis-typed program, dispatches no task (`task counter 0x0`) → timeout. It is a **poisoned software descriptor, not HW state**, so a hardware `ACT_RESET` cannot fix it.
+- **Why the trap is delayed & intermittent:** **multi-core** matmuls use per-core `c->mtk[]` (rebuilt every call) and are immune; the plain 2-input SDP ops (`ewmul`/`add`) **save+restore** `regcfg_amount`/`enable_mask` around their submit. So `c->task` can stay poisoned across *several* ops (a multi-core matmul, then an `ewmul` that faithfully *preserves* the poisoned 69) until the next single-core matmul finally trips on it — which reads as "contextual/mid-sequence", not a clean A→B pair.
+
+**Transition matrix (RK3588, two ops as SEPARATE submits, warm context — `tools/mode_probe.c`):**
+
+| first op (A) | second op (B) | before fix |
+|---|---|---|
+| matmul (any dtype) | any SDP (`exp`/`silu`/`ewmul`/`add`) | **SAFE** (matmul never poisons `c->task`) |
+| `ewmul_i16` / `ewmul_f16` / `add_f16` (non-LUT SDP) | matmul (single- or multi-core) | **SAFE** (these save/restore `c->task`) |
+| `exp_i16` / `silu_i16` (LUT activation) | **multi-core** matmul (N≳64) | **SAFE** (rebuilds per-core `c->mtk`) |
+| `exp_i16` / `silu_i16` (LUT activation) | **single-core** matmul (small N, e.g. N=16) | **WEDGE** `errno=110` |
+
+- **Guard / fix (`src/npu.c` `ork_npu_probe_silu_std_i16`, branch `feat/ssm-npu`):** the LUT op now **saves `c->task`'s `regcfg_amount`/`enable_mask`/`regcmd_addr` on entry and restores them on every exit** — exactly the save/restore the `ewmul`/`add` ops already do. After the fix every transition above is **SAFE with no interposed reset**; `test_ssd_chunk_npu` mode 2 goes from a hard wedge to **PASS** (full-G1 rel-L2 5.8e-3, full-G2 5.9e-3). The minimal safe-sequencing rule for composing heterogeneous per-op NPU sequences is therefore just **"every op must leave the shared `c->task` as it found it"**; a fused single-submit chain is *not* required for correctness (it remains preferable for the submit-floor + LUT-ping-pong reasons above).
+- **Diagnostic knobs added alongside:** `ORK_MM_TIMEOUT` (matmul-path submit timeout, mirrors `ORK_EW_TIMEOUT`; default 60000 — set low so a wedge-search self-terminates in ~2 s); `ork_npu_mode_invalidate()` / `ork_npu_mode_reset()` (the interposed-fix hooks the probe used to prove `ACT_RESET` does **not** help). See [Exp-2026-07-12](Exp-2026-07-12-NPU-Mode-Transition-Task-Descriptor).
 
 ---
 
