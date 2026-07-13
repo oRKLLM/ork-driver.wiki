@@ -8,6 +8,11 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-07-12 — ★★★ Matmul shape boundaries: the small-K `0x1040` zero-output (fused SSD-scan chain fixed)
+**Commit:** ork-driver `feat/ssm-npu` · `src/npu.c` (`ork_bmm_fp16_fused` `sched` fix) · `tools/f16_shape_probe.c` (sweep + `ork_f16_fuzz_*` register bisect) · reproducer `tools/ssd_fusedchain_probe.c`. Full writeup: **[Exp-2026-07-12-Matmul-Shape-Boundaries](Exp-2026-07-12-Matmul-Shape-Boundaries)**. See [NPU-Quirks](NPU-Quirks#other-established-quirks-cross-references) + [regcmd ISA Reference](regcmd-ISA-Reference#small-k-validity-of-the-0x1040-schedule).
+
+The on-NPU SSD/Mamba-2 scan's fused batched-GEMM (`ork_bmm_fp16_fused`) emitted **zero output at K=64** where the per-op `ork_bmm_fp16` is correct. Root-caused to a single register: bare `synth()` with `sched=1` programs the `0x201:0x1040` K-reduction schedule from a formula (`base=177−15·(K/256−1)`) that **overshoots the template default `0xB1` below the prefill band** (`0xBC`@K64, `0xBE`@K32) → an invalid reduction atom → zeros. A silicon register-bisect (override *only* `0x1040` `0xBC→0xB1`) flips it zero→bit-exact (3.8e-8). The boundary is **purely K-driven, N-/M-independent**: fp16 breaks at **K<96** (K∈{32,64}), int8 at **K<256** (formula scales by K/512). Production paths (`ork_mm_run`/`mcworker`) were already safe (they pick `sched` per shape); the fused chain + raw probes hardcoded `sched=1`. **Fix:** match the run-path predicate (`sched = pow2 K∈[128,2048)`); validated bit-exact across the scan shapes (K∈{32,64,96,128}, N∈{64,128}). Reconciles the earlier `FLOOR_DECOMP` "raw-`synth_i8` N=1024 half-cols" note — same K-schedule defect.
+
 ### 2026-07-12 — ★★★★ NPU mode/state-transition RE: the `exp`/`silu`→matmul wedge is a stale shared task descriptor, not a dataflow law (fixed)
 **Commit:** ork-driver `feat/ssm-npu` · `src/npu.c` (`ork_npu_probe_silu_std_i16` task save/restore fix; `mm_timeout_ms`/`ORK_MM_TIMEOUT`; `ork_npu_mode_invalidate`/`ork_npu_mode_reset` hooks) · `tools/mode_probe.c` (the 2-op transition probe) · reproducer `examples/test_ssd_chunk_npu.c`. Full writeup: **[Exp-2026-07-12-NPU-Mode-Transition-Task-Descriptor](Exp-2026-07-12-NPU-Mode-Transition-Task-Descriptor)**. See [NPU-Quirks](NPU-Quirks#lut-activation-op-poisons-the-shared-ctask-descriptor).
 

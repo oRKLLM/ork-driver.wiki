@@ -111,7 +111,7 @@ Software M-tiling (chunk = `16384/K` rows, fresh A/C per tile over resident weig
 ### M-tiling perf — single-submit scheduler ✅ (validated regime) (2026-06-12)
 The fix is to replicate librknnrt's **internal single-task M-scheduler** (one `SUBMIT`, the NPU iterates M-tiles), not N submits. Per-submit overhead is **~32ms steady-state** (measured 8× warm), so collapsing N→1 is the real win. `rknpu_sched.c`, two scheduler regs as closed-form:
 - `0x1010 = 16*min(M+1, 32768/K)` (rows per tile)
-- `0x1040 = max(0x1b, base − slope*(M/64−1))`, `base=0xb1−15*(2^lg−1)`, `slope=15*2^lg`, `lg=log2(K/256)`
+- `0x1040 = max(0x1b, base − slope*(M/64−1))`, `base=0xb1−15*(2^lg−1)`, `slope=15*2^lg`, `lg=log2(K/256)` — **valid only for K in the prefill band; it OVERSHOOTS `0xb1` below K=96 fp16 / K=256 int8 → zero/garbage output** (use `sched=0`/template `0xb1` there). See [Exp-2026-07-12-Matmul-Shape-Boundaries](Exp-2026-07-12-Matmul-Shape-Boundaries).
 
 **Validated single-submit, 0 mismatches, K≤1024 moderate-M**: 64×256 … 256×512×128, 128×1024×64. This is the M-tiling perf fix for the common regime.
 

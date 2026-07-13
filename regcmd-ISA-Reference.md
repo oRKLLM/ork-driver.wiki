@@ -75,6 +75,27 @@ The NPU iterates M in internal tiles of **R rows** within one submit. `R = cbuf_
 - The `0x2000` bit in `0x1040` is a **"subsequent M-tile" flag** (used when PC-chaining M-tiles),
   **not** a K-accumulate — see ruled-out interpretations.
 
+#### Small-K validity of the `0x1040` schedule (2026-07-12)
+
+The `0x1040` formula `base = 0xB1 − 15·(K/S − 1)` (S = 256 fp16 / 512 int8) is calibrated for the **prefill
+band** and **overshoots below the reference K**: as K drops, `K/S < 1` makes the correction term negative, so
+`base` climbs *above* the template default `0xB1` (`0xBC`@K64, `0xBE`@K32 fp16). A `0x1040` value too large for
+the actual contraction length selects an **invalid K-reduction atom → the MAC array emits zeros** (M=1) or
+garbage (M>1). Silicon boundary (bare `synth` with this schedule active, i.e. `sched=1`):
+
+| dtype | schedule valid from | zeros/garbles below |
+|---|---|---|
+| fp16 | **K ≥ 96** | K ∈ {32, 64} |
+| int8 | **K ≥ 256** | K ∈ {32, 64, 96, 128} |
+
+N- and M-independent (confirmed across N 16…512, M 1/8/64). **Below the valid K, use `sched=0`**, which leaves
+the template `0x1040=0xB1` — correct for K up to ~256 at a single M-tile. Conversely `0xB1` is **wrong above**
+~K=256 at large mc (partial-rows), so `0x1040` must track *both* K and the row-group; the production paths
+(`ork_mm_run`, `mcworker`) select it per shape — `sched=1` only for pow2 K∈[128,2048) fp16 / K∈{512,1024} int8,
+`sched=0` (template) otherwise. Register-bisected on silicon: overriding **only** `0x1040` `0xBC→0xB1` at
+M=64,K=64 flips zero-output (rel-L2 1.0) to bit-exact (3.8e-8). Full matrix + fix:
+[Exp-2026-07-12-Matmul-Shape-Boundaries](Exp-2026-07-12-Matmul-Shape-Boundaries).
+
 ## Operand tile layouts
 
 - **Feature (A):** flat `[M][K]` row-major fp16.
