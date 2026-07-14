@@ -300,14 +300,34 @@ Prompted by the [[#tier-10|chunked-import fix]] (per-tile `bimport` O(tiles) →
 
 ---
 
-## <a name="mode-transition-layer"></a>Mode-transition layer — centralize the scattered per-op reset 🟡 (Phase 1 landed 2026-07-14)
+## <a name="mode-transition-layer"></a>Mode-transition layer — centralize the scattered per-op reset ✅ (Phases 1+2 landed on `main`, 2026-07-14, v0.7.0)
 
-> **★ Phase 1 (behavior-preserving consolidation) LANDED** on branch `feat/mode-transition-layer`.
-> `ork_npu_enter(c, to, profile)` + the `XSPEC[]` policy table in `src/npu.c` now own the transition
-> policy; **16 clean guards → 12 profiles**, validated `make test` byte-identical (all dtypes, both
-> keep-warm knobs). Full write-up + Phase-2 catalogue: [[Exp 2026-07-14 Mode-Transition Layer|Exp-2026-07-14-Mode-Transition-Layer]].
-> Phase 2 (flip the drifted cells — the SDP `last_dt` wedge fix, chain-profile keep-warm, stream-profile
-> unification) is deferred to a 1-by-1 evaluation; see that page. The design below is the original proposal.
+> **★ LANDED on `main`** (v0.7.0). `ork_npu_enter(c, to, profile, chain)` + the `XSPEC[]` policy table
+> in `src/npu.c` now own the transition policy; **16 clean guards → 12 profiles**, validated `make test`
+> byte-identical (all dtypes, both keep-warm knobs). The chaining strategy is carried as a `chain`
+> state arg (`OCK_NONE/SW/HW/FUSED`) so the few chain-sensitive handoffs pick their own path.
+> **Phase 2 evaluated the drifted cells 1-by-1:** the `→I8_CHAIN` profiles converged (fixed the ~105 ms
+> fp16→chain reset drift), the two stream-int8 profiles unified, the SDP element-wise per-op reset was
+> removed (`ORK_SDP_NORESET`, default on — the fp16→SDP→fp16 wedge was the already-fixed `c->task`
+> descriptor axis, **not** a dtype reset), and the int4 clear-gating was confirmed mechanism-legit.
+> Full write-up + per-item resolutions + the golden/build/CI notes:
+> [[Exp 2026-07-14 Mode-Transition Layer|Exp-2026-07-14-Mode-Transition-Layer]]. The design below is the original proposal.
+
+**Open follow-ups (from Phase 2):**
+- ⬜ **Realize the fp16→chain keep-warm win via a real consumer.** Phase 2's `→I8_CHAIN` convergence
+  makes an int8 chain that *follows an fp16 op* skip the ~105 ms `ACT_RESET`+re-warm (previously it
+  always paid it — the drift). The fix is byte-exact and validated by `chain_xition_probe`, but it is
+  **performance-neutral in the shipped path today** because no production pipeline currently issues an
+  fp16-op → int8-chain handoff back-to-back (chains are dormant; see the "chains dormant" finding). The
+  saving only materializes once a real consumer interleaves them — e.g. **attention-on-NPU** (fp16 QK/AV
+  matmul + activation → int8 FFN chain) or an **SSM/GDN hybrid** decode step. Item: stand up such a
+  consumer and measure the per-layer reset saving end-to-end (expect ~105 ms × #handoffs/token).
+- ⬜ **Consecutive `chain_i4` miscompute — unconfirmed (watch item).** The int4-transition sweep
+  (`i4_xition_probe`) is **36/36 coherent**; the earlier "0/72 coherent" alarm was a *probe artifact*
+  (back-to-back identical `chain_i4` submits in the old probe structure), not a real fault. A residual,
+  **unconfirmed** hypothesis remains that two `chain_i4` ops issued consecutively *without* an intervening
+  transition could re-warm-gap and miscompute in some regime. Not reproduced; no evidence it is real. Item:
+  a dedicated back-to-back-`chain_i4` probe (distinct operands, no reset between) to confirm or retire it.
 
 **Problem.** The NPU precision-mode transition policy (`if(dt!=c->last_dt){ … ACT_RESET / warmed=0 / mccsz=0 / last_dt=dt }`) is **copy-pasted inline into ~10 run entrypoints** in `src/npu.c`, each subtly different and drifted: multi-core `run` (~3573), single-core `run` (~4188), `run_stream_i8` (~7807), `run_stream_f16` (~7868), `run_i4` (~3977/4138), and the specialized `ewmul`/`out8`/`silu`/fused-chain int8 entries (~4366/4478/4753/4795), plus the fp16 single-core entry (~4588). There is **no single owner** of "what does moving from mode X to mode Y require." This is why the [int8↔fp16 keep-warm fix](#ssm-keepwarm) had to be hand-patched into 5 separate sites and why finding them all is error-prone.
 
