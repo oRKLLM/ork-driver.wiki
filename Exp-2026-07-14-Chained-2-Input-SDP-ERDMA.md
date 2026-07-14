@@ -1,0 +1,45 @@
+# Exp 2026-07-14 — Chained 2-input SDP (ERDMA) & the single-submit attention chain
+
+**Goal:** collapse the on-NPU attention (QKᵀ → max → exp → Σ → normalize → A·V, all already coherent as
+separate submits) into ONE `task_number>1` PC-chain (M4). Blocked on getting a **2-input SDP** (a chained
+op that reads a *second* operand via ERDMA — the per-channel normalize and the EW-max both need this) to run
+as a **non-first** chained task. Board RK3588 `10.3.0.236`; ork-driver `feat/attn-primitives`.
+
+## What works / doesn't
+- **1-input SDP chains fine.** `mm→silu` (matmul `enable=0xd` → silu `enable=0x18`, ERDMA off) is proven
+  (`ork_npu_chain_gatesilu_i16`). The mm→silu template explicitly zeroes `0x5038`/`0x5040`.
+- **2-input SDP (ERDMA active) as a chained task HANGS** (`errno=110`, self-heals). Confirmed for our
+  per-channel scale AND per-element mul (`ork_npu_chain_mm_perchan_i16`, `ORK_CHAIN_PE`). Standalone the same
+  op works (with or without `ACT_RESET`), so it's chain-specific.
+
+## Capture: ERDMA *can* chain (rules out a fundamental wall)
+`tools/re/models/build_fuse.py` (Conv→Mul/Add, 2-input) compiled on the .239 Colima VM (rknn-toolkit2 2.3.2,
+OpFusing ran) → `conv_mul.rknn`, captured on-board (`~/conv_mul.dump`, `regcmd_capture.so`). 6 tasks:
+`task[0]`=conv (`enable=0x1d`), **`task[1]`=the fused 2-input mul SDP** (`enable=0x18`, 69 regs) — and it
+**uses ERDMA**: `0x5034`=`0x40000008` (ERDMA_DATA_MODE=1 per-element + DATA_SIZE=2), `0x5038`=2nd operand.
+So chained-ERDMA is real. Templatized verbatim as `REGCMD_MUL_F16_CHAIN` (regcmd_ewmul.h).
+
+## Key result: the blocker is the MATMUL→2-input-SDP HANDOFF, not the SDP regcmd
+Substituting the **vendor's exact** `REGCMD_MUL_F16_CHAIN` as our chained SDP task (patching only
+addresses/geometry/ERDMA-mode) **STILL hangs after our matmul**. Since that same regcmd works as `task[1]`
+after the vendor's **conv** (`task[0]`, `enable=0x1d`), the problem is our first task: `synth_i8`
+(`enable=0xd`) does not arm/hand-off to a following 2-input-SDP the way the vendor's conv does. (1-input
+silu is fine after our matmul — so it's specifically the 2nd-operand/ERDMA arming across the chain boundary.)
+
+## Open RE (roadmap)
+1. **Capture + decode the vendor `task[0]` (conv) too.** Diff its regcmd (esp. `enable=0x1d` vs our `0xd`,
+   and any ERDMA/next-task-arm registers) against `synth_i8` to find what arms the following 2-input SDP.
+2. **Decode `REGCMD_MUL_F16_CHAIN`'s unknown registers.** We use ~8 knowingly (`0x4020` out, `0x5018`/`0x5038`
+   operands, `0x5034` ERDMA_CFG, `0x4040`/`0x4060` BS/BN bypass=0x53, `0x4070` EW_CFG=0x108003c4, `0x4084/88`
+   out-cvt, `set_mul_geom` geometry). **Undecoded (used verbatim):** `0x4010`,`0x404c`,`0x4050`,`0x4054`,
+   `0x4064`,`0x4068`,`0x406c`,`0x4074`,`0x4078`,`0x407c`,`0x4090`–`0x412c`,`0x40c0/c4`, `0x5044`,`0x5068`, and
+   the trailer (`0x0014` chain-amount / `0x0041`,`0x0081` descriptors). rocket_registers.h NAMES most — cross-
+   reference each to the ISA Reference. RE debt: don't ship an opaque 146-word blob.
+3. **Register naming** belongs on the [regcmd ISA Reference]; the chained-ERDMA arming finding on `NPU-Quirks`.
+
+## Status
+Everything the chain is made of is validated standalone on silicon (row_max, per-channel scale i8/f16/i16,
+exp, Σ, and the full transposed softmax coherent end-to-end). The single-submit chain is blocked ONLY on the
+matmul→2-input-SDP handoff above — a bounded, board-safe RE (capture+decode the conv task0), not a new
+capability. Board-hang caution: each chain miss = a ~60s timeout+soft-reset; use `ORK_EW_TIMEOUT=1500`, never
+brute-force.
