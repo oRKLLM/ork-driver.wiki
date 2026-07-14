@@ -300,7 +300,14 @@ Prompted by the [[#tier-10|chunked-import fix]] (per-tile `bimport` O(tiles) →
 
 ---
 
-## <a name="mode-transition-layer"></a>Mode-transition layer — centralize the scattered per-op reset ⬜ (proposed 2026-07-13)
+## <a name="mode-transition-layer"></a>Mode-transition layer — centralize the scattered per-op reset 🟡 (Phase 1 landed 2026-07-14)
+
+> **★ Phase 1 (behavior-preserving consolidation) LANDED** on branch `feat/mode-transition-layer`.
+> `ork_npu_enter(c, to, profile)` + the `XSPEC[]` policy table in `src/npu.c` now own the transition
+> policy; **16 clean guards → 12 profiles**, validated `make test` byte-identical (all dtypes, both
+> keep-warm knobs). Full write-up + Phase-2 catalogue: [[Exp 2026-07-14 Mode-Transition Layer|Exp-2026-07-14-Mode-Transition-Layer]].
+> Phase 2 (flip the drifted cells — the SDP `last_dt` wedge fix, chain-profile keep-warm, stream-profile
+> unification) is deferred to a 1-by-1 evaluation; see that page. The design below is the original proposal.
 
 **Problem.** The NPU precision-mode transition policy (`if(dt!=c->last_dt){ … ACT_RESET / warmed=0 / mccsz=0 / last_dt=dt }`) is **copy-pasted inline into ~10 run entrypoints** in `src/npu.c`, each subtly different and drifted: multi-core `run` (~3573), single-core `run` (~4188), `run_stream_i8` (~7807), `run_stream_f16` (~7868), `run_i4` (~3977/4138), and the specialized `ewmul`/`out8`/`silu`/fused-chain int8 entries (~4366/4478/4753/4795), plus the fp16 single-core entry (~4588). There is **no single owner** of "what does moving from mode X to mode Y require." This is why the [int8↔fp16 keep-warm fix](#ssm-keepwarm) had to be hand-patched into 5 separate sites and why finding them all is error-prone.
 

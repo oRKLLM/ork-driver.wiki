@@ -1,0 +1,107 @@
+# Exp 2026-07-14 — Mode-transition layer (`ork_npu_enter`)
+
+**Status:** Phase 1 landed (behavior-preserving) · **Branch:** `feat/mode-transition-layer` (off
+`main` @ 93a8595) · **Board:** RK3588 `10.3.0.236`.
+Related: [Optimization Roadmap §Mode-transition layer](Optimization-Roadmap#mode-transition-layer) ·
+[[Exp-2026-07-12-NPU-Mode-Transition-Task-Descriptor]] · [[Exp-2026-07-13-Linear-Attention-Scans-on-NPU]].
+
+## Motivation
+
+The RK3588 NPU's regcmd datapath is **stateful**: a "mode" (precision + schedule) is tracked in
+software by `c->last_dt`, plus warm flags (`warmed`, per-core `mwarm[]`) and buffer-size caches
+(`ccsz`, per-core `mccsz[]`). Moving between modes can require an `RKNPU_ACT_RESET` ioctl (the
+first-int8-submit wedge guard), a cold 2-pass re-warm (fresh-output-buffer priming), and/or a buffer
+realloc — but *not always*, and the keep-warm knobs (`ORK_SSM_KEEPWARM` int8↔fp16, default on;
+`ORK_MIXED_NOTHRASH` int↔int, default off) suppress the churn where it's safe.
+
+That policy had been **copy-pasted inline into ~16 run/stream/chain/int4 entrypoints**, each written
+slightly differently and quietly drifted apart. There was **no single owner** of "what does moving
+from mode X to mode Y require" — which is exactly why the int8↔fp16 keep-warm fix had to be
+hand-patched into 5 separate sites, and why a new interleave consumer (on-NPU softmax/attention, the
+chain assembler) keeps re-paying that scatter cost.
+
+## Design
+
+One function, `ork_npu_enter(c, to_marker, profile)`, driven by an exhaustive **`XSPEC[]` policy
+table** (`src/npu.c`). Every run path calls it first; its inline reset collapses to a single call.
+
+Key realization that makes the NxN `from→to` matrix tractable: **`from` (= `c->last_dt`) enters the
+policy ONLY through the `ORK_I8_LIVE` / `ORK_INT_DT` / `ORK_KW_DT` predicates.** So a row is keyed by
+`(target, caller-scope)`, not by an enumerated `from` — collapsing the matrix to **one row per
+historical site**. Modes: `{ COLD(-1), F16(0), I8(1), I4(2), I8_CHAIN(3), I4_CHAIN(4), I4_STREAM(5) }`,
+plus a transient `SDP` (activation/ewmul, no stored marker).
+
+A profile row is `{ kwp, rst, wtg, wc, stg, sc, setdt }`:
+- **`kwp`** — keep-warm predicate selector (`KWP_MC`, `KWP_SC`, `KWP_NTI`, `KWP_NTL`, `KWP_F16`, `KWP_NONE`).
+- **`rst`** — reset condition (`RC_NEVER`, `RC_NOTKW`, `RC_I8ENTRY`, `RC_NOTLIVE`, `RC_NOTLIVE_NOTKW`, `RC_ALWAYS`).
+- **`wtg`/`wc`** — warm-clear *target* (`TG_SCALAR` `warmed` / `TG_PERCORE` `mwarm[]` / `TG_BOTH`) and *condition* (`WC_*`).
+- **`stg`/`sc`** — size-clear *target* (`ccsz` / `mccsz[]`) and *condition*.
+- **`setdt`** — whether it writes `c->last_dt`.
+
+`ork_npu_enter` returns **1 iff a real transition fired** (0 on the `from==to` no-op), so the two sites
+that gate a caller-local warmup flag off the transition (`XP_I4_INCR`'s `warm`, `XP_I4_STREAM`'s
+`cold`) stay byte-identical. Each `case` in the function is a literal transcription of the predicate
+the original site used — so behavior is byte-identical **by construction**, across all knob settings,
+not merely at default.
+
+### The 12 profiles (16 sites consolidated)
+
+| profile | sites replaced | target | notable policy |
+|---|---|---|---|
+| `XP_MC_MM` | `run_multicore` | F16/I8 | reset only entering I8 from non-int8-live; keep-warm MC (nothrash∨f16) |
+| `XP_SC_MM` | `run` single-core | F16/I8 | as above, f16-keep-warm only, scalar scope |
+| `XP_CHAIN_NT` | `run_chain_i8_impl`, `ork_npu_chain_progs` | I8_CHAIN(3) | nothrash-only keep-warm (see drift #2) |
+| `XP_STREAM_I8` | `run_stream_i8` | I8_CHAIN(3) | reset `!I8_LIVE && !kw`, clears both warm scopes |
+| `XP_STREAM_I8B` | stream int8 variant | I8_CHAIN(3) | reset `!kw` (see drift #3) |
+| `XP_STREAM_F16` | stream f16 (×2) | F16 | reset `!kw` (stream fp16 DOES reset on entry) |
+| `XP_I4_MC` | `run_i4_mc`, `run_i4_grouped` | I4 | mccsz cleared on `!nothrash` |
+| `XP_I4_MWARM` | `run_i4_incr_mc`, `run_i4_bchain`, `run_i4_cbatch` | I4 | mwarm-only, no size clear |
+| `XP_I4_INCR` | `ork_mm_run_i4_incr` | I4 | no c-> clears (caller-local `warm`) |
+| `XP_I4CHAIN` | `ork_mm_run_chain_i4` | I4_CHAIN(4) | unconditional reset + warmed + ccsz |
+| `XP_I4_STREAM` | stream i4 | I4_STREAM(5) | unconditional reset + both warm scopes |
+| `XP_SDP` | *(defined, not wired — Phase 2)* | transient | unconditional reset, `setdt=0` |
+
+## Validation (byte-identical gate)
+
+A refactor that touches every matmul/activation path must not perturb a single output. Gate:
+`make test` on the board — exercises fp16 (`test_matmul`/`layer`/`decode`/`model`), int8, int4
+(`i4`/`test_chain_i4`/`perplexity_i4`), stream (`test_stream_interleave`), int8↔fp16 SSM
+(`test_ssd_chunk_npu`), the SDP ops (`test_ewmul_{i8,f16,i16}`/`test_silu`/`test_gelu`/`test_add`), and
+`test_mode_transition`. Run once per keep-warm knob (default, `ORK_SSM_KEEPWARM=0`,
+`ORK_MIXED_NOTHRASH=1`). Cross-check with `make mode_probe` (transition matrix unchanged) and
+`ORK_DEBUG_RESET=1` (ACT_RESET count/sites unchanged — the "28→1" keep-warm behavior intact).
+
+> _Result: (filled in on landing — see the commit message / roadmap progress log.)_
+
+## Phase-2 catalogue (drifted / specially-motivated sites, left for 1-by-1 evaluation)
+
+The premise: a transition that doesn't map cleanly is *probably* a bug — the whole motivation for the
+refactor — but some drift is intentional, so each is decided individually (a one-row `XSPEC` edit,
+re-validated). **Do not flip blind.**
+
+**Guiding principle — which version is correct?** The tests passed *even with the drifted glue*, so
+correctness cannot arbitrate. Tiebreakers, in order: (1) if candidates are otherwise byte-identical,
+prefer the **best-performing** version (bench it); (2) use the **experiment logs + board-quirks** data
+to discern/hypothesize; (3) when logs **contradict, favor the most recent** entry (later findings are
+more likely accurate); (4) when a contradiction reveals a wiki entry is **wrong, fix or flag it** —
+edit the entry to be correct (or add a dated note), keeping the wiki self-correcting.
+
+1. **SDP / activation ops not wired (the main event).** `XP_SDP` is defined + documented but no op
+   calls it. The ops still do their own entry `ACT_RESET` and **leave `last_dt` untouched** → the
+   fp16-mm→SDP→fp16-mm wedge ([[Exp-2026-07-12-NPU-Mode-Transition-Task-Descriptor]]). They are also
+   mutually inconsistent (`ork_npu_ewmul_i8` does no reset; `ork_npu_ewmul_f16` does). Phase-2 fix:
+   route SDP-op entry resets through `XP_SDP`, flip `XP_SDP.setdt=1`, add `SDP→matmul` reset rows.
+   Keep the `c->task` LUT-descriptor axis SEPARATE — `ACT_RESET` does not fix it (nuance #1).
+2. **Chain profiles ignore `ORK_SSM_KEEPWARM`** (`XP_CHAIN_NT` uses `KWP_NTL`, nothrash-only): a chain
+   after an fp16 op resets where the matmul/stream profiles keep warm.
+3. **`XP_STREAM_I8` vs `XP_STREAM_I8B`** differ only at `ORK_SSM_KEEPWARM=0` — likely one profile.
+4. **Diagnostic forced-fp16 resets** (`ork_ssd_fused`, `ork_ssd_probe_rawmm/fusedmm_f16`):
+   unconditional, no guard → a `setdt` profile's `from==to` early-return would drop the forced reset;
+   not cleanly replaceable. Board-only diagnostics.
+5. **Conditional prime resets** (`ORK_I16_RESET`; fused-SiLU LUT `!ORK_I8_LIVE || ORK_PROBE_RESET`) —
+   env/warm-conditional, leave `last_dt`; model as a conditional SDP variant.
+6. **int4 clear-gating asymmetries** across `XP_I4_MC` / `XP_I4_MWARM` / `XP_I4_INCR` — reconcile.
+
+## How to modify / add a transition
+See **AGENTS.md §"Mode-transition layer"** and `MODE_TRANSITION_LAYER_WIP.md` (repo root). Changing a
+policy = editing one `XSPEC[]` row; adding an op/dtype = a new `XP_*` row + one `ork_npu_enter` call.
