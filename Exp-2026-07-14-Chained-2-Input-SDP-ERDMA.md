@@ -56,3 +56,11 @@ feeds int8-matmul -> int16 G -> the fp16-configured SDP; PROC_PRECISION=2(fp16) 
 chained DMA. Consistent with 1-input int16 silu chaining fine but the fp16 2-input SDP on int16 data hanging.
 NEXT: match the all-fp16 path — matmul must output fp16 (DATA_FORMAT OUT_PRECISION=2), like the vendor conv,
 so the fp16 SDP reads fp16. (Needs a fp16-output matmul stage; the fp16 stream currently outputs fp32.)
+
+## RESOLVED — the chained 2-input SDP hang is FIXED (dtype-path match)
+Confirmed on-silicon: matmul(**fp16-out**, `set_f16_out`) → fp16 per-channel SDP chains with **rc=0, NO hang**
+(was `errno=110`). The deepest M4 blocker is solved — a 2-input SDP (ERDMA) DOES run as a chained non-first
+task once the precision path matches (SDP is `PROC_PRECISION=2` fp16; feeding it non-fp16 bytes stalled the
+chained DMA). Remaining for correct values: use a **fp16-IN** matmul (the int8→fp16 `set_f16_out` test path
+yields G=0 — its wedge-prone CVT). The real attention A·V is fp16-in, so that's the natural closing path +
+a matmul-out-vs-SDP-in layout (EWCUBEH) check. Chain-walk = CLOSED; value path = mechanical.
