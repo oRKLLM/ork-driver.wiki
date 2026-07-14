@@ -123,8 +123,14 @@ edit the entry to be correct (or add a dated note), keeping the wiki self-correc
    **~105µs/transition** for zero correctness gain (SDP→int8-matmul: `none` ≈0.3ms vs `invalidate`/
    `reset` ≈105–107ms). Flipping `XP_SDP.setdt=1` would re-introduce the exact churn `ORK_SSM_KEEPWARM`
    eliminates — so **don't** (guiding principle #1). SDP ops correctly leave `last_dt` untouched;
-   `XP_SDP` stays reserved/unused. The `ewmul_i8`(no reset)/`ewmul_f16`(reset) difference is op-local
-   self-correctness, not a precision transition — deferred.
+   `XP_SDP` stays reserved/unused. **Follow-up win (2026-07-14): removed the element-wise SDP entry
+   reset.** The `ewmul_i8`(no reset)/`ewmul_f16`(reset) asymmetry *was* investigated (`ORK_SDP_NORESET`
+   gate): the fp16/int16 element-wise ops (`ewmul_f16/i16`, `add_f16/i16`) each did an unconditional
+   ~107 ms `ACT_RESET` their int8 twins already skipped. Removed it — coherent (`test_ewmul_f16/i16`,
+   `test_add` pass), wedge-free after a matmul (`mode_probe` SAFE), full `make test` green incl. in-graph
+   SSM. Measured: `test_ewmul_f16` 3436→53 ms, `ewmul_i16` 4292→44 ms, `add` 1419→50 ms — a real win on
+   the SwiGLU-ewmul / residual-add / SSM-elementwise critical path. Default on; `ORK_SDP_NORESET=0`
+   restores. (`act_lut` silu/gelu/exp/rsqrt already reset only conditionally.)
 
    | SDP op → | MM_F16 (none/inval/reset ms) | MM_I8 (none/inval/reset ms) |
    |---|---|---|
@@ -143,13 +149,40 @@ edit the entry to be correct (or add a dated note), keeping the wiki self-correc
    `KWP_MC`+`RC_NOTLIVE_NOTKW`; re-run: chain(hw) reset-cost **→ −1.1 µs**, all coherent, `make test` green.
 3. **`XP_STREAM_I8`/`I8B` unified — FIXED 2026-07-14.** Gratuitous (non-default-knob) drift; converged to
    the same policy, collapsed to one profile (`XP_STREAM_I8`), `XP_STREAM_I8B` removed.
-4. **Diagnostic forced-fp16 resets** (`ork_ssd_fused`, `ork_ssd_probe_rawmm/fusedmm_f16`):
-   unconditional, no guard → a `setdt` profile's `from==to` early-return would drop the forced reset;
-   not cleanly replaceable. Board-only diagnostics.
+4. **Diagnostic forced-fp16 resets** (`ork_ssd_fused`, `ork_ssd_probe_rawmm/fusedmm_f16`) — ASSESSED:
+   intentional unconditional reinit in board-only diagnostics, not a precision *transition*; left as-is.
 5. **Conditional prime resets** (`ORK_I16_RESET`; fused-SiLU LUT `!ORK_I8_LIVE || ORK_PROBE_RESET`) —
-   env/warm-conditional, leave `last_dt`; model as a conditional SDP variant.
-6. **int4 clear-gating asymmetries** across `XP_I4_MC` / `XP_I4_MWARM` / `XP_I4_INCR` — reconcile.
+   ASSESSED: correct as-is; env/warm-conditional and correctly leave `last_dt` (consistent with the SDP
+   finding above). Not drift.
+6. **int4 clear-gating — RESOLVED: mechanism-legit, not a bug.** Built `tools/i4_xition_probe.c`
+   (manufactures `{fp16,int8,int4-live}→int4` across a wide K/N/M sweep). **All four int4 mechanisms —
+   `run_i4`(XP_I4_MC), `run_i4_incr`(XP_I4_INCR), `run_chain_i4`(XP_I4CHAIN), `run_stream_i4`(XP_I4_STREAM)
+   — are 36/36 coherent** across every predecessor/shape. `XP_I4_MC` clears `mccsz` to resize its
+   *persistent* per-core output on an int4 entry; the batch/incr paths size buffers per call — a legitimate
+   buffer-lifecycle difference, not gratuitous drift ⇒ no convergence. (Aside: an earlier probe variant
+   showed a *repeated back-to-back* `ork_mm_run_chain_i4` miscompute — a possible re-warm gap on
+   consecutive chain_i4 calls, distinct from the transition question; flagged for the experimental int4-chain.)
+
+## Test-suite + build + CI (2026-07-14)
+Infrastructure that landed alongside the transition work:
+- **Static golden-checksum tests.** Inputs are fixed-seed deterministic ⇒ the NPU output is a constant, so
+  the reference-bound tests assert an fnv64 checksum of the NPU output vs an embedded golden instead of
+  recomputing the O(M·N·K) CPU reference each run; the reference is kept for regen/diagnosis
+  (`ORK_REGEN=1` / `ORK_FULL_REF=1`). `test_matmul` 195→5 s, `quant` 39.8→1 s, `test_sn3` 7→1 s,
+  `model 12` 3.1→0.4 s; full `make test` ~10-11 min → **~33 s**.
+- **Manufactured-transition probes.** `chain_xition_probe` (sw/hw chain) and `i4_xition_probe` (int4) —
+  exercise the transition paths that are dormant in a real pipeline; `chain_xition_probe` is in `make test`.
+- **Build.** CORE (`npu.c` ~9.7k lines) is compiled **once** into shared `-fPIC` objects (was recompiled
+  ~30× inline), and `CC` is wrapped with **ccache** — full build ~5 min → **~20 s**, incremental npu.c-edit
+  rebuild **~9 s**.
+- **CI board-validation gate.** ork-driver's tests need the NPU (CI runners lack it). `make test` on the SBC
+  writes `tests/sbc_attest.txt` = sha256 of the NPU-output-determining `.c` sources + golden-bearing tests;
+  CI `make check-attest` (no NPU — sha256 + grep) fails if the tree hash differs, catching a commit not
+  board-validated before push. `version-bump.yml` runs it **before** the bump (attestation precedes the
+  version bump); `.github/workflows/sbc-attest.yml` gates pushes/PRs. Details: AGENTS.md §"Mode-transition
+  layer" + §3.
 
 ## How to modify / add a transition
-See **AGENTS.md §"Mode-transition layer"** and `MODE_TRANSITION_LAYER_WIP.md` (repo root). Changing a
-policy = editing one `XSPEC[]` row; adding an op/dtype = a new `XP_*` row + one `ork_npu_enter` call.
+See **AGENTS.md §"Mode-transition layer"**. Changing a policy = editing one `XSPEC[]` row; adding an
+op/dtype = a new `XP_*` row + one `ork_npu_enter(c, marker, XP_*, chain)` call. Validate on the board
+(`make test`), then commit the refreshed `tests/sbc_attest.txt` so CI passes.
