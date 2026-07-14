@@ -135,9 +135,14 @@ edit the entry to be correct (or add a dated note), keeping the wiki self-correc
    | ADD_F16 | 0.2 / 0.3 / 0.3 | **0.5** / 107 / 107 |
 
    All SAFE; `none` (keep-warm) is fastest everywhere — bold = the chosen (current) behavior.
-2. **Chain profiles ignore `ORK_SSM_KEEPWARM`** (`XP_CHAIN_NT` uses `KWP_NTL`, nothrash-only): a chain
-   after an fp16 op resets where the matmul/stream profiles keep warm.
-3. **`XP_STREAM_I8` vs `XP_STREAM_I8B`** differ only at `ORK_SSM_KEEPWARM=0` — likely one profile.
+2. **Chain profiles honor `ORK_SSM_KEEPWARM` — FIXED 2026-07-14 (★ ~105 ms/transition win).**
+   `XP_CHAIN_NT` (`KWP_NTL`+`RC_NOTLIVE`) ate a full ACT_RESET when a chain followed an fp16 op, where
+   the stream profiles kept warm. Since the path is dormant in a dense pipeline, a manufactured
+   fp16→int8-chain sweep (`chain_xition_probe`, wide K/N/M) measured it: **chain(hw) reset-cost ~53,538 µs
+   avg (individual 104–107 ms) vs stream(sw) ~0, both coherent** → the reset was pure drift. Converged to
+   `KWP_MC`+`RC_NOTLIVE_NOTKW`; re-run: chain(hw) reset-cost **→ −1.1 µs**, all coherent, `make test` green.
+3. **`XP_STREAM_I8`/`I8B` unified — FIXED 2026-07-14.** Gratuitous (non-default-knob) drift; converged to
+   the same policy, collapsed to one profile (`XP_STREAM_I8`), `XP_STREAM_I8B` removed.
 4. **Diagnostic forced-fp16 resets** (`ork_ssd_fused`, `ork_ssd_probe_rawmm/fusedmm_f16`):
    unconditional, no guard → a `setdt` profile's `from==to` early-return would drop the forced reset;
    not cleanly replaceable. Board-only diagnostics.
