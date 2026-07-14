@@ -64,3 +64,23 @@ task once the precision path matches (SDP is `PROC_PRECISION=2` fp16; feeding it
 chained DMA). Remaining for correct values: use a **fp16-IN** matmul (the int8→fp16 `set_f16_out` test path
 yields G=0 — its wedge-prone CVT). The real attention A·V is fp16-in, so that's the natural closing path +
 a matmul-out-vs-SDP-in layout (EWCUBEH) check. Chain-walk = CLOSED; value path = mechanical.
+
+## fp16-IN value close — fp16 matmul has NO 2-byte DPU writeout (HW datapath wall)
+With the hang fixed, closing the CORRECT-value path needs the matmul to emit fp16 (int8→fp16 = zeros).
+Decoded the vendor conv **task[0]** fp16 output stage (conv_mul_full.dump → decode_rocket.py) and found the
+one thing `set_f16_out` was missing: **0x4084 DPU_OUT_CVT_SCALE = 0x00010001 (FP32TOFP16_EN, bit16)** — the
+enable for the fp32→fp16 writeout conversion (`set_f16_out` wrote 0x1, no enable). synth's fp16 matmul
+template already matches the vendor on CNA fp16 (0x100c=0x20000120), CVT bypass (0x104c=0xb), 0x400c
+OUTPUT_MODE=2, 0x40c0 — so the true delta to fp16-out is just OUT_PRECISION + FP32TOFP16_EN.
+
+**But all three fp16-out configs HANG the fp16 matmul standalone** (`task_number=1`, errno=110): the full
+vendor output stage, a no-geometry variant, and the 2-register minimal delta — while the SAME matmul with
+fp32-out runs fine. int8-in + FP32TOFP16_EN still yields zeros (int32 accumulator, no int32→fp16 CVT).
+
+=> **The fp16 matmul datapath (enable=0xd) has no working 2-byte fp16 DPU writeout.** The vendor emits fp16
+ONLY from the CONV datapath (enable=0x1d). This is the same class of limit as *int8→fp16 fused is not a
+datapath*: on-chip fp16 OUTPUT is constrained to the conv/fused path. The single-submit fp16 A·V-normalize
+bridge therefore needs either the conv front-end reproduced for a matmul-equivalent, or a chained SDP that
+reads **fp32** G. The separate-submit attention normalize is already coherent and the chain is
+throughput-neutral, so this is an architectural nicety, not a perf lever. Harness preserved on
+`feat/attn-primitives` (ork_npu_chain_mm_perchan_f16, ork_npu_probe_f16_mm_f16out, set_f16_out_fp16in).
