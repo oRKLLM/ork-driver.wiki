@@ -300,6 +300,22 @@ Prompted by the [[#tier-10|chunked-import fix]] (per-tile `bimport` O(tiles) →
 
 ---
 
+## <a name="mode-transition-layer"></a>Mode-transition layer — centralize the scattered per-op reset ⬜ (proposed 2026-07-13)
+
+**Problem.** The NPU precision-mode transition policy (`if(dt!=c->last_dt){ … ACT_RESET / warmed=0 / mccsz=0 / last_dt=dt }`) is **copy-pasted inline into ~10 run entrypoints** in `src/npu.c`, each subtly different and drifted: multi-core `run` (~3573), single-core `run` (~4188), `run_stream_i8` (~7807), `run_stream_f16` (~7868), `run_i4` (~3977/4138), and the specialized `ewmul`/`out8`/`silu`/fused-chain int8 entries (~4366/4478/4753/4795), plus the fp16 single-core entry (~4588). There is **no single owner** of "what does moving from mode X to mode Y require." This is why the [int8↔fp16 keep-warm fix](#ssm-keepwarm) had to be hand-patched into 5 separate sites and why finding them all is error-prone.
+
+**Design.** A single `ork_npu_enter(c, target_dt)` (the transition layer) that every run path calls first, driven by an **exhaustive (from_dt → to_dt) policy table** — the one place that decides, per permutation, whether to `ACT_RESET`, re-warm (`mwarm/warmed=0`), realloc per-core buffers (`mccsz/ccsz=0`), or keep-warm (no-op). Each run path's inline reset collapses to one call; a new op/dtype becomes one table row instead of N copies. Keep-warm (int8↔int8/int4/fp16/int16) is then **one cell**, not a scatter of `ork_f16warm()`/`ork_nothrash()` conditionals.
+
+**Two nuances the layer MUST respect (else it wedges):**
+1. **Precision-mode ≠ descriptor state.** The LUT-activation `c->task` poisoning (the `exp/silu → single-core matmul` wedge, [Exp-2026-07-12](Exp-2026-07-12-NPU-Mode-Transition-Task-Descriptor)) is a **separate axis** from dtype — `ACT_RESET` does not fix it (proven). The transition layer owns the *precision-mode* reset; the `c->task` save/restore stays an op responsibility (or becomes a distinct second concern in the layer). Do **not** conflate them.
+2. **Per-core state** (`mwarm[i]`, per-core buffer sizes, `dom_active`) is part of the transition, not just the global `last_dt`.
+
+**De-risk (mandatory).** This touches **every** matmul/activation path, so a bug miscomputes/wedges *everything*, not one gated experiment. Land as a **behavior-preserving refactor first**: `ork_npu_enter` reproduces each path's *exact current* reset so a full board `make test` (all dtypes, all examples) passes byte-identical. Only *then* is a policy change (e.g. promoting keep-warm to default) a one-line table edit validated by re-running `make test` + the relevant bench.
+
+**Current interim state (scattered, works).** The int8↔fp16 keep-warm is applied at 5 sites (`ORK_KW_DT` = `ORK_I8_LIVE || DT_F16`): multi-core `run`, `run_stream_i8`, `run_stream_f16`, single-core `run`, fp16 single-core. Validated: SSM prefill 20.7→103.5 tok/s (5×), soft-resets 28→1, coherent. **★ Now DEFAULT ON** (ork-driver `main` @ `6ecb168`; `ORK_SSM_KEEPWARM=0` to disable) — a general win for any fp16 op interleaved with int8 matmuls. The refactor **replaces** this scatter with the table; the `ORK_MIXED_NOTHRASH` (int↔int) keep-warm folds in as another set of cells. Pick this up when a second fp16/int16-interleave consumer lands (on-NPU softmax/attention, the chain-assembler), which is when the scatter cost bites again. See [[Exp 2026-07-13 Linear-Attention Scans on NPU|Exp-2026-07-13-Linear-Attention-Scans-on-NPU]] (SSM scan wins ~2× at Q8 2.7B → size-gated default-on; GDN built+coherent but not-a-win).
+
+---
+
 ## Progress log
 
 _(entries added as steps complete, newest first; each links to its experiment writeup)_
