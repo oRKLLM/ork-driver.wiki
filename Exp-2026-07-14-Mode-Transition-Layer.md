@@ -86,12 +86,28 @@ to discern/hypothesize; (3) when logs **contradict, favor the most recent** entr
 more likely accurate); (4) when a contradiction reveals a wiki entry is **wrong, fix or flag it** —
 edit the entry to be correct (or add a dated note), keeping the wiki self-correcting.
 
-1. **SDP / activation ops not wired (the main event).** `XP_SDP` is defined + documented but no op
-   calls it. The ops still do their own entry `ACT_RESET` and **leave `last_dt` untouched** → the
-   fp16-mm→SDP→fp16-mm wedge ([[Exp-2026-07-12-NPU-Mode-Transition-Task-Descriptor]]). They are also
-   mutually inconsistent (`ork_npu_ewmul_i8` does no reset; `ork_npu_ewmul_f16` does). Phase-2 fix:
-   route SDP-op entry resets through `XP_SDP`, flip `XP_SDP.setdt=1`, add `SDP→matmul` reset rows.
-   Keep the `c->task` LUT-descriptor axis SEPARATE — `ACT_RESET` does not fix it (nuance #1).
+1. **SDP / activation ops — RESOLVED 2026-07-14: NOT a bug; do NOT wire `XP_SDP`.** *(Correcting this
+   page's own earlier framing, per the self-correcting-wiki principle.)* The claim that SDP leaving
+   `last_dt` untouched causes the fp16-mm→SDP→fp16-mm wedge was **wrong**. The wedge was the **`c->task`
+   LUT-descriptor poisoning** — a *separate* axis (nuance #1) — already fixed in **98c00b1**;
+   [[Exp-2026-07-12-NPU-Mode-Transition-Task-Descriptor]] states plainly "the wedge has nothing to do
+   with `last_dt`," and `test_mode_transition` (its regression) passes. Board **`mode_probe`
+   (2026-07-14)** confirms every SDP→matmul pair is **SAFE with no reset**, and that forcing one costs
+   **~105µs/transition** for zero correctness gain (SDP→int8-matmul: `none` ≈0.3ms vs `invalidate`/
+   `reset` ≈105–107ms). Flipping `XP_SDP.setdt=1` would re-introduce the exact churn `ORK_SSM_KEEPWARM`
+   eliminates — so **don't** (guiding principle #1). SDP ops correctly leave `last_dt` untouched;
+   `XP_SDP` stays reserved/unused. The `ewmul_i8`(no reset)/`ewmul_f16`(reset) difference is op-local
+   self-correctness, not a precision transition — deferred.
+
+   | SDP op → | MM_F16 (none/inval/reset ms) | MM_I8 (none/inval/reset ms) |
+   |---|---|---|
+   | EXP_I16 | 0.2 / 0.3 / 0.3 — all ok | **0.3** / 105 / 107 — all ok |
+   | SILU_I16 | 0.2 / 0.3 / 0.3 | **0.4** / 105 / 107 |
+   | EWMUL_I16 | 0.2 / 0.3 / 0.3 | **0.5** / 107 / 107 |
+   | EWMUL_F16 | 0.2 / 0.3 / 0.3 | **0.4** / 107 / 107 |
+   | ADD_F16 | 0.2 / 0.3 / 0.3 | **0.5** / 107 / 107 |
+
+   All SAFE; `none` (keep-warm) is fastest everywhere — bold = the chosen (current) behavior.
 2. **Chain profiles ignore `ORK_SSM_KEEPWARM`** (`XP_CHAIN_NT` uses `KWP_NTL`, nothrash-only): a chain
    after an fp16 op resets where the matmul/stream profiles keep warm.
 3. **`XP_STREAM_I8` vs `XP_STREAM_I8B`** differ only at `ORK_SSM_KEEPWARM=0` — likely one profile.
