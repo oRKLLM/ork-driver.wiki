@@ -43,3 +43,16 @@ exp, Σ, and the full transposed softmax coherent end-to-end). The single-submit
 matmul→2-input-SDP handoff above — a bounded, board-safe RE (capture+decode the conv task0), not a new
 capability. Board-hang caution: each chain miss = a ~60s timeout+soft-reset; use `ORK_EW_TIMEOUT=1500`, never
 brute-force.
+
+## Update — decoded the rocket-mapped registers (tools/re/decode_rocket.py)
+Cross-referenced both vendor tasks against rocket_registers.h (decode_rocket.py names each reg + fields):
+- **conv task[0]** (working handoff): 0x4010 DATA_FORMAT=0x48000002 (PROC/IN/OUT_PRECISION=2=**fp16**),
+  0x4020 DST_BASE=0xfffef000 (writes fp16 to mem), 0x4040 BS_CFG=0x20150 (BS-ALU active ALGO=2), 0x4070
+  EW_CFG=0x383 (EW bypassed), 0x400c FEATURE_MODE=0x1e4, 0x5044 RDMA_FEATURE MRDMA_DISABLE=1.
+- **mul task[1]** (2-input SDP): DATA_FORMAT fp16, 0x4070 EW_CFG=0x108003c4 (EW_OP_TYPE=1 mul, EW_OP_SRC=1,
+  EW_DATA_MODE=1, EDATA_SIZE=2), 0x5034 ERDMA=0x40000008, 0x4040/0x4060 BS/BN bypassed (0x53), FEATURE_MODE=0x1e5.
+=> **Hang cause hypothesis: DTYPE-PATH MISMATCH.** Vendor chain is ALL-fp16 (fp16 conv-out -> fp16 SDP). Ours
+feeds int8-matmul -> int16 G -> the fp16-configured SDP; PROC_PRECISION=2(fp16) reading int16 bytes stalls the
+chained DMA. Consistent with 1-input int16 silu chaining fine but the fp16 2-input SDP on int16 data hanging.
+NEXT: match the all-fp16 path — matmul must output fp16 (DATA_FORMAT OUT_PRECISION=2), like the vendor conv,
+so the fp16 SDP reads fp16. (Needs a fp16-output matmul stage; the fp16 stream currently outputs fp32.)
