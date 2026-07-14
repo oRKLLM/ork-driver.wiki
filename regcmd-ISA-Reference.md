@@ -317,3 +317,48 @@ route through the CONV engine (0201+0801+1001) + PPU/CDMA on RK3588, NOT a dedic
 data-reformat), **block 0x0401 (k=2) is never emitted** — the RK3588 rknn compiler does not use that
 engine. Confirmed engine set on RK3588: **0101 PC · 0201 CNA · 0801 DPU · 1001 PPU/SDP · 2001 CDMA ·
 0x4001 PDP · 0x8001 pool-out**. Capture campaign (matmul-API + single-op .rknn surfaces) is complete.
+
+## SDP element-wise + DPU output-stage registers (2026-07-14, rocket_registers.h + on-silicon)
+
+Named from the mainline `accel/rocket` `rocket_registers.h` (RK3588 offsets — NOT vanilla NVDLA; e.g. the
+SDP_RDMA block is `0x50xx`: `0x5018`=SRC_BASE, `0x501c`=BRDMA_CFG, `0x5020`=BS_BASE, `0x5034`=ERDMA_CFG,
+`0x5038`=EW_BASE) and validated on-board (probes + a captured Conv→Mul fusion). Concepts from NVDLA.
+
+### `0x4070` DPU_EW_CFG — element-wise op
+| field | bits | meaning |
+|---|---|---|
+| `EW_ALU_ALGO` | [19:16] | ALU function: **MAX=0, MIN=1, SUM=2, EQL=3** (NVDLA `map_alu_op` order; SUM=2 confirmed vs our ADD template). MAX/MIN validated on-silicon (`sdp_max_fuzz`). |
+| `EW_OP_TYPE` | | ALU(add/max/min) vs MUL unit — mul op sets it |
+| `EW_OP_SRC` | | 2nd operand from register-immediate vs **memory** (ERDMA) |
+| `EW_DATA_MODE` | | (with ERDMA_CFG) per-element vs per-channel |
+| `EW_*_BYPASS`, `EW_LUT_BYPASS`, `EW_OP_CVT_BYPASS` | | stage bypasses |
+
+An **EW-max/min** = ADD-routing (ALU active) + `EW_ALU_ALGO`; a **per-channel scale/EW-mul** = the MUL unit +
+the 2nd operand via ERDMA.
+
+### `0x5034` DPU_RDMA_RDMA_ERDMA_CFG — 2nd-operand (EW) read
+| field | bits | meaning |
+|---|---|---|
+| `ERDMA_DATA_MODE` | [31:30] | **per-element = 1** (full `[M][N]` 2nd tensor) · **per-channel = 0** (broadcast a length-N vector across rows) |
+| `ERDMA_DATA_SIZE` | [3:2] | 1 = ONE_BYTE (int8), 2 = TWO_BYTE (fp16/int16) |
+| `ERDMA_DISABLE` | [0] | 1 = disabled (1-input SDP) |
+So per-channel int8 = `0x0000000c` (mode0+size1... `0x08` w/ our fill), fp16/int16 per-channel = `0x00000008`,
+per-element fp16 = `0x40000008`. **The per-channel `b` vector is laid CONTIGUOUS `[N]`, NOT surface-strided.**
+
+### `0x4040` DPU_BS_CFG / `0x4060` DPU_BN_CFG — bias/scale & batch-norm stages
+Bypass bits: `BYPASS`[0], `ALU_BYPASS`[1], `MUL_BYPASS`[4], `RELU_BYPASS`[6]; `ALU_ALGO`[19:16], `ALU_SRC`[8].
+**Fully bypassed = `0x53`.** `0x4048` BS_MUL_CFG has `BS_MUL_SRC`[0] (reg vs mem). RK3588's `0x501c` BRDMA_CFG
+is SIMPLIFIED (only `BRDMA_DATA_USE`[4:1]; no NVDLA PER_KERNEL) — so a **per-channel broadcast rides the EW/ERDMA
+operand, not the BS stage.**
+
+### DPU output stages (`0x4010` DATA_FORMAT precision + geometry) — `set_{i8,i16,f16}_out`
+`0x4010`: `OUT_PRECISION`[31:29] | `IN_PRECISION`[28:26] | `PROC_PRECISION`[2:0], enum int8=0/int16=1/fp16=2.
+int8→i32=`0x80000000`, int8→i8=`0`, int8→i16=`0` (+geom), **int8→fp16=`0x40000000`**, fp16→fp16=`0x48000002`,
+fp16→fp32=`0xa8000002`. Element size `0x40c0` (int8 0x20 / 2-byte 0x40), row stride `0x4050`.
+
+### Chained 2-input SDP (single-submit fused matmul→EW) — the DTYPE-PATH rule
+A 2-input SDP (ERDMA active) runs as a chained non-first task ONLY when the **precision path matches end-to-end**:
+the vendor conv→mul fusion is **all-fp16** (fp16 matmul-out → fp16 SDP). Feeding a fp16-configured SDP with
+int16/other bytes STALLS the chained DMA (`errno=110`). Fix: emit the matmul output in the SDP's precision
+(`set_f16_out` for a fp16 SDP). 1-input SDPs (silu, ERDMA off) chain regardless. ping-pong OFF for any SDP task.
+See `Exp-2026-07-14-Chained-2-Input-SDP-ERDMA`.
