@@ -73,6 +73,30 @@ A refactor that touches every matmul/activation path must not perturb a single o
 
 > _Result: (filled in on landing — see the commit message / roadmap progress log.)_
 
+## Phase 2 — chaining mechanism as transition state + real-pipeline findings (2026-07-14)
+
+`ork_npu_enter` now takes a 4th arg `chain` (`enum ork_chain_kind`: `OCK_NONE` per-matmul/batch,
+`OCK_SW` `run_stream_*`, `OCK_HW` `run_chain_i8`, `OCK_FUSED` `run_chain_i8_ffn` static graph), recorded
+as `c->last_chain`. This makes the chaining mechanism explicit transition state so the policy can branch
+on it for the few handoffs where the mechanism genuinely matters — and ignore it (the common case)
+otherwise. Behavior-preserving (records state; no branch yet), `make test` byte-identical.
+
+**Real-pipeline bench via `ork_bench`** (RK3588, governors perf, refactored ork-driver):
+
+| run | prefill tok/s | decode tok/s | XPROF | coherence |
+|---|---|---|---|---|
+| qwen3-1.7b-q8_0 default | 59.99 | 5.89 | `MC_MM` only | ✅ coherent |
+| qwen3-1.7b `ORK_FUSE=1` | 63.01 | 5.87 | `MC_MM` only | ✅ (fusion neutral) |
+| qwen3-1.7b `ORK_FFN_CHAIN=1` | 68.64 | **0 (broke)** | died before `CHAIN_NT` | ✗ `PRIME_FD` domain-alloc |
+
+**The sw/hw/fused chain profiles are dormant in a real dense pipeline** (`ork_dispatch_i8` never fires
+— the ggml graph interleaves rope/norm so the chain-walk never reaches ≥2 consecutive independent int8
+nodes; MoE experts are CPU by default; `ORK_FFN_CHAIN` fails on footprint). They're exercised only by
+`mode_probe`/`test_ssd_chunk_npu` and narrow configs. **The hunch is confirmed for the fused static
+graph**: it chains differently (in-chain SDP/LUT, heavy footprint, fragile) and is distinguished as
+`OCK_FUSED` — not to be blindly converged with the pure-matmul hw chain. Bonus: the refactored driver
+ran the real model coherently end-to-end.
+
 ## Phase-2 catalogue (drifted / specially-motivated sites, left for 1-by-1 evaluation)
 
 The premise: a transition that doesn't map cleanly is *probably* a bug — the whole motivation for the
@@ -80,7 +104,10 @@ refactor — but some drift is intentional, so each is decided individually (a o
 re-validated). **Do not flip blind.**
 
 **Guiding principle — which version is correct?** The tests passed *even with the drifted glue*, so
-correctness cannot arbitrate. Tiebreakers, in order: (1) if candidates are otherwise byte-identical,
+correctness cannot arbitrate. **The drift itself is the bug**: when two paths do the same logical
+transition differently, converge them to one best-performing version even if all are correct (perf +
+single-source-of-truth decide the survivor), whether or not the diverging path is currently exercised —
+after confirming they really are the same transition. Tiebreakers for the survivor, in order: (1) if candidates are otherwise byte-identical,
 prefer the **best-performing** version (bench it); (2) use the **experiment logs + board-quirks** data
 to discern/hypothesize; (3) when logs **contradict, favor the most recent** entry (later findings are
 more likely accurate); (4) when a contradiction reveals a wiki entry is **wrong, fix or flag it** —
