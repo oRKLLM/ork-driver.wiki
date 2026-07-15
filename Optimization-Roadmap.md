@@ -446,6 +446,26 @@ scheduler) and a kernel IRQ-chain flips Amdahl — potential ~2× end-to-end. BU
   the clean form. **If the project pivots to MoE-on-NPU or continuous streaming, the `-sram` source hunt + reflash
   is justified.** Until then: parked.
 
+**★ BEST VARIANT — async data-plane spinlock (spin-not-sleep), recon'd 2026-07-15.** The 50µs isn't the syscall
+(~1-2µs) — it's the **scheduler-wake** when the completion IRQ wakes a thread sleeping in `wait_event`. Kill it by
+BUSY-POLLING instead of sleeping, keeping ALL logic in userspace (no IRQ-path code patch, no live-patch race). Two
+mainline ways — but the STOCK `rknpu` on this board exposes NEITHER:
+- **Non-blocking submit + DRAM-doorbell spin (arch #1):** needs `SUBMIT` to return before completion. It does NOT —
+  `SUBMIT` is blocking (compute measured inside the ioctl), the `e_rknpu_action` enum has **no WAIT/POLL/async**
+  selector, and there's no async job flag. So userspace can't submit-then-spin; the sleep is inside the ioctl.
+- **io_uring SQPOLL (arch #2):** N/A — `rknpu` submit is a custom `DRM_IOCTL`, not a read/write/pollable op;
+  io_uring would need the driver's `->uring_cmd` hook (absent), and the fd isn't epoll-able for NPU completion.
+- **Root cause + the fix:** `# CONFIG_ROCKCHIP_RKNPU_FENCE is not set` — the dma-fence code EXISTS in the driver but
+  is compiled out. **Flipping `CONFIG_ROCKCHIP_RKNPU_FENCE=y`** gives a per-submit fence userspace can busy-poll
+  (spin, not `wait()`) = the exact spin-not-sleep fast-path, by ENABLING a stock feature rather than patching the
+  IRQ path. Cleaner, more mainline, lower-risk than the between-task callback.
+- **Catch (this board):** `rknpu` is built-in (`CONFIG_ROCKCHIP_RKNPU=y`), so even a Kconfig flip is a **full
+  kernel rebuild + reflash** — the "no reflash / stock driver" benefit does NOT hold here; it converts a *risky
+  code* reflash into a *clean config* reflash, same reflash risk, still gated on the `-sram` source hunt.
+- **Verdict: the fence-flip is the preferred form of the whole doorbell idea** (userspace-only logic, spin-not-sleep,
+  minimal kernel delta). If we do the reflash, do THIS, not the IRQ-hook. Still parked behind the source hunt + a
+  workload that's actually dispatch-bound (per the regime analysis above).
+
 ## Progress log
 
 _(entries added as steps complete, newest first; each links to its experiment writeup)_
