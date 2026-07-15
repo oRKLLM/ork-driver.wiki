@@ -503,6 +503,29 @@ Real per-op overhead removed ≈ 40µs (M=1/512) rising to the full submit floor
 overlap dispatch with compute the way a fanned-out one can, so these are the conservative in-order numbers; a
 fragmented micro-op fan-out — MoE routing, DFlash drafting — is where the tiny-C rows dominate the mix.)
 
+**★ CPU-work-in-NPU-shadow overlap is FREE (MEASURED 2026-07-15, `overlap_prof`).** The "zero-time router" —
+run the (CPU-side) MoE routing math in the shadow of an async NPU op — measured at the primitive level:
+a real fp32 GEMV between a `NONBLOCK` submit and the doorbell poll. **`overlap_wall = max(NPU, CPU)`, never the
+sum** (hidden ≈ 100% at every level), and the LPDDR4X bandwidth-contention risk did NOT materialize — even 14ms
+of CPU GEMV left the NPU op's length untouched (matches `bench_monitored`: RAM-BW headroom):
+
+| cpu_reps | NPU solo | CPU solo | overlap wall | sum | hidden |
+|---|---|---|---|---|---|
+| 1 | 2720µs | 221µs | **2720µs** | 2940 | 99.9% |
+| 4 | 2744µs | 881µs | **2744µs** | 3626 | 100% |
+| 16 | 2750µs | 3526µs | **3530µs** | 6276 | 99.8% |
+| 64 | 2743µs | 14108µs | **14112µs** | 16851 | 99.9% |
+
+**Consequence — where the router today runs (confirmed in ggml-ork `supports_op`):** the MoE router is ALREADY on
+CPU (selection = softmax-over-experts + top-k/argsort has no `supports_op` case → always CPU; the gate `MUL_MAT` is
+declined at M=1 decode / `N=n_expert` rarely `%64==0`). So "move routing to CPU" is a no-op — the lever is
+OVERLAP, and it's now proven free. In **serial M=1 decode** the router is on the critical path (its input is the
+attention output → no independent NPU work to hide under). It becomes genuinely $0 only in an **M>1 / speculative**
+graph (DFlash multi-candidate, batched prefill, EAGLE-3 draft+verify) where the NPU always has another stream's
+work in flight — there the CPU computes stream B's routing while the NPU crunches stream A, with zero NPU gap.
+NOTE: ggml's scheduler is synchronous per backend split, so realizing this needs an async cross-stream submit path
+(the NONBLOCK+doorbell primitive), not just the CPU-side router. Probes on `feat/npu-doorbell` (`overlap_prof`).
+
 So it AMPLIFIES the regime split (micro-ops ~6-19×; heavy ~5%) — and it's a bigger win than estimated. Bounds:
 doesn't touch C (compute+requant on the critical path); burns a core spinning; loses to HW-chaining where that
 applies (that already gets ~1µs/task in one submit). **★ Lead worth chasing:** spin-not-sleep removes the ~130µs
