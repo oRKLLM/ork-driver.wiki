@@ -394,3 +394,16 @@ per-row skip for reading an 8-channel tile of a contiguous buffer); `0x504c SURF
 keep-warm), `setdt=0` leaves `last_dt` (SDP is transient, no marker). Byte-identical to the historical inline
 `if(!ork_sdp_noreset()) act(RESET)`; ALL SDP ops now route via `ork_npu_enter(c, c->last_dt, XP_SDP, OCK_NONE)`.
 NEVER set `XP_SDP` to `RC_ALWAYS` — that forces the ~105µs reset `ORK_SSM_KEEPWARM` removes.
+
+### int16/narrow-output MATMUL does NOT self-complete (CNA→DPU requant-WDMA), only int32 does
+The int8-matmul (CNA→DPU, `enable=0xd`) raises the op-done interrupt ONLY when it writes the **native int32
+accumulator** (`0x4010 OUT_PRECISION=int32` = `0x80000000`, `0x4050 SIZE_E=7` = `0x7fc`). Any **requantized
+narrow** output — `set_i16_out` (int16), or int8 — never hits the WDMA terminal count → `errno=110`
+ETIMEDOUT. Bisected: `0x4010` + `0x4050` must be the int32 pair; every `SIZE_E` {0,2,7} × narrow precision
+still hangs (the SDP's self-completing `SIZE_E=0` does NOT rescue the matmul). Confirmed standalone, chained,
+AND via `chain_gatesilu_probe` (the "proven" int16 chain) — on a FRESH BOOT + clean + pre-session source, so
+NOT board-state. The **SDP** (`enable=0x18`, DPU-only) DOES emit int16 fine — a different physical pathway.
+=> the CNA→DPU matmul's requant→WDMA path is the wedged block; **narrow-output matmul is chain-of-int32-only
+in practice**. Consequence: an O(M·N) int16 per-channel-scaled matmul (int16 matmul→int16 SDP) is not viable;
+the O(M·N) route is fp16 matmul (self-completes) + CNA permutation-conv reshape + fp16 SDP. Harness:
+`tools/i16out_probe.c`, `probe_i16_out` env `ORK_MM_I32OUT`/`ORK_MM_R<reg>`. See attention-perchan Exp page.
