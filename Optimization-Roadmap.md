@@ -343,6 +343,53 @@ Prompted by the [[#tier-10|chunked-import fix]] (per-tile `bimport` O(tiles) →
 
 ---
 
+## <a name="tier-11"></a>Tier 11 — NPU Doorbell / Persistent-Kernel "Zero-Overhead Graph Cut" 🎨 (FOR THE CRAFT — explicitly NOT an efficiency lever)
+
+**Why it's here:** we're going to build this because it's *cool*, not because it's fast. The profiling below shows it
+is **not** an efficiency win; it's on the roadmap as a deliberate research/craft moonshot — a userspace-driven
+persistent-kernel execution engine on top of a static DMA accelerator. Track it as such; do not gate any perf
+milestone on it.
+
+**The idea (GPU persistent-kernel / doorbell, ported to the NPU).** To do the CPU-only int32→narrow requant
+*mid-chain* (the NPU can't recombine the int16-lane split — see [ISA Reference](regcmd-ISA-Reference)) without a
+kernel round-trip per hop, keep the NPU in ONE continuous hardware chain that never returns to the driver:
+1. **Infinite treadmill** — after the matmul dumps its int32 accumulator to DRAM, the chain enters a spin of dummy
+   `1×1` conv-of-zeroes ops that loops until told otherwise.
+2. **Doorbell** — just before the spin, the NPU does a 1-byte DMA write to a fixed uncached on-die SRAM address
+   (the ~956 KB pool we enabled).
+3. **CPU spinlock** — a pinned user-space thread spins on that SRAM byte; when it flips, it reads the int32 buffer
+   from DRAM and runs the NEON requant (no kernel entry).
+4. **Pointer-patch escape** — CPU flushes (`DC CVAC`) then overwrites the dummy loop's `0x0010` next-regcmd pointer
+   to aim at the next real layer.
+5. **Resume** — the NPU follows the patched pointer out of the loop and continues on the clean scaled data.
+
+**Feasibility walls (why this is a moonshot on *this* silicon+driver):**
+- **Wall 1 — fenced/timed submit (soft).** The chain runs inside one `RKNPU_SUBMIT` the kernel fences with a
+  timeout; a job that never raises completion is indistinguishable from a hang → `errno=110` → self-healing reset.
+  A fast doorbell→patch can fit a generous timeout window, but you live inside the watchdog.
+- **Wall 2 — live descriptor re-read + DMA coherency (hard).** The escape needs the NPU to re-read `0x0010` from
+  memory every loop iteration AND see the CPU's patched value coherently mid-spin. NPU descriptor fetch is almost
+  certainly prefetched, and this is the exact CPU-write→DRAM→NPU-read coherency race we keep losing (`ORK_ZC_OUT`
+  concurrency, ping-pong vs LUT commit).
+- **Wall 3 — no free-running mode (hard, likely fatal).** ★ The "infinite treadmill" needs the HW to spin
+  indefinitely, but `task_number` is fixed at submit and the descriptor carries `{task_start, task_number}`. An
+  infinite spin would require `task_number=0xFFFF` (or some special flag) to trip an **undocumented free-running
+  mode** — which contradicts the entire design of a fixed-function DMA pipeline. This is the weakest link.
+
+**The feasible variant (if we ever want the goal for real, not the stunt):** do the same thing *in the driver*. The
+mainline `accel/rocket` model already re-arms the next task on the completion IRQ in kernel space — that IS a
+doorbell. A kernel patch that runs a host callback (the NEON requant) between chained tasks before re-arming gives
+the same continuity with no spin, no coherency race, no watchdog fight. Bounded kernel project, not a userspace hack.
+
+**Profiling verdict (2026-07-15, `mc_prof`): the round-trip does NOT dominate the layers that matter.** Submit floor
+≈ **132 µs/submit** (measured where compute≈0). Round-trip share by shape: `1×512×512` **~91%** (but ~132 µs absolute
+— cheap), `1×4096×11008` **~22%**, `128×2048×2048` **~18%**, `256×4096×4096` **~5%** (weight-DMA/compute dominate the
+heavy layers). Pipeline ceiling ~1.08× (host work ~7 µs vs ~132 µs ioctl) — no big hidden slice. And decode is
+latency/serialization-bound with the NPU **~90% idle**, so eliminating submit latency doesn't touch the real decode
+wall. HW-chaining (`task_number>1`) already amortizes the floor for homogeneous graphs, and the fp16 SDP-path
+sidesteps int32 entirely — so the round-trip is only paid, and only ~5–22%, on the exact heavy int8 layers this
+targets. **Net: a great stunt, a poor optimization.** Status: 🎨 parked as a craft/curiosity build.
+
 ## Progress log
 
 _(entries added as steps complete, newest first; each links to its experiment writeup)_
