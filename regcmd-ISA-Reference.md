@@ -407,3 +407,38 @@ NOT board-state. The **SDP** (`enable=0x18`, DPU-only) DOES emit int16 fine — 
 in practice**. Consequence: an O(M·N) int16 per-channel-scaled matmul (int16 matmul→int16 SDP) is not viable;
 the O(M·N) route is fp16 matmul (self-completes) + CNA permutation-conv reshape + fp16 SDP. Harness:
 `tools/i16out_probe.c`, `probe_i16_out` env `ORK_MM_I32OUT`/`ORK_MM_R<reg>`. See attention-perchan Exp page.
+
+#### Shape-INVARIANT (rules out burst-alignment & FIFO-backpressure) + the SDP "loopback" mirror (2026-07-15)
+Swept the standalone int16-output matmul across `MKN` = {1,32,64}, {8,32,32/256}, {8,512,128}, {16,128,512},
+{32,256,256}: **every** shape stalls (errno=110). This kills two "late-ASIC-optimization" repair theories:
+a **burst-alignment** bug (clean power-of-2 rows — 256/512 B — would then self-complete: they don't) and a
+**FIFO-backpressure/tiling** deadlock (a tiny 1×32×64 tile would then drain and complete: it doesn't). The
+failure is geometry-independent → the requant→WDMA flush for narrow output is *unconditionally* broken (a
+terminal-flush / clock-gating class bug, not fixable by padding or tiling).
+
+**The "loopback" (do the 32→16 requant in a separate SDP pass, not the CNA→DPU output stage) is ALSO dead.**
+The SDP's main feature RDMA (MRDMA) does **not** accept an int32 (4-byte) feature input: it clamps to a 2-byte
+read and fetches **half** the bytes, starving the math engine → the same errno=110. Proven shape-invariant —
+all 8 `0x5044` IN_PRECISION[17:15] enums stall, and it stalls at **M=1** (a single row, so it is NOT an
+inter-row stride bug; the under-fetch is *intra*-row). Architectural root (NVDLA-consistent): the DPU compute
+lanes (EW-mul, requant CVT) operate on int8/int16/fp16; **int32 is accumulator/bias-only and cannot be read
+back from DRAM as a feature.** So the 32→16 downcast is unavailable by BOTH feeders — CNA-internal (output
+CVT fed by the accumulator) and RDMA-external (SDP reading int32 from DRAM). The fp16 dummy-conv reshape
+(fp16 self-completes; fp16 IS a valid feature precision) is the undisputed O(M·N) survivor. Harness:
+`ork_npu_requant_perchan_i32` + `tools/requant_i32_probe.c` (env `ORK_RQ_5044`/`ORK_RQ_DUMP`, argv `M N`);
+`tools/i16out_probe.c` now takes argv `M K N` for the shape sweep.
+
+#### Timing-ratio + drain tests: it's STRUCTURAL, not a clock-gate/drain race (2026-07-15)
+Stressed the compute-vs-drain ratio to test a clock-gating race (`ORK_MM_DUMPOUT` = fail-path frontier dump):
+`M=64,N=128,K=32` (fast compute / heavy drain) and `M=16,N=32,K=8192` (slow burn / tiny drain) — **both
+write ZERO bytes** (`last-nz-elem=-1`), not the *partial* write a mid-drain clock cut would leave. The
+narrow-requant WDMA never commits its **first** burst. Slow-burn `K=8192` didn't rescue it → not a
+preemptive-gate-arming race either. Decisive A/B at `M=64,N=8192,K=32` (a **1 MB** output surface): **int32
+out completes** (rc=0, 2 ms — so the WDMA drains 1 MB fine) while **int16 requant out writes 0 bytes** — the
+*only* difference is the output precision. So draining works; the requantized-narrow path is structurally
+never triggered. All four repair theories (burst-alignment, FIFO-backpressure, drain-time clock cut,
+compute-awake race) are refuted — **int32 is simply the only terminating matmul output format** (a hard
+datapath gap, not a timing bug). NB the two feeders fail *differently*: the matmul CNA→DPU narrow requant
+writes **0%** (never commits), while the SDP int32-input read writes **~50%** (reads/computes half, then the
+FIFO starves) — distinct mechanisms, same dead end. `probe_i16_out` env `ORK_MM_DUMPOUT` (fail-path frontier)
++ `ORK_MM_I32OUT` (int32 control).
