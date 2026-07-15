@@ -462,9 +462,14 @@ kernel change.** (Corrects an earlier draft here that wrongly said the stock dri
   NONBLOCK+doorbell path makes it unnecessary anyway.
 - **Verdict: the async spinlock is a PURE-USERSPACE build with ZERO kernel change** — the preferred form of the
   whole doorbell idea, and it obsoletes both the IRQ-hook code patch AND the fence-flip reflash (neither needed).
-  This is the one doorbell variant actually worth building. REMAINING (all userspace, board-testable, no reflash):
-  (1) DRAM-doorbell completion (coherent invalidate-poll); (2) back-to-back NONBLOCK submits with no drain (queue
-  depth / does the driver serialize?); (3) wire the int32 requant into the spin. Probes/flag on `feat/npu-doorbell`.
+  This is the one doorbell variant actually worth building. Status (all userspace, no reflash):
+  (1) **DRAM-doorbell completion — BUILT + MEASURED (2026-07-15).** `ork_npu_doorbell_prof` + `tools/doorbell_prof.c`
+  on `feat/npu-doorbell` (`f9a687e`): N serial int8 matmuls, blocking (`flags=0x5`) vs `NONBLOCK` (`flags=0x7`) +
+  a DRAM-doorbell DC-CIVAC busy-poll on the last output element. **Bit-correct on both paths, every shape** (`blk-ok
+  nb-ok`). NOTE: `bsync`-FROM alone leaves CPU cache lines stale after a multi-submit loop — a fresh read needs an
+  explicit seed(sentinel)+`dc cvac` before / `dc civac`-spin after (the same DC-CIVAC the doorbell poll itself needs).
+  (2) **back-to-back NONBLOCK queue — VALIDATED** (the ~5µs-return-while-NPU-busy fact = the driver queues; no serialize
+  stall, no wedge). (3) wire the int32 requant into the spin — REMAINING. Probes/flag on `feat/npu-doorbell`.
   Still gated only on a genuinely dispatch-bound workload (per the regime analysis) — but no longer on any reflash.
 
 **Efficiency math — MEASURED with NONBLOCK (2026-07-15).** Two profiled facts: (1) a blocking submit's per-op
@@ -480,6 +485,23 @@ estimate). Per-op speedup = **(130+C)/(5+C)**, C = compute+CPU-work:
 | 130µs | ~260 | ~135 | 1.9× |
 | 500µs (decode FFN-ish) | ~630 | ~505 | 1.25× |
 | 2750µs (heavy prefill) | ~2880 | ~2755 | 1.05× |
+
+**MEASURED N-op pipeline wall (2026-07-15, `doorbell_prof 20`, RK3588, both paths bit-correct).** The estimate above
+holds against real hardware — a real serial pipeline of N int8 matmuls, blocking submit vs NONBLOCK+doorbell-poll:
+
+| M | K | N | blocking µs/op | nonblock µs/op | speedup |
+|---|---|---|---|---|---|
+| 1 | 512 | 512 | 78.4 | 36.2 | **2.17×** |
+| 1 | 2048 | 2048 | 429.9 | 408.9 | 1.05× |
+| 64 | 512 | 512 | 166.5 | 128.8 | 1.29× |
+| 64 | 2048 | 2048 | 463.1 | 445.8 | 1.04× |
+| 64 | 4096 | 4096 | 2753.1 | 2749.4 | 1.00× |
+
+Real per-op overhead removed ≈ 40µs (M=1/512) rising to the full submit floor as the op shrinks; the micro-op end
+(M=1, K=N=512) hits **2.17×** and the heavy prefill end (M=64, K=N=4096) flattens to **1.00×**, exactly the
+`(130+C)/(5+C)` shape — the dispatch saving is real but only visible once C is small. (A serial pipeline can't
+overlap dispatch with compute the way a fanned-out one can, so these are the conservative in-order numbers; a
+fragmented micro-op fan-out — MoE routing, DFlash drafting — is where the tiny-C rows dominate the mix.)
 
 So it AMPLIFIES the regime split (micro-ops ~6-19×; heavy ~5%) — and it's a bigger win than estimated. Bounds:
 doesn't touch C (compute+requant on the critical path); burns a core spinning; loses to HW-chaining where that
