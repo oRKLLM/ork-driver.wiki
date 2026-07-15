@@ -428,6 +428,20 @@ CVT fed by the accumulator) and RDMA-external (SDP reading int32 from DRAM). The
 `ork_npu_requant_perchan_i32` + `tools/requant_i32_probe.c` (env `ORK_RQ_5044`/`ORK_RQ_DUMP`, argv `M N`);
 `tools/i16out_probe.c` now takes argv `M K N` for the shape sweep.
 
+#### ★ OVER-FETCH: the int32-input SDP CAN self-complete (2026-07-15) — but processes int32 as 2 int16 lanes
+The 50% under-fetch (above) is a terminal-counter DISAGREEMENT, not a hard block: the RDMA input dims
+(`0x500c` width / `0x5014` channel) are **decoupled** from the DPU output dims (`0x4058`/`0x405c`), as on NVDLA
+for crop/pad. With the DPU in int32 (consume 4E) and the RDMA stuck 2-byte (fetch 2E), **inflating the RDMA
+element count** — `0x5014 = 2N-1` (double channel) — makes it fetch 4E bytes so both terminal counters hit the
+same cycle: the int32-input SDP **self-completes** (`rc=0`, ~30-80µs; `ORK_RQ_5014=127` at N=64). So int32 CAN
+be read to completion in one pass — fixable in software, contra the earlier "hard datapath gap" read.
+**HOWEVER the DPU processes the int32 as TWO int16 lanes**, not a true 32-bit value: `out[even 2k]=low16(a[k])`,
+`out[odd 2k+1]=high16(a[k])` (each int32 spread across two output channels → `out[n]←a[n/2]`, odd≈0 for
+`a<2^16`). The per-channel EW-mul can't recombine the split halves, so a true int32-VALUE requant still isn't a
+single op — but for **int16-range accumulators** the even-channel (low-half) read is directly usable. Full-range
+int32 requant needs lane recombination (open). Confirms DPU compute lanes are ≤16-bit; over-fetch just makes the
+oversized read *terminate*. Harness: `ork_npu_requant_perchan_i32` env `ORK_RQ_5014`/`ORK_RQ_500C`.
+
 #### Timing-ratio + drain tests: it's STRUCTURAL, not a clock-gate/drain race (2026-07-15)
 Stressed the compute-vs-drain ratio to test a clock-gating race (`ORK_MM_DUMPOUT` = fail-path frontier dump):
 `M=64,N=128,K=32` (fast compute / heavy drain) and `M=16,N=32,K=8192` (slow burn / tiny drain) — **both
