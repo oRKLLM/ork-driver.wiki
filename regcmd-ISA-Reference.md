@@ -438,9 +438,17 @@ be read to completion in one pass — fixable in software, contra the earlier "h
 **HOWEVER the DPU processes the int32 as TWO int16 lanes**, not a true 32-bit value: `out[even 2k]=low16(a[k])`,
 `out[odd 2k+1]=high16(a[k])` (each int32 spread across two output channels → `out[n]←a[n/2]`, odd≈0 for
 `a<2^16`). The per-channel EW-mul can't recombine the split halves, so a true int32-VALUE requant still isn't a
-single op — but for **int16-range accumulators** the even-channel (low-half) read is directly usable. Full-range
-int32 requant needs lane recombination (open). Confirms DPU compute lanes are ≤16-bit; over-fetch just makes the
-oversized read *terminate*. Harness: `ork_npu_requant_perchan_i32` env `ORK_RQ_5014`/`ORK_RQ_500C`.
+single op — but for **int16-range accumulators** the even-channel (low-half) read is directly usable.
+**RESOLVED (verified with large values, `ORK_RQ_BIG`): the split is EXACT + COMPLETE** — `out[2k]=low16(a[k])`,
+`out[2k+1]=high16(a[k])` (a=80000 → lo=14464/hi=1, both correct), so the full int32 = `out[2k]+out[2k+1]·65536`
+is present. BUT recombining the lanes into a scaled result is **not achievable in pure NPU**: it needs a ×65536
+factor, which overflows int8/int16 weights AND the int16 per-channel scale; fp16 recombination overflows for any
+hi>0 (`a>65504`→inf — exactly the large accumulators that need it); and the DPU's single `0x4088` shift can't
+apply per-lane (even needs `>>shift`, odd needs `>>(shift-16)`). So the boundary is: **int32 read-to-completion
+= YES (over-fetch); int16-range low-half requant = YES; full-range int32-value requant = NO in pure NPU**
+(recombination is CPU-only, same cost class as the existing int8-matmul→int32→CPU-requant hybrid, so the
+over-fetch is a mechanism discovery, not a new pure-NPU loopback). Confirms DPU compute lanes are ≤16-bit.
+Harness: `ork_npu_requant_perchan_i32` env `ORK_RQ_5014`/`ORK_RQ_500C`/`ORK_RQ_BIG`.
 
 #### Timing-ratio + drain tests: it's STRUCTURAL, not a clock-gate/drain race (2026-07-15)
 Stressed the compute-vs-drain ratio to test a clock-gating race (`ORK_MM_DUMPOUT` = fail-path frontier dump):
