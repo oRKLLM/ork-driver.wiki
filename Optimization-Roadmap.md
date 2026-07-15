@@ -423,7 +423,28 @@ heavy layers). Pipeline ceiling ~1.08× (host work ~7 µs vs ~132 µs ioctl) —
 latency/serialization-bound with the NPU **~90% idle**, so eliminating submit latency doesn't touch the real decode
 wall. HW-chaining (`task_number>1`) already amortizes the floor for homogeneous graphs, and the fp16 SDP-path
 sidesteps int32 entirely — so the round-trip is only paid, and only ~5–22%, on the exact heavy int8 layers this
-targets. **Net: a great stunt, a poor optimization.** Status: 🎨 parked as a craft/curiosity build.
+targets. **Net (heavy-layer regime): a great stunt, a poor optimization.** Status: 🎨 parked as a craft/curiosity build.
+
+**★ WHEN THE KERNEL HOOK ACTUALLY PAYS (regime analysis, 2026-07-15).** The profiling above is the
+**monolithic-tensor regime** (math dominates → round-trip is a rounding error). In the **micro-op regime** (tiny
+ops where math ~20µs < the ~132µs submit floor), the NPU is genuinely ioctl-bound (~70% idle waiting on the
+scheduler) and a kernel IRQ-chain flips Amdahl — potential ~2× end-to-end. BUT two measured facts pin down the
+*exact* trigger:
+- **Pure-NPU micro-op chains already collapse without the kernel** — `task_number>1` HW-chaining walks the `0x0010`
+  chain in ONE submit (measured ~1µs/task treadmill; ~16µs/task irreducible), and `run_chain_i8`/the reshape replay
+  already chain matmul→SDP→matmul in a single submit. So a fragmented graph of NPU-executable ops (activations,
+  depthwise convs, norms) needs no driver change.
+- **⇒ The hook's unique value is narrow: when a CPU step must INTERLEAVE between tiny NPU ops** (int32 requant,
+  dynamic MoE routing) — the one thing that forces the HW chain to break and bounce to userspace per op. There the
+  threaded-IRQ callback keeps it one submit; HW-chaining alone can't (it has no CPU-in-the-loop step).
+- **It does NOT help LLM decode** — decode's ~90% NPU idle is data-dependent SERIALIZATION (layer N needs N-1), not
+  dispatch latency, so there's nothing to pipeline away. The hook helps THROUGHPUT-oriented fragmented workloads:
+  continuous streaming (arm frame N+1 while N drains) and MoE (experts independent within a layer).
+- **Concrete go-candidate: Tier 5 (MoE).** We closed MoE partly because "submit count is per-expert (~18k/batch)"
+  — the exact micro-op-dispatch strangulation. HW-chaining experts-within-a-layer recovered most of it (wall became
+  the CPU repack), but a kernel hook re-arming the next expert on IRQ with CPU routing/requant in the bottom-half is
+  the clean form. **If the project pivots to MoE-on-NPU or continuous streaming, the `-sram` source hunt + reflash
+  is justified.** Until then: parked.
 
 ## Progress log
 
