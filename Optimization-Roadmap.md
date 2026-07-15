@@ -348,12 +348,16 @@ Prompted by the [[#tier-10|chunked-import fix]] (per-tile `bimport` O(tiles) →
 **Why it's here:** we're going to build this because it's *cool*, not because it's fast. The profiling below shows it
 is **not** an efficiency win; it's on the roadmap as a deliberate research/craft moonshot — a persistent-kernel
 execution engine on top of a static DMA accelerator. Track it as such; do not gate any perf milestone on it.
-**UPDATE (2026-07-15): the pure userspace-doorbell form is TESTED-DEAD** — the "infinite treadmill" needs an NPU
-free-running spin, and a self-referential `0x0010` next-pointer was measured to COMPLETE (task-count-bounded), not
-spin (Wall 3 below). So **the craft build targets the FEASIBLE variant: a kernel between-task host callback** (the
-`accel/rocket` driver already re-arms the next task on the completion IRQ — hook that to run the NEON requant before
-re-arming). Same "one continuous chain, CPU mid-chain" goal, no spin, no free-run needed. That's the cool-but-real
-version worth building.
+**UPDATE (2026-07-15): the pure userspace-doorbell form is TESTED-DEAD on TWO independent walls.** (a) The
+"infinite treadmill" needs an NPU free-running spin — a self-referential `0x0010` pointer was measured to COMPLETE,
+not spin (Wall 3). (b) The refined "bounded treadmill + exit early" fixes Wall 3 (a large-`task_number` ring of
+replicated descriptors runs a clean bounded treadmill, ~1µs/task, up to ~13ms) — BUT the escape needs a live
+mid-submit patch, and that was measured NOT honored: patching descriptor[1000] of a 2000-ring 950µs ahead left the
+marker unwritten (Wall 2). **The job image is snapshotted at submit; DRAM patches are not re-read**, so userspace
+can neither hold the NPU nor redirect it. **The craft build therefore targets the only feasible variant: a kernel
+between-task host callback** — the `accel/rocket` driver already re-arms each task on the completion IRQ (where the
+descriptors ARE re-read per task, in kernel space), so hook that to run the NEON requant before re-arming. Same
+"one continuous chain, CPU mid-chain" goal, no spin, no free-run, no live-patch race. That's the cool-but-real build.
 
 **The idea (GPU persistent-kernel / doorbell, ported to the NPU).** To do the CPU-only int32→narrow requant
 *mid-chain* (the NPU can't recombine the int16-lane split — see [ISA Reference](regcmd-ISA-Reference)) without a
@@ -372,10 +376,14 @@ kernel round-trip per hop, keep the NPU in ONE continuous hardware chain that ne
 - **Wall 1 — fenced/timed submit (soft).** The chain runs inside one `RKNPU_SUBMIT` the kernel fences with a
   timeout; a job that never raises completion is indistinguishable from a hang → `errno=110` → self-healing reset.
   A fast doorbell→patch can fit a generous timeout window, but you live inside the watchdog.
-- **Wall 2 — live descriptor re-read + DMA coherency (hard).** The escape needs the NPU to re-read `0x0010` from
-  memory every loop iteration AND see the CPU's patched value coherently mid-spin. NPU descriptor fetch is almost
-  certainly prefetched, and this is the exact CPU-write→DRAM→NPU-read coherency race we keep losing (`ORK_ZC_OUT`
-  concurrency, ping-pong vs LUT commit).
+- **Wall 2 — live mid-submit patch is NOT honored (hard, FATAL — now TESTED 2026-07-15).** The escape needs the
+  NPU to re-read the descriptor/regcmd from DRAM as it churns the ring, so a CPU hot-patch far ahead redirects it.
+  Probed directly (`ORK_RESHAPE_PATCH`/`_PATCHRC`): built a **2000-entry treadmill ring**, and a background thread
+  hot-patched **descriptor[1000]** (950µs / ~950 tasks ahead of the NPU) to a GEMM marker that writes `0x3000`,
+  with a cache flush. Result: **`0x3000` stayed ZERO — patch NOT honored.** Same for patching the shared dummy
+  **regcmd**'s output mid-run — not honored. So **the job image (task[] descriptor array AND regcmd) is snapshotted
+  at submit**; mid-submit DRAM patches are never re-read. A bigger ring can't help — it's not a prefetch-horizon
+  issue, the descriptors simply aren't re-fetched at all. This kills the userspace escape.
 - **Wall 3 — no free-running mode (hard, FATAL — now TESTED 2026-07-15).** ★ The "infinite treadmill" needs the
   HW to spin indefinitely. Directly probed it (`ORK_RESHAPE_SELFLOOP`): pointed the last chained task's `0x0010`
   next-regcmd descriptor **at its own regcmd** (a self-loop). Result: it **COMPLETED (rc=0, 132µs)**, same as the
