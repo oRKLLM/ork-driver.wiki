@@ -395,10 +395,26 @@ kernel round-trip per hop, keep the NPU in ONE continuous hardware chain that ne
   pointing at a NEXT (garbage) regcmd DOES get walked → faults; so the HW follows the pointer but the task count
   still bounds the run.) **This is the fatal wall: you cannot hold the NPU in a userspace-controlled spin.**
 
-**The feasible variant (if we ever want the goal for real, not the stunt):** do the same thing *in the driver*. The
-mainline `accel/rocket` model already re-arms the next task on the completion IRQ in kernel space — that IS a
-doorbell. A kernel patch that runs a host callback (the NEON requant) between chained tasks before re-arming gives
-the same continuity with no spin, no coherency race, no watchdog fight. Bounded kernel project, not a userspace hack.
+**The feasible variant — a kernel between-task callback (recon'd 2026-07-15).** Do the same thing *in the driver*:
+the completion IRQ (`rknpu_isr → rknpu_job_done`) already re-arms the next chained task in kernel space — that IS a
+doorbell, and there the descriptors ARE re-read per task (unlike the snapshot userspace hits). Hook it to run the
+requant between tasks before re-arming. Recon findings that shape the build:
+- **It's a FULL kernel rebuild + reflash, not a module hook.** On the board (`6.1.115-vendor-rk35xx-sram`)
+  `CONFIG_ROCKCHIP_RKNPU=y` — the driver is **built into the kernel**, no `.ko`. So changing `rknpu_job.c` means
+  rebuilding the whole kernel and reflashing `Image`+`dtb`. Highest board-risk action we have (bad boot → recover
+  via `/boot/RESTORE_STOCK_KERNEL.sh` + `Image.orig` + stock `vmlinuz`/`dtb`, which ARE present).
+- **The kernel source tree is not on the board or `.239`** — must be located (wherever the `-sram` kernel was built)
+  before any patch. Hard blocker to starting.
+- **Design + honest catch:** the completion handler is IRQ context, so the requant must run in a **threaded IRQ**
+  (`kernel_neon_begin`, map the int32 DMA buffer, per-channel scale→narrow, write back) *then* re-arm. That saves
+  only the **userspace round-trip (the kernel/user transition)** — it does NOT save the requant itself, which is on
+  the NPU's critical path either way (the next matmul needs the scaled input, so the NPU stalls during the requant
+  regardless of where it runs). So the achievable win is a *fraction* of the profiled 5–22% (the transition slice,
+  not the compute). Reinforces: cool engine, not a perf lever.
+- **Probes/state:** all the userspace doorbell probes live on branch **`origin/feat/npu-doorbell`** (in the reshape
+  replay: `ORK_RESHAPE_SELFLOOP` = Wall 3, `ORK_RESHAPE_TN` = bounded-treadmill ring, `ORK_RESHAPE_PATCH`/`_PATCHRC`
+  = Wall 2 live-patch). Kept off `main` (they're env-gated RE). Next step for the craft build = locate the kernel
+  source + a reflash go-ahead, then patch `rknpu_job.c`'s re-arm path (write the patch first, stage RESTORE, reboot).
 
 **Profiling verdict (2026-07-15, `mc_prof`): the round-trip does NOT dominate the layers that matter.** Submit floor
 ≈ **132 µs/submit** (measured where compute≈0). Round-trip share by shape: `1×512×512` **~91%** (but ~132 µs absolute
