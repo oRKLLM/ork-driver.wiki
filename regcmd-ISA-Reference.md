@@ -438,8 +438,11 @@ The two closes for `out[m][n]=(A·B)[m][n]·scale[n]` (attention A·V-normalize)
 - **SDP-path WINS at every N by 10-30×** (even N=64: 38 vs 547µs). The earlier "diagonal wins at small N" was
   WRONG — the diagonal's 2nd matmul is a full submit (N×N weight + M·N² MACs), never submit-floor-cheap.
 **Verdict: use the SDP-path** for attention-normalize; the diagonal's pure-NPU purity costs 10-30× and isn't
-worth it. Both cap M≤64 (head_dim=128 needs tiling either way) and require N%32 (so decode N=queries=1 is
-unsupported by both — needs separate handling). The O(M·N) CPU repack in the SDP-path is the only non-NPU part.
+worth it. Both cap M≤64 (head_dim=128 needs tiling either way). The O(M·N) CPU repack in the SDP-path is the only
+non-NPU part. **The N%32 requirement is fixed for the SDP-path**: `ork_npu_mm_perchan_f16` now accepts any
+N≥1 by internally padding N to a 32-multiple (zero-pad B columns + scale, extract the real N) — so **decode
+(N=queries=1) works, bit-exact, ~59µs** (validated N=1/3/17/33). The diagonal still needs N%32, but that's
+moot since the SDP-path wins everywhere.
 
 #### ★ OVER-FETCH: the int32-input SDP CAN self-complete (2026-07-15) — but processes int32 as 2 int16 lanes
 The 50% under-fetch (above) is a terminal-counter DISAGREEMENT, not a hard block: the RDMA input dims
