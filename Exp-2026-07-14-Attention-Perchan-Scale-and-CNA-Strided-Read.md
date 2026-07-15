@@ -57,3 +57,12 @@ reshape, reading contiguous via the CNA LINE_STRIDE (0x107c) + SURF_STRIDE (0x10
   to the bmm via `0x107c`, removing the CPU densify (the 2026-07-13 attention-on-NPU marshal).
 - Registers belong on the ISA Reference; `feat/attn-primitives`, probes `mm_perchan_f16{,_diag}_probe`,
   `f16_mm_f16out_probe` (`ORK_F16_ROWPITCH`), `mul_perchan_f16_contig_probe`.
+
+## Densify-drop primitive (applies the CNA strided-read)
+`ork_npu_probe_f16_stridedA` — a fp16 matmul reading its activation DIRECTLY from a DMA buffer at row pitch
+`apitch`>K via CNA `LINE_STRIDE` (`0x107c=apitch/8`), NO host→Af gather. Validated BIT-EXACT on
+attention-shaped cases (M=queries, K=head_dim, N=out, apitch = strided into a wider tensor):
+{8,32,64,p64}/{16,64,128,p256}/{32,128,256,p512} = 512/2048/8192 exact. The permuted-Q / KV-cache-view sits
+strided in a DMA buffer and the matmul reads the view IN PLACE — dropping the CPU densify (`bmm_gather_f16`,
+~16% of the pp512 attention profile) that `ork_bmm_fp16_strided` does today. Fork Stage-2 wiring: stage
+KV-cache/Q in an `ork_dma_alloc` buffer + pass the ggml `nb[]` row stride as `apitch`. tools/stridedA_bmm_probe.c.
