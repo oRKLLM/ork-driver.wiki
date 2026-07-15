@@ -467,16 +467,29 @@ kernel change.** (Corrects an earlier draft here that wrongly said the stock dri
   depth / does the driver serialize?); (3) wire the int32 requant into the spin. Probes/flag on `feat/npu-doorbell`.
   Still gated only on a genuinely dispatch-bound workload (per the regime analysis) — but no longer on any reflash.
 
-**Efficiency math with the spin-not-sleep improvement (2026-07-15).** It removes the per-op scheduler-wake (~50µs;
-our measured floor 132µs/submit has ~95µs "reducible host", so real headroom ≥50µs). It's a PER-OP saving → only
-compounds in CPU-in-the-loop SW chaining (HW-chaining amortizes the wake once, so ~0 benefit there). Per-op speedup
-= (50+C)/(2+C), C=T_npu+T_cpu: **C=20µs → 3.2× · 50 → 1.9× · 130 → 1.36× · 500 → 1.10× · 2750 → 1.02×.** So it
-AMPLIFIES the regime split, doesn't shift it: micro-ops flip 2-3× (and cheaply, via config-flip not code hook);
-heavy layers stay ~1-2% (rounding error). Bounds: doesn't touch T_npu/T_cpu (both critical-path); burns a core
-spinning; loses to HW-chaining where that applies; LLM decode barely moves (per-matmul ~85% NPU-side + dependency
-serialization, not dispatch). Go-criterion sharpened: worth building (NONBLOCK is stock → **no reflash**) for
-fragmented micro-ops that must bounce through the CPU per op (MoE-with-routing, streaming); a rounding error for
-everything else.
+**Efficiency math — MEASURED with NONBLOCK (2026-07-15).** Two profiled facts: (1) a blocking submit's per-op
+OVERHEAD is **~130µs** (mc_prof: 132µs floor at compute≈0; and per-submit cost = ~130µs + compute across shapes);
+(2) a `NONBLOCK` submit returns in **~5µs** and the driver **QUEUES** it (a 2nd submit fired 100µs into a ~750µs job
+still returns ~5µs, no wedge). So the per-op transition drops **~130µs → ~5µs** (bigger than the earlier 50µs
+estimate). Per-op speedup = **(130+C)/(5+C)**, C = compute+CPU-work:
+
+| C (compute + requant) | blocking/op | nonblock/op | speedup |
+|---|---|---|---|
+| 2µs (tiny) | ~132 | ~7 | **~19×** |
+| 20µs (micro-op) | ~150 | ~25 | **~6×** |
+| 130µs | ~260 | ~135 | 1.9× |
+| 500µs (decode FFN-ish) | ~630 | ~505 | 1.25× |
+| 2750µs (heavy prefill) | ~2880 | ~2755 | 1.05× |
+
+So it AMPLIFIES the regime split (micro-ops ~6-19×; heavy ~5%) — and it's a bigger win than estimated. Bounds:
+doesn't touch C (compute+requant on the critical path); burns a core spinning; loses to HW-chaining where that
+applies (that already gets ~1µs/task in one submit). **★ Lead worth chasing:** spin-not-sleep removes the ~130µs
+per-op overhead even in a SERIAL dependency chain (each op's wait becomes a busy-poll, no sleep/wake) — so it may
+help NPU DECODE (which pays that floor on ~200 matmuls/token and was shelved as latency-bound → CPU-path), NOT via
+pipelining but via cheaper per-op waits. Unmeasured end-to-end; a real lead given decode was the parity gap.
+Go-criterion: worth building (NONBLOCK is **stock, no reflash**) for any dispatch-bound path — fragmented micro-ops
+(MoE/streaming) AND possibly serial decode. Remaining to realize: DRAM-doorbell completion (coherent poll) + wire
+the requant into the spin; queue behavior + async correctness already validated.
 
 ## Progress log
 
