@@ -362,3 +362,35 @@ the vendor conv→mul fusion is **all-fp16** (fp16 matmul-out → fp16 SDP). Fee
 int16/other bytes STALLS the chained DMA (`errno=110`). Fix: emit the matmul output in the SDP's precision
 (`set_f16_out` for a fp16 SDP). 1-input SDPs (silu, ERDMA off) chain regardless. ping-pong OFF for any SDP task.
 See `Exp-2026-07-14-Chained-2-Input-SDP-ERDMA`.
+
+### fp16 matmul → fp16 output stage (`set_f16_out_fp16in`) — the FP32TOFP16_EN enabler
+A fp16 matmul CAN emit fp16 to memory (was thought impossible). The MATMUL output stage (NOT the conv's):
+`0x4040 BS_CFG=0x53` (BS FULLY bypassed — the conv's BS-active `0x20150` HANGS the matmul), `0x40c0=0x20`,
+and **`0x4084 DPU_OUT_CVT_SCALE=0x00010001`** — bit16 = **`FP32TOFP16_EN`** enables the fp32→fp16 writeout
+(without it, `0x1`, the output is all-zeros). Also `sched=0` for small K. The fp16 matmul writes **CONTIGUOUS
+`[M][N]`**, NOT atom-8 — forcing atom-8 output (surf stride M·16, `0x4050=0x2`) HANGS the CNA→DPU path
+(no fp16-matmul-atom-8 datapath; the vendor always writes contiguous and reshapes via a CNA permutation-conv).
+`ork_npu_probe_f16_mm_f16out` = 512/512 bit-exact. See `Exp-2026-07-14-Attention-Perchan-Scale-and-CNA-Strided-Read`.
+
+### `0x107c` CNA_DMA_CON1.LINE_STRIDE — the matmul reads STRIDED / non-contiguous activations
+The CNA (matmul activation reader) reads with a real line stride: `synth` sets `0x107c = K/8` (per-row stride
+in **8-channel / 16-byte SURFACE units**). Overriding it to `pitch/8` and storing the activation at row pitch
+S>K reads only the real `[M][K]` rows at the strided offsets — **512/512 bit-exact** (probe `ORK_F16_ROWPITCH`,
+confirmed at 2×/4×/8× pitch). So the matmul consumes non-contiguous operands (permuted-Q, KV-cache views)
+directly — the DENSIFY lever, no CPU gather. (Contrast: the **DPU-RDMA has NO src line stride** — only
+`0x5040` EW_SURF_STRIDE, `0x5048` LINE_NOTCH, `0x504c` SURF_NOTCH — so the SDP cannot read raw contiguous.)
+
+### `0x4070` DPU_EW_CFG + `0x5034` ERDMA_CFG data-mode fields (from the vendor fp16 per-channel mul, task13)
+`0x4070` EW_CFG: `EW_CVT_TYPE`[31], `EW_DATA_MODE`[29:28] (0=per-channel, 2=per-element), `EDATA_SIZE`[23:22]
+(2=fp16), `EW_ALU_ALGO`[19:16], `EW_OP_SRC`[6], `EW_OP_TYPE`[2] (1=mul), `EW_OP_BYPASS`[1], `EW_BYPASS`[0].
+`0x5034` ERDMA_CFG: `ERDMA_DATA_MODE`[31:30] (0=per-channel, 2=per-element), `ERDMA_DATA_SIZE`[3:2] (2=fp16).
+Vendor fp16 per-channel mul (per-element, compiler-broadcast): EW=`0x20800384`, ERDMA=`0x8000000a`,
+`0x5044 FEATURE_MODE=0x17849` (`FLYING_MODE`[bit0-ish] + `MRDMA_FP16TOFP32_EN`); per-channel = clear the
+DATA_MODE bits (EW `0x00800384`, ERDMA `0x0000000a`). `0x5048 SRC_DMA_CFG.LINE_NOTCH_ADDR`[31:19] = N-8 (the
+per-row skip for reading an 8-channel tile of a contiguous buffer); `0x504c SURF_NOTCH_ADDR`[31:4].
+
+### Mode-transition layer: `RC_SDPKW` — the transient SDP entry as data
+`XP_SDP` = `{ KWP_NONE, RC_SDPKW, …, setdt=0 }`: `RC_SDPKW` resets iff `!ork_sdp_noreset()` (default-SKIP =
+keep-warm), `setdt=0` leaves `last_dt` (SDP is transient, no marker). Byte-identical to the historical inline
+`if(!ork_sdp_noreset()) act(RESET)`; ALL SDP ops now route via `ork_npu_enter(c, c->last_dt, XP_SDP, OCK_NONE)`.
+NEVER set `XP_SDP` to `RC_ALWAYS` — that forces the ~105µs reset `ORK_SSM_KEEPWARM` removes.
