@@ -428,6 +428,19 @@ CVT fed by the accumulator) and RDMA-external (SDP reading int32 from DRAM). The
 `ork_npu_requant_perchan_i32` + `tools/requant_i32_probe.c` (env `ORK_RQ_5044`/`ORK_RQ_DUMP`, argv `M N`);
 `tools/i16out_probe.c` now takes argv `M K N` for the shape sweep.
 
+#### ★ Per-channel-scaled fp16 matmul: SDP-path BEATS the diagonal at EVERY N (2026-07-15 benchmark)
+The two closes for `out[m][n]=(A·B)[m][n]·scale[n]` (attention A·V-normalize) benchmarked head-to-head
+(`tools/perchan_bench.c`, M=head_dim=64, K=seq, N=queries swept, warm):
+- **SDP-path** (`ork_npu_mm_perchan_f16`: matmul → tiny CPU repack → atom-8 SDP, O(M·N)): **flat ~40-110µs**
+  across N=64..2048 (submit-floor + cheap repack).
+- **Diagonal** (`ork_npu_mm_perchan_f16_diag`: matmul → N×N diag matmul, pure-NPU O(M·N²)): **547µs→2517µs**
+  (K=512) / **952µs→3658µs** (K=2048) — grows with the N×N weight.
+- **SDP-path WINS at every N by 10-30×** (even N=64: 38 vs 547µs). The earlier "diagonal wins at small N" was
+  WRONG — the diagonal's 2nd matmul is a full submit (N×N weight + M·N² MACs), never submit-floor-cheap.
+**Verdict: use the SDP-path** for attention-normalize; the diagonal's pure-NPU purity costs 10-30× and isn't
+worth it. Both cap M≤64 (head_dim=128 needs tiling either way) and require N%32 (so decode N=queries=1 is
+unsupported by both — needs separate handling). The O(M·N) CPU repack in the SDP-path is the only non-NPU part.
+
 #### ★ OVER-FETCH: the int32-input SDP CAN self-complete (2026-07-15) — but processes int32 as 2 int16 lanes
 The 50% under-fetch (above) is a terminal-counter DISAGREEMENT, not a hard block: the RDMA input dims
 (`0x500c` width / `0x5014` channel) are **decoupled** from the DPU output dims (`0x4058`/`0x405c`), as on NVDLA
