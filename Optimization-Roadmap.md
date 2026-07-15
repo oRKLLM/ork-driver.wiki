@@ -446,25 +446,37 @@ scheduler) and a kernel IRQ-chain flips Amdahl — potential ~2× end-to-end. BU
   the clean form. **If the project pivots to MoE-on-NPU or continuous streaming, the `-sram` source hunt + reflash
   is justified.** Until then: parked.
 
-**★ BEST VARIANT — async data-plane spinlock (spin-not-sleep), recon'd 2026-07-15.** The 50µs isn't the syscall
-(~1-2µs) — it's the **scheduler-wake** when the completion IRQ wakes a thread sleeping in `wait_event`. Kill it by
-BUSY-POLLING instead of sleeping, keeping ALL logic in userspace (no IRQ-path code patch, no live-patch race). Two
-mainline ways — but the STOCK `rknpu` on this board exposes NEITHER:
-- **Non-blocking submit + DRAM-doorbell spin (arch #1):** needs `SUBMIT` to return before completion. It does NOT —
-  `SUBMIT` is blocking (compute measured inside the ioctl), the `e_rknpu_action` enum has **no WAIT/POLL/async**
-  selector, and there's no async job flag. So userspace can't submit-then-spin; the sleep is inside the ioctl.
-- **io_uring SQPOLL (arch #2):** N/A — `rknpu` submit is a custom `DRM_IOCTL`, not a read/write/pollable op;
-  io_uring would need the driver's `->uring_cmd` hook (absent), and the fd isn't epoll-able for NPU completion.
-- **Root cause + the fix:** `# CONFIG_ROCKCHIP_RKNPU_FENCE is not set` — the dma-fence code EXISTS in the driver but
-  is compiled out. **Flipping `CONFIG_ROCKCHIP_RKNPU_FENCE=y`** gives a per-submit fence userspace can busy-poll
-  (spin, not `wait()`) = the exact spin-not-sleep fast-path, by ENABLING a stock feature rather than patching the
-  IRQ path. Cleaner, more mainline, lower-risk than the between-task callback.
-- **Catch (this board):** `rknpu` is built-in (`CONFIG_ROCKCHIP_RKNPU=y`), so even a Kconfig flip is a **full
-  kernel rebuild + reflash** — the "no reflash / stock driver" benefit does NOT hold here; it converts a *risky
-  code* reflash into a *clean config* reflash, same reflash risk, still gated on the `-sram` source hunt.
-- **Verdict: the fence-flip is the preferred form of the whole doorbell idea** (userspace-only logic, spin-not-sleep,
-  minimal kernel delta). If we do the reflash, do THIS, not the IRQ-hook. Still parked behind the source hunt + a
-  workload that's actually dispatch-bound (per the regime analysis above).
+**★★ BEST VARIANT — async data-plane spinlock, NO REFLASH (spin-not-sleep; TESTED 2026-07-15).** The 50µs isn't the
+syscall (~1-2µs) — it's the **scheduler-wake** when the completion IRQ wakes a thread sleeping in `wait_event`. Kill
+it by BUSY-POLLING instead of sleeping, keeping ALL logic in userspace. **This works on the STOCK driver — no
+kernel change.** (Corrects an earlier draft here that wrongly said the stock driver had no async path.)
+- **★ `RKNPU_JOB_NONBLOCK` EXISTS and WORKS.** Flag = `1<<1` = **0x2** (`PC`=1<<0, `PINGPONG`=1<<2=0x4,
+  `FENCE_IN/OUT`=1<<3/1<<4; confirmed vs the mesa/rockchip UAPI — our repo header only had the PC/PINGPONG subset).
+  TESTED (`ORK_JOB_NONBLOCK`, `rknpu_submit_ioctl` sets `flags|=0x2`): a `64×2048×2048` submit **returns in ~5µs**
+  (`hw_elapse=0`, driver did NOT wait) vs ~400-750µs blocking, and **`test_matmul` goldens still pass** with the
+  async path + a drain wait. So `SUBMIT` can return before completion on the stock, built-in driver.
+- **Completion without the fence = a DRAM doorbell.** `CONFIG_ROCKCHIP_RKNPU_FENCE` is off, so no fence to poll —
+  but you don't need it: end the chain with a 1-byte DMA write to a cache-coherent DRAM address and busy-poll it
+  (invalidate-per-iteration for NPU→CPU coherence). No reflash, no fence, no IRQ-hook.
+- **io_uring (arch #2) still N/A** — `rknpu` submit is a custom `DRM_IOCTL` (no `->uring_cmd`), not pollable. The
+  NONBLOCK+doorbell path makes it unnecessary anyway.
+- **Verdict: the async spinlock is a PURE-USERSPACE build with ZERO kernel change** — the preferred form of the
+  whole doorbell idea, and it obsoletes both the IRQ-hook code patch AND the fence-flip reflash (neither needed).
+  This is the one doorbell variant actually worth building. REMAINING (all userspace, board-testable, no reflash):
+  (1) DRAM-doorbell completion (coherent invalidate-poll); (2) back-to-back NONBLOCK submits with no drain (queue
+  depth / does the driver serialize?); (3) wire the int32 requant into the spin. Probes/flag on `feat/npu-doorbell`.
+  Still gated only on a genuinely dispatch-bound workload (per the regime analysis) — but no longer on any reflash.
+
+**Efficiency math with the spin-not-sleep improvement (2026-07-15).** It removes the per-op scheduler-wake (~50µs;
+our measured floor 132µs/submit has ~95µs "reducible host", so real headroom ≥50µs). It's a PER-OP saving → only
+compounds in CPU-in-the-loop SW chaining (HW-chaining amortizes the wake once, so ~0 benefit there). Per-op speedup
+= (50+C)/(2+C), C=T_npu+T_cpu: **C=20µs → 3.2× · 50 → 1.9× · 130 → 1.36× · 500 → 1.10× · 2750 → 1.02×.** So it
+AMPLIFIES the regime split, doesn't shift it: micro-ops flip 2-3× (and cheaply, via config-flip not code hook);
+heavy layers stay ~1-2% (rounding error). Bounds: doesn't touch T_npu/T_cpu (both critical-path); burns a core
+spinning; loses to HW-chaining where that applies; LLM decode barely moves (per-matmul ~85% NPU-side + dependency
+serialization, not dispatch). Go-criterion sharpened: worth building (NONBLOCK is stock → **no reflash**) for
+fragmented micro-ops that must bounce through the CPU per op (MoE-with-routing, streaming); a rounding error for
+everything else.
 
 ## Progress log
 
