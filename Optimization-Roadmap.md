@@ -346,9 +346,14 @@ Prompted by the [[#tier-10|chunked-import fix]] (per-tile `bimport` O(tiles) →
 ## <a name="tier-11"></a>Tier 11 — NPU Doorbell / Persistent-Kernel "Zero-Overhead Graph Cut" 🎨 (FOR THE CRAFT — explicitly NOT an efficiency lever)
 
 **Why it's here:** we're going to build this because it's *cool*, not because it's fast. The profiling below shows it
-is **not** an efficiency win; it's on the roadmap as a deliberate research/craft moonshot — a userspace-driven
-persistent-kernel execution engine on top of a static DMA accelerator. Track it as such; do not gate any perf
-milestone on it.
+is **not** an efficiency win; it's on the roadmap as a deliberate research/craft moonshot — a persistent-kernel
+execution engine on top of a static DMA accelerator. Track it as such; do not gate any perf milestone on it.
+**UPDATE (2026-07-15): the pure userspace-doorbell form is TESTED-DEAD** — the "infinite treadmill" needs an NPU
+free-running spin, and a self-referential `0x0010` next-pointer was measured to COMPLETE (task-count-bounded), not
+spin (Wall 3 below). So **the craft build targets the FEASIBLE variant: a kernel between-task host callback** (the
+`accel/rocket` driver already re-arms the next task on the completion IRQ — hook that to run the NEON requant before
+re-arming). Same "one continuous chain, CPU mid-chain" goal, no spin, no free-run needed. That's the cool-but-real
+version worth building.
 
 **The idea (GPU persistent-kernel / doorbell, ported to the NPU).** To do the CPU-only int32→narrow requant
 *mid-chain* (the NPU can't recombine the int16-lane split — see [ISA Reference](regcmd-ISA-Reference)) without a
@@ -371,10 +376,16 @@ kernel round-trip per hop, keep the NPU in ONE continuous hardware chain that ne
   memory every loop iteration AND see the CPU's patched value coherently mid-spin. NPU descriptor fetch is almost
   certainly prefetched, and this is the exact CPU-write→DRAM→NPU-read coherency race we keep losing (`ORK_ZC_OUT`
   concurrency, ping-pong vs LUT commit).
-- **Wall 3 — no free-running mode (hard, likely fatal).** ★ The "infinite treadmill" needs the HW to spin
-  indefinitely, but `task_number` is fixed at submit and the descriptor carries `{task_start, task_number}`. An
-  infinite spin would require `task_number=0xFFFF` (or some special flag) to trip an **undocumented free-running
-  mode** — which contradicts the entire design of a fixed-function DMA pipeline. This is the weakest link.
+- **Wall 3 — no free-running mode (hard, FATAL — now TESTED 2026-07-15).** ★ The "infinite treadmill" needs the
+  HW to spin indefinitely. Directly probed it (`ORK_RESHAPE_SELFLOOP`): pointed the last chained task's `0x0010`
+  next-regcmd descriptor **at its own regcmd** (a self-loop). Result: it **COMPLETED (rc=0, 132µs)**, same as the
+  null-terminated baseline (72µs) — it did NOT spin. So the pointer chain is **bounded by `task_number`**; a
+  self-referential `0x0010` just re-runs the tail a bounded number of times, then raises DONE. There is no loop
+  flag in the DRM uABI (only `RKNPU_JOB_PC`=0x1 / `RKNPU_JOB_PINGPONG`=0x4), and no `0x00xx` PC-block repeat/loop
+  control. An infinite spin would need an undocumented `task_number`-override/free-running mode that, per this
+  test, **does not exist** — consistent with a fixed-function DMA pipeline. (Contrast: an *unterminated* `0x0010`
+  pointing at a NEXT (garbage) regcmd DOES get walked → faults; so the HW follows the pointer but the task count
+  still bounds the run.) **This is the fatal wall: you cannot hold the NPU in a userspace-controlled spin.**
 
 **The feasible variant (if we ever want the goal for real, not the stunt):** do the same thing *in the driver*. The
 mainline `accel/rocket` model already re-arms the next task on the completion IRQ in kernel space — that IS a
