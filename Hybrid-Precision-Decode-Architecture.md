@@ -1,7 +1,15 @@
 # Hybrid CPU/NPU Precision Architecture (int5 storage, sensitivity-routed)
 
-*Design captured 2026-07-15. Status: design agreed; first primitive (int5 pack + free NEON inflate)
-under construction. Supersedes the "stream the model through the NPU / JIT-int8-at-swap" framing.*
+*Design captured 2026-07-15. Status: format primitive built + measured. Supersedes the "stream the
+model through the NPU / JIT-int8-at-swap" framing.*
+
+> **Update (2026-07-15, measured — `tools/int5_probe.c`):** the free-inflate format is **NF4**, not
+> int5. int5's 5th-bit merge is **ALU-bound at M=1** (11.8 GB/s — *slower than int8*), so it's dropped
+> for decode. **NF4** (int4-index → int8 via a single `vqtbl` LUT) inflates at **full memory-bound
+> speed (22.7 GB/s = int4)** with better accuracy than uniform int4 (0.109 vs 0.156). The **CPU bulk
+> stays Q4_K** (already memory-bound + accurate, 0.071 — no refactor); **NF4 is the NPU offload tier's
+> format** (free inflate → int8 → W8A8, repack-free); **int8-storage** for any full-accuracy NPU tier.
+> The body below is the original int5 framing — read "int5" as "NF4 (free `vqtbl` inflate)".
 
 The goal is to run a **>IOVA sparse-MoE model (the 35B-A3B)** faster by using **each engine at its
 precision optimum, concurrently**, on one shared weight format. It is a *hybrid*: the CPU and NPU
@@ -9,8 +17,9 @@ each do what their hardware is good at, on the same stored bytes, overlapped wit
 
 ## TL;DR
 
-- **One storage format: int5**, packed as an int4 **nibble plane** (K/2 B) + a 1-bit **MSB plane**
-  (K/8 B) = 5K/8 B. int5 per-channel matches Q4_K accuracy (measured) and stays inflate-friendly.
+- **NPU offload format: NF4** (int4-index nibble plane + per-channel codebook LUT), inflated to int8
+  by a single `vqtbl` — **measured memory-bound-free** (22.7 GB/s). CPU bulk **stays Q4_K**. *(Original
+  design proposed int5 nibble+MSB-plane for Q4_K-grade accuracy; measured ALU-bound at M=1 → dropped.)*
 - **CPU / NEON = the flexible engine.** It inflates the stored int5 to a working container *for
   free in-register* (the ALU work hides behind DRAM latency) and runs **any WxAy** the tier needs
   (W4A5, W5A8, …). It owns the **precision-sensitive** bulk of decode.
@@ -110,7 +119,7 @@ The win is **aggregate throughput** (more work done in the same window), not per
 | Non-blocking submit (doorbell) | ✅ built + measured (130µs→5µs dispatch) |
 | Multi-domain residence / swap into IOVA | ✅ built (wedge-prone; validated fit) |
 | int4 nibble store + free NEON inflate (`Bi4`, `ORK_DIRECT_I4`) | ✅ exists |
-| **int5 pack (nibble + MSB plane) + free NEON inflate** | 🔨 **building now** (the load-bearing primitive) |
+| **NF4 pack + free `vqtbl` inflate** (int4-index + codebook) | ✅ measured memory-bound-free (`tools/int5_probe.c`); int5 tested + dropped (ALU-bound M=1) |
 | CPU computes the stored format natively (vs ggml Q4_K) | 🔨 buildable (ggml-ork CPU-path wiring) |
 | Sensitivity ranking (imatrix) for the tier split | 🔨 buildable (imatrix already in the pack path) |
 | NPU W4A4 native (zero-copy least-sensitive) | ⚠️ deferred research (int4-activation coherence) |
