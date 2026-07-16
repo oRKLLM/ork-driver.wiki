@@ -52,6 +52,40 @@ model through the NPU / JIT-int8-at-swap" framing.*
 > majority (per-channel 0.109–0.156, coarser than the Q4_K source since the NPU forces per-channel) —
 > recovered by int8 on sensitive tensors + int5/6 in the middle; **gated on a real-model PPL check**.
 
+> **Update (2026-07-16, measured) — NPU is a SUPPLEMENTAL path, and the CPU route must be ggml-speed.**
+>
+> Decode measurements forced two corrections to the runtime shape (the *storage* scheme above is unchanged):
+>
+> **1. NPU must never be on the critical path.** The `#14` *partition* routing (hot experts → NPU-only, cold
+> → CPU-only) puts slow M=1 NPU experts on the critical path → **3× slower than CPU** (LFM2.5-8B-A1B: 6.42
+> vs CPU-only 20.91; 35B-A3B: 6.13 vs CPU-only 7.01). MoE-on-NPU at M=1 is a **net cost** (submit-bound,
+> can't be hidden if it *carries* whole experts). The fix is a **speculative overlay**: the **CPU computes
+> the complete result** (the critical path, = CPU-only speed), the **NPU redundantly computes the sensitive
+> int8 subset non-blocking**, combined *int8-if-ready-else-int4* with a **deadline, never a join** — so the
+> NPU can only *add int8 quality*, never drag. The win flips from a speed claim (M=1 NPU can't make it) to
+> **quality-at-CPU-speed**, validated by PPL not tok/s.
+>
+> **2. The CPU route must match ggml, or the floor collapses.** The orkpack CPU path (per-expert
+> `ork_cpu_gemv`) is **slower than ggml's fused batched MoE** (measured 6.13 < 7.01) — the gap is
+> *fused-vs-per-expert kernel*, not the int4 format. Since the CPU is the *complete critical path*, this must
+> be fixed first: **route the CPU-bound ops through ggml's tuned fused kernel on the ork-native weights**
+> (repack ork-native → ggml layout once at load, PATH-B `cpu_repack` style) so the CPU route inherits
+> ggml-speed by construction.
+>
+> **3. Unified by an ork DISPATCHER (the general form).** Rather than a fixed partition, an op dispatcher
+> intercepts each fused/batched matmul and routes by **(work-type M, precision/sensitivity, engine
+> availability)** against a calibrated engine-perf model: **CPU-only** (M=1 non-sensitive / NPU busy —
+> the ggml-speed route), **NPU-only** (M>1 prefill/verify, where the NPU wins), or **CPU-complete +
+> NPU-int8 overlay** (M=1 sensitive, NPU free — the supplemental route). This subsumes the partition, the
+> M-gate, and the supplemental overlay as routing decisions.
+>
+> **Target = Qwen3.6-35B-A3B** (35B int8 ≫ NPU ~8 GiB → NPU holds only a *fraction* → **multi-domain
+> mandatory**; matching tiered orkpack `full-nf4.orkpack` 23.3 GB exists + validated resident). Baselines
+> (CPU-only floors the dispatcher must preserve): LFM 20.91, 35B-A3B 7.01 decode. Submit-floor mechanism
+> (multi-core NONBLOCK `ork_dyn_begin_mc` 2.27×/1.38×, precompiled-program cache 6.03×, doorbell/halt,
+> multi-domain-correct) is BUILT + committed — see [Exp-2026-07-16 Dynamic-Submit API](Exp-2026-07-16-Dynamic-Submit-API-and-Doorbell). Build order now: **(b) ggml-speed CPU route → dispatcher policy →
+> supplemental overlay**, validated decode ≥ CPU floor + lower PPL.
+
 The goal is to run a **>IOVA sparse-MoE model (the 35B-A3B)** faster by using **each engine at its
 precision optimum, concurrently**, on one shared weight format. It is a *hybrid*: the CPU and NPU
 each do what their hardware is good at, on the same stored bytes, overlapped within a token window.
