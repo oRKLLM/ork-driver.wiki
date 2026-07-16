@@ -34,15 +34,23 @@ model through the NPU / JIT-int8-at-swap" framing.*
 >
 > | width | inflate | engine | note |
 > |---|---|---|---|
-> | int4 | free (nibble / NF4 `vqtbl`) | NPU or CPU | bulk / least-sensitive |
-> | int5 | ALU-priced | CPU-only | −37.5% vs int8; memory lever |
-> | int6 | ALU-priced | CPU-only | −25% vs int8; memory lever |
+> | int4 | free (nibble / NF4 `vqtbl`) | **CPU bulk** (+ NPU W4A4 prefill) | **vast majority** of weights |
+> | int5 | ALU-priced | CPU-only | −37.5% vs int8; memory lever (minority) |
+> | int6 | ALU-priced | CPU-only | −25% vs int8; memory lever (minority) |
 > | int7 | ALU-priced | — skip | only −12.5% vs int8 → just use int8 |
-> | int8 | free (byte) | NPU or CPU | sensitive; native W8A8, ~0.01 acc |
+> | int8 | free (byte) | **NPU-only** | W8A8 = the NPU's best-suited task; ~0.01 acc; keeps 8-bit bandwidth off the CPU |
 >
-> int5/int6 are deliberate **memory levers** for sensitive CPU-only tensors (spend exact bits, don't
-> upcast) — worth it where footprint > that tensor's decode speed; the ALU cost is small since they're
-> a sensitive minority. int7 is not worth a format. Only 4 and 8 are free.
+> **Engine specialization by strength:** int8 is **NPU-only** (dense high-throughput W8A8 is what the
+> NPU is best at, and it keeps the CPU's heaviest format off it); int4 is the **vast majority**, CPU
+> bulk (free inflate, memory-bound, its bandwidth sweet spot) + NPU W4A4 at prefill. int5/int6 are
+> CPU-only memory levers for the sensitive minority — and because int4 dominates (free), their
+> ALU-bound inflate is a **rounding error in aggregate decode time**, so no upcast needed. int7 skipped.
+>
+> Two coherence notes: (1) int8-NPU-only + decode M=1 → the NPU's int8 work must be **swap-hidden /
+> overlapped** with the CPU int4 bulk (it loses at M=1 in isolation); the int8 tier is a sensitive
+> *minority*, so its NPU share fits inside the CPU window. (2) The accuracy bet is on the int4
+> majority (per-channel 0.109–0.156, coarser than the Q4_K source since the NPU forces per-channel) —
+> recovered by int8 on sensitive tensors + int5/6 in the middle; **gated on a real-model PPL check**.
 
 The goal is to run a **>IOVA sparse-MoE model (the 35B-A3B)** faster by using **each engine at its
 precision optimum, concurrently**, on one shared weight format. It is a *hybrid*: the CPU and NPU
