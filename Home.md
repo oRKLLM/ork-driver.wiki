@@ -7,6 +7,11 @@ and why the driver is shaped this way*.
 
 ## Pages
 
+- **[Hybrid Precision Decode Architecture](Hybrid-Precision-Decode-Architecture)** — the hybrid
+  CPU/NPU design: one int5 storage format (nibble + MSB bit-plane), NEON inflating it freely for the
+  flexible CPU (W4A5/W5A8), the NPU absorbing the least-sensitive tail (W8A8 now / W4A4 later),
+  sensitivity-routed and overlapped via a swap-hidden decode pipeline. The measurements that forced
+  the shape (streaming-bound MoE offload; int5 ≈ Q4_K accuracy; free NEON inflate).
 - **[regcmd ISA Reference](regcmd-ISA-Reference)** — the consolidated reference: submission model,
   regcmd encoding, register meanings, the M-tiling scheduler, operand tile layouts, limits, state
   gotchas, methodology, and the ruled-out interpretations. **Start here.**
