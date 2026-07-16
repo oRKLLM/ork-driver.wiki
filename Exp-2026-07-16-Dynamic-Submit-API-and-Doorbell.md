@@ -170,13 +170,19 @@ E=fp16-M>1):
      truly async — the doorbell win is int8's); deferring the first poll to `ork_dyn_end` let it read the
      throwaway *warm* round's stale last-cols.
 
-- **Residual, unresolved: a systemic ~10–20 % "all-16-fail" race in the cold warm→real double-submit.** When
-  it fails, **every** task is wrong (not a random subset) — a whole-round mode mis-establish on the shared
-  per-core buffers, independent of the completion mechanism. **Not** fixed by re-`ork_npu_enter` between the
-  warm and real rounds, by full-surface warm-drain before reseed, or by extra settle (all tested). So fp16
-  `begin_mc` is **not yet reliably bit-exact and stays gated behind `ORK_DYN_F16`**; the default async path
-  is int8-only and correct. Likely next lever: a *blocking* fp16 warm submit (guarantees kernel retirement
-  before the real round) — untried here as it risks the EINVAL/soft-reset seen on blocking multi-task submits.
+- **Residual, unresolved: a systemic ~10–20 % "all-16-fail" race — and it is NOT the warm→real handoff.**
+  When it fails, most/every task is wrong (0/16, 1/16, 6/16 all seen). Initially read as a warm→real
+  double-submit collision on the shared per-core buffers, but every warm-handoff lever was tested and **none
+  fixes it**: re-`ork_npu_enter` between the warm and real rounds (16/20, unchanged), full-surface warm-drain
+  before reseed (regressed to 19/25), extra post-round settle (18/20), and — decisively — a **blocking**
+  (NONBLOCK-flag-dropped) fp16 warm submit that *guarantees* the warm job retires before the real round: it
+  ran clean (no EINVAL/soft-reset on the mc path, `task_number=P` per core) but **regressed reliability to
+  ~53 % (8/15)**. A blocking warm making it *worse* rules out the handoff — the failure is **intrinsic to the
+  concurrent multi-core fp16 NONBLOCK real round itself** (cold-start-stale amplified across 3 cores). fp16
+  computes bit-exact when the real round is polled to completion in-place (probe: 16/16) but the fast async
+  mc path is not reliably so. So fp16 `begin_mc` **stays gated behind `ORK_DYN_F16`**; the default async path
+  is int8-only and correct. Open lever: understand why the 3-core concurrent fp16 real round mis-executes
+  (single-core fp16 async, or a per-core serialize, may be the reliable subset — untested).
 
 - **mc `ork_dyn_end` fix (general).** The `500 µs-no-progress` early break in `end()` exists only to detect a
   single-core `halt`/`append` that stopped a chain short — both reject `h->mc`. For an mc chain a plateau just
