@@ -1,0 +1,161 @@
+# Exp 2026-07-16 — Dynamic-Submit API, Doorbell Progress, and the task_number Ceiling
+
+A host-driven, NONBLOCK submission layer over the rknpu chain path: submit a matmul chain and **watch it,
+steer it, and free it mid-flight** from userspace on the **stock kernel** (no MMIO, no driver change). This
+page documents the submission model it exposed, the API (`ork_dyn_*` / `ork_dyn_queue_*` / `ork_pc_*` in
+`src/npu.c`), the two validated wins, and the negative results that pin down exactly what the hardware/kernel
+will and won't allow. Board `10.3.0.236`, RK3588, kernel `6.1.115-vendor-rk35xx-sram`.
+
+---
+
+## 1. The submission model — a fixed-length track
+
+A SUBMIT ioctl hands the kernel a **task list** (array of `rknpu_task`, each with a `regcmd_addr` +
+`regfg_amount`), the **regcmd buffer** (the programs; each ends with a descriptor at a fixed word: `0x0010`
+= next-program address, `0x0014` = next-program size, `0` = "I am terminal"), and **`task_number`**.
+
+The load-bearing fact, established by measurement:
+
+> **A submitted job runs exactly `task_number` programs and then completes. `task_number` is fixed at submit
+> time and is immutable. The kernel's completion bookkeeping is locked to it.**
+
+This yields a hard **asymmetry**:
+
+- **You can run FEWER programs than declared** → **HALT** works: writing `0x0014 = 0` into a future program's
+  live regcmd (doorbell-timed, before the sequencer reaches it) makes it terminal → the chain stops there and
+  frees the NPU early. Validated: `halt(8)` on a 16-op chain → outputs 0..8 computed, 9..15 never run.
+- **You can NEVER run MORE programs than declared** → **LOOP and EXTEND both fail** (see §5).
+
+The forward advance between programs is **task-indexed and bounded by `task_number`** — *not* a runtime jump
+that follows the in-regcmd `0x0010` pointer wherever it points. Decisive measurement: a chain submitted with
+`task_number = 1` runs **only program 0** even though program 0's `0x0010` points at program 1. If the
+hardware blindly followed `0x0010`, it would have continued; it did not.
+
+---
+
+## 2. The doorbell — host-observable progress, NONBLOCK
+
+Submit with `flags |= RKNPU_JOB_NONBLOCK (0x2)` so the ioctl returns before the HW finishes. Each program's
+output slot doubles as a **progress doorbell**: seed every output's last element to a sentinel
+(`0x7fffffff`) before submit, then busy-poll it with `dc civac` (invalidate → read from DRAM). When a slot
+holds a real value the op that wrote it has completed. `ork_dyn_progress` = highest completed op index.
+Overhead is a few µs/op; per-op progress is cleanly observable in submit order (validated by
+`tools/doorbell_id_probe`, `tools/static_id_probe`).
+
+---
+
+## 3. The API (`src/npu.c`, header `include/ork_npu.h`)
+
+- `ork_dyn_begin(c, S, tasks)` — build S int8 matmul programs, submit NONBLOCK (single-core chain).
+- `ork_dyn_begin_mc(c, S, tasks, nc)` — **multi-core**: partition across `nc` cores, one NONBLOCK submit per
+  core (§4).
+- `ork_dyn_progress(h)` / `ork_dyn_halt(h, at)` / `ork_dyn_end(h)` — poll / early-exit / drain+writeback.
+- budget: `ork_dyn_max_steps()` / `ork_dyn_steps(h)` / `ork_dyn_remaining(h)`.
+- `ork_dyn_queue_*` — a **chunk-pipeline**: accumulate tasks, run a chunk NONBLOCK while the caller does other
+  work (CPU‖NPU decode split), auto-split work > `chunk_max` into successive clean chunks. `ncore` selects
+  single/multi-core; `linger` defaults to **one submit floor** (~167 µs — coalescing past a floor isn't
+  floor-bound, so lingering longer buys nothing).
+- `ork_pc_compile/run/free` — **precompiled-program cache** (§6).
+
+**v1 constraints** (all paths): `M = 1`, `DT_I8`, `K % 512 == 0 && K <= 4096`, output `C` resident in an
+`ork_dma_alloc` buffer (for the doorbell). Input `A` is copied into a scratch DMA buffer — **zero-copy A
+miscomputes at M=1** (the known ZC-A bug), so it is never read in place.
+
+---
+
+## 4. Multi-core NONBLOCK stream — the DISPATCH-half win
+
+`ork_dyn_begin_mc` partitions the S matmuls across the NPU cores, builds each core's sub-chain into its
+per-core buffers (`c->mrc[i]`/`mtk[i]`/`maf[i]`, the same buffers `mcworker`/`run_stream_i8` use), and
+submits each **NONBLOCK on `core_mask = 1<<i`**. Core-partitioned concurrency is the proven-safe pattern
+(`run_stream_i8` already runs the 3 cores concurrently via blocking pthreads); NONBLOCK simply lets the host
+poll doorbells instead of parking threads. **No wedge** observed.
+
+Board head-to-head (N=16–32, M=1, int8, NPU-only wall time):
+
+| path | time | vs single | vs blocking stream |
+|---|---|---|---|
+| single-core queue (`begin`) | 988 µs | 1.0× | — |
+| **multi-core NONBLOCK (`begin_mc`)** | **436 µs** | **2.27×** | **1.38–2.30×** |
+| blocking 3-core stream (`ork_mm_run_stream_i8`, the #14 dispatch) | 602 µs | — | 1.0× |
+
+Multi-core NONBLOCK beats even the **blocking 3-core stream** (1.38–2.30×) because the doorbell rendezvous has
+no thread-join round-trip. Commit `b9ce004`; bench `tools/ork_dyn_queue_bench.c`.
+
+---
+
+## 5. Negative results — LOOP and EXTEND are not viable on the stock kernel
+
+Both attempts to run *more* than `task_number` programs failed, consistent with §1:
+
+- **EXTEND** (`ork_dyn_append`, redirect `0x0010` forward into a program beyond the submitted count): the HW
+  walks into territory the kernel's accounting doesn't know about → `RKNPU: job abort, ret: -22`, ~10 s
+  timeout, soft-reset. Kept behind `ORK_DYN_RESERVE` + opt-in flag as documented negative-result RE.
+- **LOOP / persistent spin** (`ork_dyn_spin_probe`, circular chain: program 0's `0x0010` self-loop to keep a
+  job alive for zero-resubmit feeding): the sequencer **walked forward instead of looping** (task-indexed,
+  bounded by `task_number`), and the backward `0x0010` disagreed with the forward task list → corrupt output
+  (0/8 correct), soft-reset. `tools/dyn_spin_probe.c`.
+
+**Conclusion:** `0x0010` **redirect** is not a runtime jump you can steer; only `0x0014 = 0` **halt** is a
+working dynamic control. A true persistent/looping job would need a **driver re-arm/loop change** or **MMIO PC
+control** — not reachable from userspace on the stock kernel. `steer_probe` only ever validated *halt*;
+generalizing it to "redirect works" was the error these two probes corrected.
+
+**The wrap is therefore chunk + resubmit** — each chunk a clean `task_number`-bounded job; the inter-chunk
+bubble is ~one submit floor (167 µs), < 0.1 % at large chunks. Multi-core NONBLOCK makes each chunk's dispatch
+cheap enough that a persistent job isn't needed.
+
+---
+
+## 6. Precompiled-program cache (regime A) — the BUILD-half win
+
+The per-token host build — `synth_i8` + `validate_regcmd` + `memcpy` of ~108 regs per program + per-op
+scratch-A alloc/free churn — is the reducible ~95 µs of the submit floor. For a **fixed chain with pinned
+buffers** the program is identical every token (weight/shapes/addresses baked in); only the activation
+*contents* change. So `ork_pc_compile` builds the S-program chain **once** into a static pool (the task list
+references the pool — a "program domain" indirection, like a page table over scattered pages), and
+`ork_pc_run` re-runs it with just an A-refresh + submit.
+
+Board bench (S=16, M=1, int8, single-core), `tools/ork_pc_bench.c`:
+
+| | per token |
+|---|---|
+| synth-every-call (`ork_dyn_begin`) | 2652 µs |
+| **precompiled (`ork_pc_run`)** | **440 µs** → **6.03×** |
+| compile (one-time) | 329 µs |
+
+`T_pc` ≈ the raw single-core NPU floor — the host build is essentially eliminated. Commit `83ea8b2`.
+
+Two regimes: **A** = fixed dense decode chain (built, above); **B** = varying MoE (a precompiled per-expert
+program pool, composed per token by selecting descriptors — the literal "compose a domain from cached pages"
+case; not yet built).
+
+---
+
+## 7. How the two halves compose
+
+Multi-core NONBLOCK cuts the **dispatch** half of the floor; the precompiled cache cuts the **build** half.
+They stack. The decode application is the **swap-hidden #14 split**: the NPU runs its int8 sensitive share via
+a multi-core NONBLOCK (precompiled) chain while the CPU runs the int4/NF4 bulk in parallel, rendezvousing on
+the doorbell — the NPU share hidden behind the CPU window at near-zero added time.
+
+---
+
+## 8. Board-safety note
+
+The `0x0010`-redirect probes (`append`, `spin`) each left the NPU/IOMMU fragile via repeated
+`RKNPU: soft reset` events; a **later** op then hard-wedged the board (no ping/ssh), recovered by an HA
+power-cycle of the smart plug (no SPI corruption). The wedge source is specifically the redirect experiments;
+the validated paths (`begin_mc`, `ork_pc`, `halt`) run clean. See also
+[NPU Hard-Wedge Circumstances](Exp-2026-07-15-NPU-Hard-Wedge-Circumstances).
+
+---
+
+## Code
+
+- `src/npu.c`: `ork_dyn_begin` / `ork_dyn_begin_mc` / `ork_dyn_progress` / `ork_dyn_halt` / `ork_dyn_end` /
+  `ork_dyn_append` (experimental) / `ork_dyn_spin_probe` (negative) / `ork_dyn_queue_*` / `ork_pc_*`.
+- Tools: `ork_dyn_test.c`, `ork_dyn_queue_bench.c`, `ork_pc_bench.c`, `dyn_spin_probe.c`, `steer_probe.c`,
+  `doorbell_id_probe.c`, `static_id_probe.c`.
+- Commits (`feat/tiered-i4-residence`): `b94a4aa` (API + queue), `b9ce004` (multi-core NONBLOCK),
+  `83ea8b2` (precompiled cache + spin negative result).

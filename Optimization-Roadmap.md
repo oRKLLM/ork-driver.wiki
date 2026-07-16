@@ -353,7 +353,7 @@ execution engine on top of a static DMA accelerator. Track it as such; do not ga
 not spin (Wall 3). (b) The refined "bounded treadmill + exit early" fixes Wall 3 (a large-`task_number` ring of
 replicated descriptors runs a clean bounded treadmill, ~1µs/task, up to ~13ms) — BUT the escape needs a live
 mid-submit patch, and that was measured NOT honored: patching descriptor[1000] of a 2000-ring 950µs ahead left the
-marker unwritten (Wall 2). **The job image is snapshotted at submit; DRAM patches are not re-read**, so userspace
+marker unwritten (Wall 2). ~~**The job image is snapshotted at submit; DRAM patches are not re-read**~~[^dyn16], so userspace
 can neither hold the NPU nor redirect it. **The craft build therefore targets the only feasible variant: a kernel
 between-task host callback** — the `accel/rocket` driver already re-arms each task on the completion IRQ (where the
 descriptors ARE re-read per task, in kernel space), so hook that to run the NEON requant before re-arming. Same
@@ -382,8 +382,8 @@ kernel round-trip per hop, keep the NPU in ONE continuous hardware chain that ne
   hot-patched **descriptor[1000]** (950µs / ~950 tasks ahead of the NPU) to a GEMM marker that writes `0x3000`,
   with a cache flush. Result: **`0x3000` stayed ZERO — patch NOT honored.** Same for patching the shared dummy
   **regcmd**'s output mid-run — not honored. So **the job image (task[] descriptor array AND regcmd) is snapshotted
-  at submit**; mid-submit DRAM patches are never re-read. A bigger ring can't help — it's not a prefetch-horizon
-  issue, the descriptors simply aren't re-fetched at all. This kills the userspace escape.
+  at submit**; ~~mid-submit DRAM patches are never re-read~~[^dyn16]. A bigger ring can't help — it's not a prefetch-horizon
+  issue, ~~the descriptors simply aren't re-fetched at all~~[^dyn16]. This kills the userspace **redirect** escape.
 - **Wall 3 — no free-running mode (hard, FATAL — now TESTED 2026-07-15).** ★ The "infinite treadmill" needs the
   HW to spin indefinitely. Directly probed it (`ORK_RESHAPE_SELFLOOP`): pointed the last chained task's `0x0010`
   next-regcmd descriptor **at its own regcmd** (a self-loop). Result: it **COMPLETED (rc=0, 132µs)**, same as the
@@ -394,6 +394,8 @@ kernel round-trip per hop, keep the NPU in ONE continuous hardware chain that ne
   test, **does not exist** — consistent with a fixed-function DMA pipeline. (Contrast: an *unterminated* `0x0010`
   pointing at a NEXT (garbage) regcmd DOES get walked → faults; so the HW follows the pointer but the task count
   still bounds the run.) **This is the fatal wall: you cannot hold the NPU in a userspace-controlled spin.**
+
+[^dyn16]: **Partially corrected 2026-07-16** — see [Exp-2026-07-16 Dynamic-Submit-API-and-Doorbell](Exp-2026-07-16-Dynamic-Submit-API-and-Doorbell). "Never re-read / not re-fetched at all" is too strong. A **`0x0014=0` halt-patch** written into a *not-yet-executed* program of a **forward** chain IS honored: the chain stops early (validated by `ork_dyn_halt`/`steer_probe` — `halt(8)` on a 16-op chain → 9/16 outputs). So a distinct forward program's regcmd *is* re-fetched at exec-time. What stays dead is **redirect/extend**, but the true cause is the immutable **`task_number` bound** (Wall 3), not "patches aren't read": a `0x0010` aimed forward-beyond-count aborts (`-22`), a backward self-loop completes instead of spinning. Net for the doorbell program: **per-op progress + early-exit (halt) are viable and shipped (`ork_dyn_*`, multi-core NONBLOCK `ork_dyn_begin_mc`); hold/redirect remain not viable** (the Tier-11 conclusion is unchanged — only its mechanism is corrected).
 
 **The feasible variant — a kernel between-task callback (recon'd 2026-07-15).** Do the same thing *in the driver*:
 the completion IRQ (`rknpu_isr → rknpu_job_done`) already re-arms the next chained task in kernel space — that IS a
