@@ -141,6 +141,56 @@ the doorbell — the NPU share hidden behind the CPU window at near-zero added t
 
 ---
 
+## 7b. M>1 and fp16 doorbell — what the completion word actually tracks
+
+Generalizing the doorbell from M=1 to **M>1** and from int8 to **fp16** exposed that "poll the last output
+element" is precision- and layout-specific. Findings (board `10.3.0.236`, `tools/ork_dyn_test.c` D=int8-M>1,
+E=fp16-M>1):
+
+- **int8 M>1 — poll every row's last col.** A single global-last-element (`M*N-1`) doorbell RACES: the M-tile
+  scheduler does *not* write row `M-1` col `N-1` strictly last across rows. Within a row the last col *is*
+  written last, so `ork_dyn_done_i` polls **all M rows' last cols** (M≤64, cheap). Validated D 16/16 across
+  ~80 runs (single-core A M=1 likewise). Commit `62e937c`.
+
+- **The fp16 "output write-order permutation" hypothesis is DISPROVEN.** A seed-ALL-elements + snapshot probe
+  (seed every `M*N` output word to the sentinel, fire the round, and the instant the row-last-col doorbell
+  reports done, snapshot which words are *still* sentinel) found **zero** elements written after their row's
+  last col. fp16 does **not** tile the output surface differently from int8; the doorbell word is correct.
+  (Cross-checked against the docs: `NPU-Quirks` records fp16 *mode/warm* and *`0x1040` schedule* miscompute
+  behavior, and the "C[0] correct / C[last] wrecked" coherency trap — but **no** fp16 output write-order
+  quirk. `rocket_registers.h`/NVDLA give the DPU output-stage `0x40xx` strides identically for both.)
+
+- **The real fp16 failures are coherency + cold-mode, not ordering.** Two effects, both fp16-only:
+  1. **Clean-before-write.** fp16 direct-output needs every output cache line **cleaned to DRAM before** the
+     NPU write (`dc cvac`), or dirty/stale host lines in the output *interior* race the NPU's writes and
+     corrupt it — the same DMA cache-coherency class as the `ORK_ZC_OUT` fix. `ORK_MC_SEED`'s fp16 branch now
+     seeds **every** element (not just last-cols). This alone moved E from computing wrong ~80 % of runs
+     (`out[0][0]=0x0`, "done" in ~14 µs) to `out[0][0]=0x44000000`=512.0 correct.
+  2. **In-submit drain.** fp16 `begin_mc` polls the real round to completion before returning (int8 stays
+     truly async — the doorbell win is int8's); deferring the first poll to `ork_dyn_end` let it read the
+     throwaway *warm* round's stale last-cols.
+
+- **Residual, unresolved: a systemic ~10–20 % "all-16-fail" race in the cold warm→real double-submit.** When
+  it fails, **every** task is wrong (not a random subset) — a whole-round mode mis-establish on the shared
+  per-core buffers, independent of the completion mechanism. **Not** fixed by re-`ork_npu_enter` between the
+  warm and real rounds, by full-surface warm-drain before reseed, or by extra settle (all tested). So fp16
+  `begin_mc` is **not yet reliably bit-exact and stays gated behind `ORK_DYN_F16`**; the default async path
+  is int8-only and correct. Likely next lever: a *blocking* fp16 warm submit (guarantees kernel retirement
+  before the real round) — untried here as it risks the EINVAL/soft-reset seen on blocking multi-task submits.
+
+- **mc `ork_dyn_end` fix (general).** The `500 µs-no-progress` early break in `end()` exists only to detect a
+  single-core `halt`/`append` that stopped a chain short — both reject `h->mc`. For an mc chain a plateau just
+  means cores haven't caught up, so the break bailed with `n<S`; it is now gated `!h->mc` (mc waits for
+  all-done or the 3 s hard timeout). Fixes a latent early-exit for mc chains (int8 and fp16).
+
+### Board incident
+One **hard wedge** (no ping/ssh) during a rapid-fire loop of the *flaky* fp16 test — the early-exit freed
+scratch buffers while the mis-executing fp16 job was still in flight (IOMMU fault). Recovered by an HA
+power-cycle of the `Rock 5B Plug` (no SPI corruption; back in ~90 s). Once fp16 drains to completion before
+free, back-to-back runs are clean.
+
+---
+
 ## 8. Board-safety note
 
 The `0x0010`-redirect probes (`append`, `spin`) each left the NPU/IOMMU fragile via repeated
