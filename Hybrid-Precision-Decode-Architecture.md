@@ -3,13 +3,27 @@
 *Design captured 2026-07-15. Status: format primitive built + measured. Supersedes the "stream the
 model through the NPU / JIT-int8-at-swap" framing.*
 
-> **Update (2026-07-15, measured — `tools/int5_probe.c`):** the free-inflate format is **NF4**, not
-> int5. int5's 5th-bit merge is **ALU-bound at M=1** (11.8 GB/s — *slower than int8*), so it's dropped
-> for decode. **NF4** (int4-index → int8 via a single `vqtbl` LUT) inflates at **full memory-bound
-> speed (22.7 GB/s = int4)** with better accuracy than uniform int4 (0.109 vs 0.156). The **CPU bulk
-> stays Q4_K** (already memory-bound + accurate, 0.071 — no refactor); **NF4 is the NPU offload tier's
-> format** (free inflate → int8 → W8A8, repack-free); **int8-storage** for any full-accuracy NPU tier.
-> The body below is the original int5 framing — read "int5" as "NF4 (free `vqtbl` inflate)".
+> **Update (2026-07-15, measured — `tools/int5_probe.c`):**
+>
+> **Storage is SINGULAR.** One ork-native format *per tensor*, on disk and in DRAM; **both engines
+> read the same bytes across both phases** (prefill NPU M>1, decode CPU M=1). Q4_K is only the GGUF
+> *source*, converted once at build — it is NOT in the runtime path (its block layout ≠ the NPU tile
+> layout, so it fails NPU prefill). The CPU therefore reads the ork-native format too (measured
+> memory-bound: NF4 `vqtbl` 22.7 GB/s, int4 nibble 23.4) — not a second Q4_K copy.
+>
+> **Format must be per-channel** (the NPU dequant is per-channel — it can't do Q4_K's per-block
+> scale), which sets the accuracy-per-bit ladder. **Tiered per-tensor by sensitivity + memory:**
+> **int8** (~0.01 rel-RMSE, *better* than Q4_K, native, 2× mem — sensitive tensors) · **NF4** (0.109,
+> free `vqtbl` inflate — bulk) · **int4** (0.156, free nibble — least-sensitive).
+>
+> **int5 DROPPED:** its 5th-bit merge is ALU-bound at M=1 (11.8 GB/s, *slower than int8*) — and since
+> the CPU decode reads the same shared bytes, int5 would slow decode. NF4 gives the free-inflate
+> accuracy step instead. Caveat: per-channel < per-block for equal bits, so the NF4/int4 bulk is
+> coarser than the Q4_K source — recovered via int8 on sensitive tensors + tier-map tuning; needs a
+> real-model PPL check.
+>
+> The body below is the original single-int5-format framing — read it as the tiered per-channel
+> ork-native scheme above (int8 / NF4 / int4), one orkpack, both engines/phases.
 
 The goal is to run a **>IOVA sparse-MoE model (the 35B-A3B)** faster by using **each engine at its
 precision optimum, concurrently**, on one shared weight format. It is a *hybrid*: the CPU and NPU
@@ -17,9 +31,10 @@ each do what their hardware is good at, on the same stored bytes, overlapped wit
 
 ## TL;DR
 
-- **NPU offload format: NF4** (int4-index nibble plane + per-channel codebook LUT), inflated to int8
-  by a single `vqtbl` — **measured memory-bound-free** (22.7 GB/s). CPU bulk **stays Q4_K**. *(Original
-  design proposed int5 nibble+MSB-plane for Q4_K-grade accuracy; measured ALU-bound at M=1 → dropped.)*
+- **One ork-native, per-channel, tiered storage format** (int8 / NF4 / int4 by sensitivity), converted
+  from the GGUF once at build. **Both engines read it, both phases** — no Q4_K at runtime, one DRAM
+  copy. NF4 inflates to int8 by a single `vqtbl` — **measured memory-bound-free** (22.7 GB/s).
+  *(int5 was proposed for Q4_K-grade accuracy; measured ALU-bound at M=1 → dropped.)*
 - **CPU / NEON = the flexible engine.** It inflates the stored int5 to a working container *for
   free in-register* (the ALU work hides behind DRAM latency) and runs **any WxAy** the tier needs
   (W4A5, W5A8, …). It owns the **precision-sensitive** bulk of decode.
@@ -129,6 +144,6 @@ The win is **aggregate throughput** (more work done in the same window), not per
 - **W4A4 is not required to ship** — W8A8 covers accuracy; W4A4 is the zero-copy optimization for
   the least-sensitive slice, gated on the int4-activation coherence research
   ([Hadamard-Int4-Accuracy](Exp-2026-06-13-Hadamard-Int4-Accuracy): per-channel W4A4 = PPL 104).
-- **Do not convert the CPU off Q4_K for a speed win** — ork-int4 CPU is only ~1.06–1.12× (parity);
-  the reason to move to int5 is the **shared inflate-friendly format** (kill the repack), not CPU
-  speed. Parity with ggml is fine.
+- **The CPU move off Q4_K is not for speed** — ork-native CPU is only ~parity with ggml Q4_K
+  (measured 1.06–1.12×). It's mandatory for the **single shared per-channel format** the NPU can
+  consume without a repack. Parity is fine; the win is one coherent format, not CPU throughput.
