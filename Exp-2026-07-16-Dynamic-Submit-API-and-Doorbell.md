@@ -177,12 +177,26 @@ E=fp16-M>1):
   before reseed (regressed to 19/25), extra post-round settle (18/20), and — decisively — a **blocking**
   (NONBLOCK-flag-dropped) fp16 warm submit that *guarantees* the warm job retires before the real round: it
   ran clean (no EINVAL/soft-reset on the mc path, `task_number=P` per core) but **regressed reliability to
-  ~53 % (8/15)**. A blocking warm making it *worse* rules out the handoff — the failure is **intrinsic to the
-  concurrent multi-core fp16 NONBLOCK real round itself** (cold-start-stale amplified across 3 cores). fp16
-  computes bit-exact when the real round is polled to completion in-place (probe: 16/16) but the fast async
-  mc path is not reliably so. So fp16 `begin_mc` **stays gated behind `ORK_DYN_F16`**; the default async path
-  is int8-only and correct. Open lever: understand why the 3-core concurrent fp16 real round mis-executes
-  (single-core fp16 async, or a per-core serialize, may be the reliable subset — untested).
+  ~53 % (8/15)**. Two further levers, prompted by "we already have chains that swap int8↔fp16 reliably
+  (`run_multicore`/`run_stream_f16`) — what do they do differently?", were then ported into `begin_mc` and
+  **both plateau at ~85 %, no better than the NONBLOCK doorbell**:
+  - **Blocking establishment = `run_multicore`'s exact protocol** — `reps = mwarm?1:2` BLOCKING passes per
+    core (`flags` w/o `0x2`), `bsync FROM_DEVICE` after each, same HW-chain + `ork_ppflags()`=0x5 ping-pong:
+    **21/25 (84 %)**. (Confirms ping-pong and HW-chaining are NOT the differentiators — `run_multicore` uses
+    both and is reliable.)
+  - **SW-chain handoff** — submit each task standalone (`task_number=1`, `subcore_task={p,1}`, no in-regcmd
+    `0x0010/0x0014` walk) instead of HW-chaining `P`: **also flaky (12/16 seen)**.
+
+  So the residual fp16 flakiness is **not** the warm handoff, **not** blocking-vs-NONBLOCK, and **not** the
+  HW-chain-vs-SW-chain handoff — porting each piece of the proven `run_multicore` path individually does not
+  transfer its reliability. What `run_multicore` has that `begin_mc` does not is the *whole* execution
+  structure (per-core **pthreads** running concurrently, per-core **scratch `CC`** + a scatter-copy to the
+  caller's buffer, and N-slice chains), not any single submit-flag/handoff knob. fp16 computes bit-exact when
+  the real round is polled to completion in-place (probe: 16/16); the divergence is in the fast in-`begin_mc`
+  path. So fp16 `begin_mc` **stays gated behind `ORK_DYN_F16`**; the default async path is int8-only and
+  correct, and callers needing fp16 multi-core should use the proven **sync** `run_multicore`/`run_stream_f16`
+  (the async doorbell is an int8 decode lever). Open lever: give `begin_mc` fp16 its own per-core scratch +
+  threaded structure (i.e. become `run_multicore` with a doorbell) rather than reuse the int8 in-place chain.
 
 - **mc `ork_dyn_end` fix (general).** The `500 µs-no-progress` early break in `end()` exists only to detect a
   single-core `halt`/`append` that stopped a chain short — both reject `h->mc`. For an mc chain a plateau just
