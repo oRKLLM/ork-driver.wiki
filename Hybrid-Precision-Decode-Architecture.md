@@ -24,6 +24,25 @@ model through the NPU / JIT-int8-at-swap" framing.*
 >
 > The body below is the original single-int5-format framing — read it as the tiered per-channel
 > ork-native scheme above (int8 / NF4 / int4), one orkpack, both engines/phases.
+>
+> **Bit-need routes the engine (2026-07-15).** The NPU has exactly two native widths — int4 (W4A4)
+> and int8 (W8A8). The CPU is flexible, so it is the *only* engine that can process the in-between
+> widths at native precision — no upcast to int8 needed. So a tensor's required bit-width picks its
+> engine. But only **int4 (nibble) and int8 (byte) inflate for FREE** (byte-aligned, hides behind
+> DRAM); **int5/int6/int7 are sub-byte non-nibble → cross-byte bit extraction → ALU-bound at M=1**
+> (int5 measured 1.29× int8 *time*, slower than int8 despite fewer bits). So the width ladder:
+>
+> | width | inflate | engine | note |
+> |---|---|---|---|
+> | int4 | free (nibble / NF4 `vqtbl`) | NPU or CPU | bulk / least-sensitive |
+> | int5 | ALU-priced | CPU-only | −37.5% vs int8; memory lever |
+> | int6 | ALU-priced | CPU-only | −25% vs int8; memory lever |
+> | int7 | ALU-priced | — skip | only −12.5% vs int8 → just use int8 |
+> | int8 | free (byte) | NPU or CPU | sensitive; native W8A8, ~0.01 acc |
+>
+> int5/int6 are deliberate **memory levers** for sensitive CPU-only tensors (spend exact bits, don't
+> upcast) — worth it where footprint > that tensor's decode speed; the ALU cost is small since they're
+> a sensitive minority. int7 is not worth a format. Only 4 and 8 are free.
 
 The goal is to run a **>IOVA sparse-MoE model (the 35B-A3B)** faster by using **each engine at its
 precision optimum, concurrently**, on one shared weight format. It is a *hybrid*: the CPU and NPU
