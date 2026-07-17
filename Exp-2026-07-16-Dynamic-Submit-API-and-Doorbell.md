@@ -189,11 +189,22 @@ E=fp16-M>1):
   - **Neutral all-zero fp16 "MAC-array reset" primer(s)** between warm and real (a K=512,N=16 zero matmul
     submitted `n×` per core, blocking): 1×=flaky (10/16), 2×=18/20, **4×=13/20**. Non-monotonic and inside
     the noise band — the 2× "90 %" was luck, not signal; priming the MAC array does not control the failure.
+  - **SDP-stage primer** (a neutral all-zero `ork_npu_ewmul_f16` + re-establish fp16 matmul mode + cold
+    re-warm, before the real round): **1/4 — worse.** Priming the output-processor stage does not help either.
+  - **Per-core scratch + copy-back structure** (force `direct=0` so each core writes its own `mcc[i]`
+    scratch, single-threaded copy-back in `end()` — i.e. `run_multicore`'s output structure instead of the
+    shared in-place buffer): **4/20 (20 %) — dramatically WORSE.** So the shared-in-place output buffer is
+    *not* the culprit; the direct in-place path is in fact the best fp16 config found (~85 %).
 
   So the residual fp16 flakiness is **not** the warm handoff, **not** blocking-vs-NONBLOCK, **not** the
-  HW-chain-vs-SW-chain handoff, and **not** MAC-array carryover (dummy primers) — porting each piece of the
-  proven `run_multicore` path individually, and every pipeline-state-reset idea, leaves it in the same noisy
-  ~65–90 % band. The failure is timing/state-dependent in a way host-side priming does not reach. What `run_multicore` has that `begin_mc` does not is the *whole* execution
+  HW-chain-vs-SW-chain handoff, **not** MAC-array carryover (matmul primers), **not** SDP-stage carryover
+  (ewmul primer), and **not** the shared in-place output buffer (per-core scratch is *worse*). Across ~10
+  distinct establishment/handoff/priming/structure hypotheses the direct-in-place NONBLOCK path (~85 %) is
+  the best; nothing reaches bit-exact reliability. The failure is timing/state-dependent in a way no
+  host-side ordering, priming, or output-placement change reaches — the reliability that `run_multicore` has
+  comes from its *whole* concurrent-pthreads execution model, not any transplantable knob. **Verdict:** fp16
+  multi-core is a job for the proven **sync** `run_multicore`/`run_stream_f16`; the async doorbell stays an
+  **int8** lever and fp16 `begin_mc` stays gated. (Definitive resting point, ~10 hypotheses exhausted.) What `run_multicore` has that `begin_mc` does not is the *whole* execution
   structure (per-core **pthreads** running concurrently, per-core **scratch `CC`** + a scatter-copy to the
   caller's buffer, and N-slice chains), not any single submit-flag/handoff knob. fp16 computes bit-exact when
   the real round is polled to completion in-place (probe: 16/16); the divergence is in the fast in-`begin_mc`
