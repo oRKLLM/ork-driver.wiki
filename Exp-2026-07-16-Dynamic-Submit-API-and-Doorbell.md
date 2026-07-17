@@ -186,10 +186,14 @@ E=fp16-M>1):
     both and is reliable.)
   - **SW-chain handoff** — submit each task standalone (`task_number=1`, `subcore_task={p,1}`, no in-regcmd
     `0x0010/0x0014` walk) instead of HW-chaining `P`: **also flaky (12/16 seen)**.
+  - **Neutral all-zero fp16 "MAC-array reset" primer(s)** between warm and real (a K=512,N=16 zero matmul
+    submitted `n×` per core, blocking): 1×=flaky (10/16), 2×=18/20, **4×=13/20**. Non-monotonic and inside
+    the noise band — the 2× "90 %" was luck, not signal; priming the MAC array does not control the failure.
 
-  So the residual fp16 flakiness is **not** the warm handoff, **not** blocking-vs-NONBLOCK, and **not** the
-  HW-chain-vs-SW-chain handoff — porting each piece of the proven `run_multicore` path individually does not
-  transfer its reliability. What `run_multicore` has that `begin_mc` does not is the *whole* execution
+  So the residual fp16 flakiness is **not** the warm handoff, **not** blocking-vs-NONBLOCK, **not** the
+  HW-chain-vs-SW-chain handoff, and **not** MAC-array carryover (dummy primers) — porting each piece of the
+  proven `run_multicore` path individually, and every pipeline-state-reset idea, leaves it in the same noisy
+  ~65–90 % band. The failure is timing/state-dependent in a way host-side priming does not reach. What `run_multicore` has that `begin_mc` does not is the *whole* execution
   structure (per-core **pthreads** running concurrently, per-core **scratch `CC`** + a scatter-copy to the
   caller's buffer, and N-slice chains), not any single submit-flag/handoff knob. fp16 computes bit-exact when
   the real round is polled to completion in-place (probe: 16/16); the divergence is in the fast in-`begin_mc`
