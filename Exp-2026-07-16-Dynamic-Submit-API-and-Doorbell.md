@@ -218,6 +218,28 @@ E=fp16-M>1):
   means cores haven't caught up, so the break bailed with `n<S`; it is now gated `!h->mc` (mc waits for
   all-done or the 3 s hard timeout). Fixes a latent early-exit for mc chains (int8 and fp16).
 
+### The failure is a K-reduction SHORT-COUNT (not coherency) — the actual mechanism
+
+Classifying every output element on a failing run (`tools/ork_dyn_test.c` E, A=B=1 so each dot must = 512.0)
+pins the nature down precisely — **no** element is ever sentinel(unwritten), zero, or random garbage; every
+wrong value is **512.0 minus an exact multiple of 32**:
+
+| mode | signature | arithmetic |
+|---|---|---|
+| systemic 0/16 | ALL 8192 elems = **320.0** (`0x43a00000`) uniformly | 512 − 192 = 512 − **6×32** |
+| near-miss 15/16 | exactly one M-row (256 elems) = **480.0** (`0x43f00000`) | 512 − 32 = 512 − **1×32** |
+
+fp16 reduces K in **K/32 = 16 passes** (`0x201:0x1044 = K/32`); a value of `512 − n·32` is the reduction
+**dropping `n` of the 16 K-sub-blocks**. So the fp16 mc failure is an **arithmetic under-accumulation in
+the K-reduction schedule** (`0x201:0x1040`/`0x1010` — the fp16 M-scheduler / CBUF-residency regs
+`NPU-Quirks` already flags as fp16's load-bearing/fragile ones), **not** a doorbell, cache-coherency, or
+mode-establishment fault. Systemic = the whole round under-counts K uniformly (a global-schedule miss);
+near-miss = a single M-row's reduction drops one block. This is why *none* of the ~10 establishment/handoff/
+priming/structure levers helped — they can't fix a reduction that drops K-blocks. **Next lever (grounded,
+untested): the fp16 concurrent path's CBUF residency / `0x1040` K-schedule** — e.g. force full-K residency
+(`0x1010`) or sweep `0x1040` via `ork_f16_fuzz_add(0x201,0x1040,·)` for the M=2 concurrent case; the win
+that made `run_multicore` fp16 reliable may simply be that its per-core layout keeps the full K resident.
+
 ### Board incident
 One **hard wedge** (no ping/ssh) during a rapid-fire loop of the *flaky* fp16 test — the early-exit freed
 scratch buffers while the mis-executing fp16 job was still in flight (IOMMU fault). Recovered by an HA
