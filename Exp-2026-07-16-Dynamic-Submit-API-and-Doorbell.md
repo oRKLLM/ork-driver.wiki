@@ -240,6 +240,35 @@ untested): the fp16 concurrent path's CBUF residency / `0x1040` K-schedule** —
 (`0x1010`) or sweep `0x1040` via `ork_f16_fuzz_add(0x201,0x1040,·)` for the M=2 concurrent case; the win
 that made `run_multicore` fp16 reliable may simply be that its per-core layout keeps the full K resident.
 
+### Desk register comparison vs the reliable path — the K-schedule regs are IDENTICAL
+
+Following the short-count classification, the K-reduction registers were compared **desk-first** (logged from
+`synth()` via `ORK_SYNTH_LOG`) between `begin_mc`'s fp16 path and the reliable make-test fp16 path, for the
+E-test shape (K=512, N=256, M=2):
+
+- `begin_mc` fp16: `synth(mc=2, K=512, sched=1, cbuf=32768)` → **`0x1040=162 (0xa2)`, `0x1010=48`,
+  `0x1044(Kpass)=16`**.
+- `synth()` is a **shared** function; `run_multicore` calls it with the same `mc`/`K`/`sched`, and `0x1040`
+  depends only on `K` (`mg=1` for `mc≤64`), `0x1010` on `min(mc+1,R)` with `R=pow2⌊cbuf/K⌋≥3`. So for this
+  shape **the two paths produce byte-identical K-schedule registers.** "Match the reliable config" does not
+  apply — the config already matches.
+- **But the reliable make-test fp16 shapes never exercise K=512/sched=1 M>1.** `test_matmul`'s fp16 runs
+  K=1536/2048 → **`sched=0`** (K=1536 non-pow2; K≥2048 out of the `[128,2048)` window). So the fragile
+  `sched=1` `0x1040` M>1 fp16 path is not validated-reliable *anywhere*; `begin_mc` is using an unproven
+  fragile path, not diverging from a proven one.
+
+**Two register-grounded board experiments then ruled out the schedule value and concurrency** (paced, no
+wedge): forcing **`sched=0`** for `begin_mc` fp16 (`0x1010=48`, no `0x1040=162` override) → still flaky
+(4/16, 0/16, 10/16); forcing **single-core** (`nc=1`, no 3-core DMA contention) → **also** flaky (13/20).
+So the short-count is **not** the `0x1040` value and **not** cross-core concurrency. Since the systemic mode
+is *uniform* (all 16 tasks drop the same last 6 K-blocks → 320) and it persists single-core, the residual is
+a **runtime weight/activation-DMA-vs-reduction race intrinsic to `begin_mc`'s chained fp16 setup** — the
+K-blocks the MAC consumes aren't all delivered, non-deterministically — which the standalone `probe_f16_mm`
+(task_number=1, ACT_RESET-per-call, 2 blocking reps) avoids but no `begin_mc`-shaped variant reproduced.
+`probe_f16_mm` stages the activation identically (raw `[M][K]`), so it is not an activation-layout bug.
+**Net: registers are not the lever; fp16 stays gated. Deeper root-cause = why the chained fp16 reduction
+intermittently under-consumes K, a runtime-DMA question left open.**
+
 ### Board incident
 One **hard wedge** (no ping/ssh) during a rapid-fire loop of the *flaky* fp16 test — the early-exit freed
 scratch buffers while the mis-executing fp16 job was still in flight (IOMMU fault). Recovered by an HA
