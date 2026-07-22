@@ -151,6 +151,23 @@ The single-op large-K scheduler for general M (M>R) follows a **nonlinear CBUF h
      hang in `rknpu_job_next` with **IRQs disabled + RCU stall** (hard hang, power-cycle required).
      RESET after any wedge before the next submit; never storm concurrent submits over wedging values.
   Validated working on all 3 cores; gives 1.69× decode (see [Performance](Performance)).
+- **Parallel per-core doorbell submit — the completion POLL is the cost, not the submit.** When the
+  wide-K (K-split, `oSk>1`, e.g. ffn_down K>4096) colsplit is fanned to per-core parallel threads (each
+  thread submits AND drains its own core, like the mcworker), the **submits complete in ~600µs/core**
+  (confirmed by per-submit timing) — but `ork_dyn_end`'s shared completion poll then re-scans the
+  `[Sk][M][Ncore]` partial surface and **hits its ~300ms miss-timeout** (its sentinel scan can't confirm
+  "done" on that surface's write-order, even though the HW already finished), adding ~500ms/matmul →
+  wide-K prefill collapses to ~10 t/s while the identical job on the blocking mcworker runs at ~150 t/s.
+  **Fix:** once the per-core workers have already drained every core, set a `prepolled` flag so
+  `ork_dyn_end` SKIPS its (now-redundant) poll and goes straight to the host-accumulate. Result: 9 → 146 t/s.
+  **Debugging trap (2026-07-22, cost a full day):** every structural hypothesis tested NEGATIVE — buffer
+  count (`ORK_CONSOLIDATE_I8`), XSPEC profile (`XP_MC_MM` vs `XP_CHAIN_NT`), the nonblock `0x2` flag
+  (blocking colsplit was *also* slow; nonblock mcworker was *fast*), thread parallelism, the submit
+  barrier, and poll-scan cost. A **regcmd byte-diff** proved the two paths' programs identical (only the
+  weight address, reg `0x1110`, differed run-to-run). Only **per-submit vs `ork_dyn_end`-elapsed timing**
+  (~600µs submits vs ~502ms poll, NPU load 0% during the stall) localized it to the poll. Lesson: when a
+  job is fast blocking but slow on the async doorbell with an *identical* regcmd, suspect the
+  **completion-detection path**, not the submit — time the submit and the poll separately first.
 
 ## Methodology
 
