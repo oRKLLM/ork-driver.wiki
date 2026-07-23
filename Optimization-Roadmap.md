@@ -538,6 +538,58 @@ Go-criterion: worth building (NONBLOCK is **stock, no reflash**) for any dispatc
 (MoE/streaming) AND possibly serial decode. Remaining to realize: DRAM-doorbell completion (coherent poll) + wire
 the requant into the spin; queue behavior + async correctness already validated.
 
+## <a name="tier-12"></a>Tier 12 — Heterogeneous CPU+NPU doorbell dispatcher (route to the most-efficient available resource) ⬜
+
+**The vision:** one doorbell-driven scheduler that spins **both** the CPU worker pool **and** the NPU cores, and
+routes each unit of work (per-head / per-op / per-layer) to whichever resource is **most efficient AND available**
+right now — overlapping CPU and NPU rather than the current either/or backend split. The per-resource cost model is
+seeded by measured crossovers; occupancy/queue-depth breaks ties so no resource idles while the other is saturated.
+Generalizes [Tier 6's async round-robin stream](#tier-6) (NPU-only, ~3×) and rides [Tier 11's NONBLOCK doorbell
+primitive](#tier-11); it's the concrete engine behind [Heterogeneous-Serving-and-Scheduling](Heterogeneous-Serving-and-Scheduling).
+
+- ✅ **12a. Concurrent multi-core chain dispatch (`ork_mm_run_chains_rr`).** N homogeneous fused chains dispatched
+  round-robin across all NPU cores at once, each on its own per-core scratch (work-stealing over the worker pool).
+  Coherent, `make test`-gated (`chainrr_conc_probe`). Prefill attention chains **2.5×** over single-core NPU
+  (`chainrr_bench_probe`, flat vs queue depth — DRAM-read bound, not overhead).
+- ✅ **12b. Context-length crossover measured (the routing signal).** `attn_decode_bench_probe`: decode attention
+  (Nq=1/head) on the NPU rr chain vs CPU scalar — NPU is submit/weight-read bound at short context (tie @ L≈512) and
+  pulls ahead as context grows (**2.6× @L=1024, 4.2× @L=2048**, flat NPU line vs linear CPU). ⇒ route long-context
+  work to the NPU, short to CPU.
+- ✅ **12c. Static gate landed as the placeholder** (`examples/decode.c`, `ORK_ATTN_NPU_MIN_CTX`, default keeps short
+  contexts on CPU). This is the seam the dispatcher replaces — a per-call, either/or, context-length-only branch.
+- ⬜ **12d. The dispatcher proper.** Replace the static gate with a scheduler that (i) owns both pools, (ii) routes
+  by the cost model (context length + op shape) *and* live occupancy so CPU and NPU run **concurrently/overlapped**,
+  (iii) uses the doorbell NONBLOCK submit so the NPU side is async and the CPU side isn't blocked waiting. Needs an
+  async cross-stream submit path (Tier 11) + the CPU threadpool made dispatchable alongside the NPU cores.
+- ✅ **12e. Numeric enablement — DONE via HOST-SPLIT** (`examples/decode.c:attn_decode_npu`, `tools/attn_decode_bench_probe`).
+  The fused chain can't do per-head max-subtraction (no host step between on-chip QK^T→exp; `set_i8_out8` has no
+  bias; the only lever is the exp SDP `idx_off` at npu.c:7430, which needs on-device fixed-point calibration —
+  deferred to the prefill/fused track). Instead: **NPU does the two matmuls (QK^T, e.V) per head, host does the
+  `[1,L]` softmax in fp with a real per-head max-subtraction.** Correct for ARBITRARY (signed) scores — validated
+  coherent (rel-err **0.0053** @ L=512, NH=32), no post-max precondition. Underflow fix: quantize softmax weights
+  with `ws=127/max(weight)` (a fixed `ws=127` rounds the ~1/L weights to 0). int8 caveat handled: the 0x1040 sched
+  zeroes output for K<256, so the e.V leg guards `L≥256` → CPU below that.
+- ✅ **12f. Resident K/V — payoff proven + append API BUILT & VALIDATED** (`ork_kv_resident_alloc`/`ork_kv_append`/
+  `ork_kv_resident_free` in npu.c; `kv_append_probe`). Per-key append writes only the new key's tile bytes into the
+  packed weights (no repack): validated **BIT-IDENTICAL to full-repack** (max|diff|=0) at L=512 (single-tile V) and
+  L=2048 (multi-tile V), coherent vs CPU (rel-err 0.003-0.004). Bug found: the M=1 matmul reads the full-K blob
+  **Bf**, not the K-sliced Bb — must write Bf (authoritative). Remaining: wire `ork_kv_*` into a real decode
+  KV-cache lifecycle (per layer/head resident weights, append per token) + lift the gate — folds into 12d. Below is
+  the earlier payoff evidence that motivated it:
+- 📊 **12f payoff (resident-K/V perf model).** Per-step repacking is the
+  whole problem: with K/V **resident** (pack-once, per-step = matmuls only) the host-split decode attention is
+  coherent (rel-err 0.005, arbitrary scores) and **beats CPU 1.88× @L=512, 3.40× @L=1024, 7.32× @L=2048** (NH=32,
+  HD=128 — `attn_decode_bench_probe`), vs perf-NEGATIVE (~15× slower) when repacking every step. So resident K/V
+  is decisively worth it. Remaining = a **library-level resident-KV-append API** (a probe can't do it — writing the
+  new key into the packed tile needs an internal `bsync`). Design (tiling `bb[nt·KT·1024 + kt·1024 + nl·32 + kk]`,
+  nt=n/32 kt=k/32 nl=n%32 kk=k%32): **K^T appends cleanly** — K=Kp=512 fixed so KT=16, a new key is a new N-column
+  (nt=key/32) that appends at the end; the QK^T matmul runs N=roundup(L,32) (only current keys). **V needs
+  fixed-stride** — its K=L (contraction) grows, changing the nt-stride, so size V for a chunk/Lmax (KT fixed),
+  zero-pad, append the new row at kt=key/32, and run e.V with K=chunk (zeros beyond L contribute 0); re-tile only
+  on chunk growth. Scales: per-key `ks` for K (host dequants each score column), uniform `vs` for V (a per-key V
+  scale would mix in the e.V sum). Then wire the resident buffers into the decode KV-cache lifecycle + lift the
+  gate. Folds into the 12d dispatcher (resident KV + concurrent heads).
+
 ## Progress log
 
 _(entries added as steps complete, newest first; each links to its experiment writeup)_
