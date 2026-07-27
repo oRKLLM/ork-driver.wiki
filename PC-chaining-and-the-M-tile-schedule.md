@@ -55,6 +55,15 @@ The remaining gap to rkllm is **per-submit compute efficiency** — the per-row 
 M-per-submit amortization. Raising `R` needs a smaller per-row working set (K-tiling CBUF residency),
 a separate and harder lever.
 
+## Follow-up: the wide-K (K > kmax) K-slice optimum
+
+The above is the **full-K (K ≤ 4096, `Bf`)** path. The wide-K K-slice accumulate path (e.g. 7B
+`ffn_down` K=18944) has its own M-tile/schedule story, swept in
+**[Exp-2026-07-27 K-Slice-Size Sweep](Exp-2026-07-27-K-Slice-Size-Sweep-and-the-Sched-Optimum)**:
+the same `sched=(Kp==1024||Kp==512)` flag gates the big `mg_max*64` M-tile there too, so **`KS=1024`
+is a provable optimum** (all other slice sizes drop to `sched=0` → a ~54-row M-tile → ~5× weight
+re-stream). `KS` is not a lever; the live one is pipelining the host partial-accumulate (1.69× ceiling).
+
 ## Related, now-superseded prototypes
 
 Two sibling levers from the same 2026-06-29 exploration were **integrated into mainline** and their
