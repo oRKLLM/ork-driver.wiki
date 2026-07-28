@@ -1,0 +1,102 @@
+# M-fold schedule RE + the CBUF-bank-capacity mechanism (why a single submit reduces a partial K)
+
+Board work on RK3588 (10.3.0.236). This entry reverse-engineers rkllm's **M-folded int8 matmul
+schedule** (the per-program-faster int8 path we captured), reconciles it against the mainline
+`accel/rocket` register names, and — most importantly — decodes the mechanism behind a puzzling
+result (a single submit reducing only *part* of K) that turns out to name a whole class of registers
+we had mislabeled.
+
+## TL;DR
+
+- rkllm's faster int8 program **folds M into the CNA WIDTH dimension** and uses an **NC1HWC2** feature
+  layout (C2=16). We reverse-engineered the full register delta vs ork's `synth_i8` (confirmed at M=2
+  and M=24) and built `synth_i8_mfold`, which reproduces rkllm's captured regcmd **bit-for-bit**.
+- Trying to run it as a **single task** (ork emits one task; rkllm emits a multi-task chain) computes
+  a **deterministic but partial** result: all-ones A·W at M=16/K=3584 gives a uniform **2400**, not
+  3584. This is **not** corruption — it is exactly **2400 = 150 of the 224 input channel-surfaces**.
+- Root cause, via `rocket_registers.h`: the registers we'd been calling a "schedule" are the **CBUF
+  bank/entry allocation**. `0x1040 = CNA_CBUF_CON0` (`DATA_BANK`/`WEIGHT_BANK`/`FC_DATA_BANK`);
+  `0x1044 = CNA_CBUF_CON1` (`DATA_ENTRIES`). A single submit reduces exactly **`DATA_BANK ×
+  bank_capacity`** contraction elements. mfold allocates `DATA_BANK=3` → ~2400.
+- Consequence: a single submit is correct only when the bank capacity **equals** K. `capacity < K`
+  truncates (completes, partial); `capacity > K` over-runs (stalls). The capacity steps
+  (~2400/3200/4000 at M=16) never hit K=3584, and raising `DATA_BANK` steals the ~11 `WEIGHT_BANK`s
+  the weight needs — **the fixed 12-bank trade-off that forces rkllm's K-slice chain.** mfold's
+  ~1.6×/program advantage therefore *requires* the accumulation chain; it is not a standalone kernel.
+
+## The M-fold register delta (vs `synth_i8`, rocket-named)
+
+Confirmed by diffing ork's `synth_i8` output against rkllm's captured regcmd at **M=2 and M=24**
+(same K=3584, N=1216), then rebuilt as `synth_i8_mfold` (a delta on the `synth_i8` baseline):
+
+| reg | rocket name | ork `synth_i8` | mfold (rkllm) | meaning |
+|-----|-------------|----------------|---------------|---------|
+| `0x1020` | `CNA_DATA_SIZE0` | `(1<<16)\|M` (W=1,H=M) | `(M<<16)\|1` (W=M,H=1) | **M folded into WIDTH** |
+| `0x1084` | `CNA_DATA_SIZE0` (mirror) | `(1<<16)\|M` | `(M<<16)\|1` | ditto |
+| `0x1028` | CNA batch/atomics | 1 | M | |
+| `0x100c` | `CNA_CONV_CON1` | `0x20000000` (int32-out) | `0x20000000` (int32-out) | (int8-out capture had 0) |
+| `0x1010` | `CNA_CONV_CON2` | `16·rows` (grains) | `0x20` (FEATURE_GRAINS=2) | |
+| `0x1040` | `CNA_CBUF_CON0` | `0xb1` (DATA_BANK=1) | `0x93` (DATA_BANK=3) | **CBUF bank split** |
+| `0x1044` | `CNA_CBUF_CON1` | `ceil(K/64)`=56 | `(K/64)·M`=896 | **DATA_ENTRIES** |
+| `0x107c` | `CNA_DMA_CON1` | `K/16`=224 | `4·M`=64 | input DMA burst/stride |
+| `0x1080` | `CNA_DMA_CON2` | 0 | `(W·C2)/8` (8-byte units) | input surface stride |
+| `0x4030/0x4034` | `DPU_DATA_CUBE_WIDTH/HEIGHT` | H=M | **W=M-1, H=0** | output cube (M in width) |
+| `0x405c/0x3014` | WDMA size / dst | (M-1)<<16 | (M-1) | output width |
+| `0x4024` | `DPU_DST_SURF_STRIDE` | linear | `M·16·elsz` | NC1HWC2 out surface stride |
+| `0x4038` | `DPU_DATA_CUBE_NOTCH_ADDR` | `((s/4-1)<<16)\|(N/4-1)` | 0 | NC1HWC2 (no notch) |
+| `0x40c0` | `DPU_SURFACE_ADD` | small const | **absolute output IOVA** | see wedge note |
+
+Feature layout (host packer/de-tiler), NVDLA NC1HWC2, `FEATURE_ATOMIC=16`:
+`A[M,K] → [C1=⌈K/16⌉][H=1][W=M][C2=16]`, `off(m,k) = (k/16)·M·16 + m·16 + (k%16)`; C output the same
+with C=N. **Weight layout is unchanged** — identical to ork's `ork_mm_pack_i8` (`[⌈N/32⌉][⌈K/32⌉][32]
+[32]`, raw signed int8, no zero-point), matching Mesa `rkt_coefs.c`.
+
+## The wild descriptor: `0x40c0 = DPU_SURFACE_ADD` is an absolute output IOVA
+
+`rocket_job.c` confirms addresses are **baked absolute into the regcmd — no kernel relocation**. Of the
+four address-bearing regs in the mfold program, our replay harness patched three (`0x1070` A,
+`0x1110` weight, `0x4020` `DPU_DST_BASE_ADDR`) but left **`0x40c0` at a bogus size value** → the WDMA
+wrote to an unmapped low IOVA → **AXI bus hang / hard wedge** (unfixable by buffer oversizing — the
+address isn't near any buffer). **Fix:** treat `0x40c0` as an output IOVA (patch it to the C base).
+With that fix the mfold submit fails *soft* (errno-110 timeout + self-heal) instead of hard-wedging —
+the difference between "needs a plug power-cycle" and "recoverable". See
+[NPU-Quirks](NPU-Quirks) and [Exp-2026-07-15 NPU Hard-Wedge Circumstances](Exp-2026-07-15-NPU-Hard-Wedge-Circumstances).
+
+## The CBUF-bank-capacity mechanism (the real reason for the partial reduction)
+
+All-ones A·W makes the output equal the **accumulation count** (independent of layout). Measured on
+silicon at M=16, K=3584 (all values uniform across the output):
+
+| `0x1040` (`CBUF_CON0`) | `DATA_BANK` | capacity vs K | result |
+|---|---|---|---|
+| `0x93` (mfold) | 3 | ~2400 `< 3584` | **truncates → 2400** (completes) |
+| `0x75` (override) | 5 | ~4000 `> 3584` | **over-runs → stall** (errno-110) |
+| small M (2/8/12) | 2–3 | capacity `> K` | **stall** |
+
+So a single submit reduces **exactly `DATA_BANK × bank_capacity`** channels. `capacity < K` → truncate;
+`capacity > K` → stall; `capacity == K` → correct. ork's *normal* path instead sets `DATA_BANK=1,
+WEIGHT_BANK=11` (weight-resident) and **streams** the full K through one data bank — which is why it is
+correct for any K. **The `0x1040` "M-tile schedule" base-slope formula in the ISA reference is exactly
+this bank allocation:** each `−0x0f` step is `(DATA_BANK+1, WEIGHT_BANK−1)` (bits `[3:0]`/`[7:4]`).
+
+Because the bank-capacity steps never equal an arbitrary K, and stealing banks for data evicts the
+resident weight, **a single submit cannot cover a general K** — which is precisely why the vendor
+chains (each task = one bank-full, accumulate). This is the mechanistic reason mfold is a
+**K-slice-chained kernel**, not a standalone matmul.
+
+## Status / verdict
+
+- `synth_i8_mfold` is **RE-complete and synth-proven** (reproduces rkllm bit-for-bit), board-safe
+  (soft-fail) with the `0x40c0` fix, and its partial-reduction behavior is **fully explained** by the
+  CBUF bank model.
+- **Not yet a usable matmul**: realizing the ~1.6×/program advantage requires implementing the
+  multi-submit **K-slice accumulation chain**. That is a large build, and the payoff is speculative —
+  ork already **beats** rkllm on 7B prefill (see Performance). Banked as a documented, chain-required
+  candidate for a future shape→(schedule, tiling, precision) selector.
+- **Register-naming correction** (feeds the ork-driver register-remap refactor): `0x1040`=`CBUF_CON0`,
+  `0x1044`=`CBUF_CON1 DATA_ENTRIES`, `0x107c`=`DMA_CON1`, `0x1080`=`DMA_CON2`, `0x1024`=`DATAIN_CHANNEL`,
+  `0x1088`=`FC_DATA_SIZE1.DMA_CHANNEL`, `0x40c0`=`DPU_SURFACE_ADD` (output IOVA). See the corrected
+  rows in [regcmd ISA Reference](regcmd-ISA-Reference).
+
+Code: ork-driver `src/npu.c` `synth_i8_mfold` + `ork_npu_synth_i8_dump` (`ORK_MFOLD`), `ork_npu_replay_i8`
+(now patches `0x40c0`); probes `tools/re/{synth_dump,validate_mfold,nc1hwc2_test}.c`.

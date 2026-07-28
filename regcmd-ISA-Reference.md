@@ -52,6 +52,34 @@ later copy, so first-match-only leaves a stale value (only shows up on multi-M-t
 | `0x0101:0x10` (0101) | PC-chain: next regcmd addr | dma / 0 to end |
 | `0x0101:0x14` (0101) | PC-chain amount | `0x37` (non-last) / `0` (last) |
 
+### `rocket_registers.h` cross-reference + name corrections (2026-07-28)
+
+Cross-referenced every CNA/DPU register we emit against the mainline `accel/rocket` header
+(`rocket_registers.h`) + `rocket_job.c`. Several long-standing labels above are **refinements or
+corrections** — the observed behaviour was right, but the *named* meaning is more specific (and drives
+the register-naming refactor / [Exp-2026-07-28 M-Fold + CBUF](Exp-2026-07-28-M-Fold-Schedule-and-CBUF-Bank-Capacity)):
+
+| reg | rocket name | field(s) | correction vs table above |
+| :--- | :--- | :--- | :--- |
+| `0x1024` | `CNA_DATA_SIZE1` | `DATAIN_CHANNEL[15:0]`, `DATAIN_CHANNEL_REAL[29:16]` | = K (input channels), confirmed |
+| `0x100c` | `CNA_CONV_CON1` | `CONV_MODE`,`IN_PRECISION`,`PROC_PRECISION`,`NONALIGN_DMA[30]` | conv/precision mode |
+| `0x1010` | `CNA_CONV_CON2` | `FEATURE_GRAINS[13:4]`, `KERNEL_GROUP[23:16]` | "rows per M-tile" ⇒ feature grains hint |
+| `0x1040` | `CNA_CBUF_CON0` | `DATA_BANK[3:0]`,`WEIGHT_BANK[7:4]`,`FC_DATA_BANK[10:8]`,`DATA_REUSE[12]`,`WEIGHT_REUSE[13]` | **"M-tile schedule" ⇒ CBUF bank allocation.** The base-slope formula (`0xb1−0x0f·(mg−1)`) is exactly `(DATA_BANK+1, WEIGHT_BANK−1)` per step. |
+| `0x1044` | `CNA_CBUF_CON1` | `DATA_ENTRIES[13:0]` | **"K passes" ⇒ CBUF data entries.** Reduction depth = `DATA_BANK × bank_capacity`, not this alone. |
+| `0x107c` | `CNA_DMA_CON1` | burst length / line stride | **"entries per slice (D_ENTRY_PER_SLICE)" ⇒ input DMA burst/stride.** |
+| `0x1080` | `CNA_DMA_CON2` | `SURF_STRIDE[27:0]` | input surface stride (8-byte units) |
+| `0x1088` | `CNA_FC_DATA_SIZE1` | `DMA_CHANNEL[15:0]` | FC (matmul) DMA channel = K |
+| `0x1020`/`0x1084` | `CNA_DATA_SIZE0` | `DATAIN_WIDTH[26:16]`,`DATAIN_HEIGHT[10:0]` | matmul M maps to WIDTH (or HEIGHT); M-fold uses WIDTH=M |
+| `0x4020` | `DPU_DST_BASE_ADDR` | `[31:0]` | output C base IOVA |
+| `0x4024` | `DPU_DST_SURF_STRIDE` | `[31:4]` | output surface stride |
+| `0x4030`/`0x4034` | `DPU_DATA_CUBE_WIDTH`/`HEIGHT` | `[12:0]` | output cube dims |
+| `0x4038` | `DPU_DATA_CUBE_NOTCH_ADDR` | `NOTCH_ADDR_0[12:0]`,`NOTCH_ADDR_1[28:16]` | |
+| `0x405c` | `DPU_WDMA_SIZE_1` | `WIDTH_WDMA[12:0]`,`HEIGHT_WDMA[28:16]` | |
+| `0x40c0` | `DPU_SURFACE_ADD` | `SURF_ADD[31:4]` | **an ABSOLUTE output IOVA** (must be patched like `0x4020`; leaving a size value here wild-writes → AXI hang). |
+
+**Addressing model** (`rocket_job.c`): the regcmd carries **absolute IOVAs baked in — no kernel
+relocation**. Every address reg (`0x1070`, `0x1110`, `0x4020`, **and `0x40c0`**) must hold a valid IOVA.
+
 ### `0x107c` — entries per activation slice (NVDLA `D_ENTRY_PER_SLICE`)
 Sizes the CBUF slice for the K input channels: **value = K / (elements per CBUF entry)**, where
 elements/entry = **8 (fp16), 16 (int8), 16 (int4)** — a 128-bit entry for fp16/int8, and int4 **reuses
