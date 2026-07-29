@@ -8,6 +8,17 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-07-28 — ★★★★ Qwen2.5-7B prefill reaches ~parity with librkllmrt (54% → ~98%) — the lever stack, and the fold is *not* in it
+**Stack:** ork-driver `feat/ork-async-stream` (+ ggml-ork fork). Board RK3588 (10.3.0.236), governors=performance, single-stream, resident orkpack. Full writeup: **[Exp-2026-07-28-7B-Prefill-Parity](Exp-2026-07-28-7B-Prefill-Parity)**.
+
+The [Prefill Parity Grind](Exp-2026-06-29-Prefill-Parity-Grind) left Qwen2.5-7B at ~40 t/s (**54% of rkllm**) with the diagnosis "the rest is integration, not a matmul wall." That held: the levers that landed *after* the grind now stack to **71.89 t/s, ~98% of rkllm's 73.07** (both warm, resident, `churn=0`) — **and none of them is rkllm's M-fold.** The path, in contribution order: (1) **weight-DMA-amortization M-tile `mg_max*64`** — ork-*native*, the biggest lever ([Weight-DMA Amortization](Exp-2026-06-30-Weight-DMA-Amortization)); (2) **ported rkllm K=3584 `(Kp,M)` schedule dial** — the one genuine rkllm graft, the *K-axis*, not the fold (task #38); (3) **3-core NONBLOCK doorbell colsplit** — `run_multicore`→`ork_dyn_begin_mc`, so the parity number *is* a doorbell number ([Dynamic-Submit & Doorbell](Exp-2026-07-16-Dynamic-Submit-API-and-Doorbell)); (4) **fully-resident churn-free orkpack** across 8 IOMMU domains. The **M-fold (task #39) stays out**: 1.66× as a single-core kernel *replay* only, A-layout proprietary, not integrated. Caveats: quant paths differ (ork Q8_0 / rkllm w8a8), tokens not matched (ork 256 / rkllm 485 — *favours* rkllm), decode not parity (prefill is the point). Equal-token doorbell A/B is the one open confirmation.
+
+| runtime | prefill t/s | tokens | decode t/s |
+|---|---|---|---|
+| ork (`ORK_DIRECT`, resident, 3-core doorbell) | **71.89** | 256 | 1.53 (forced-NPU) |
+| librkllmrt v1.2.3 | 73.07 | 485 | 3.98 |
+| ork (2026-06-29 grind, starting point) | ~40 | 256 | — |
+
 ### 2026-07-28 — 🔬 M-fold int8 schedule RE + the CBUF-bank-capacity mechanism (register names corrected)
 **Commit:** ork-driver · `src/npu.c` (`synth_i8_mfold`, `ork_npu_synth_i8_dump` `ORK_MFOLD`, `ork_npu_replay_i8` `0x40c0` patch) · probes `tools/re/{synth_dump,validate_mfold,nc1hwc2_test}.c`. Full writeup: **[Exp-2026-07-28-M-Fold-Schedule-and-CBUF-Bank-Capacity](Exp-2026-07-28-M-Fold-Schedule-and-CBUF-Bank-Capacity)**. See [regcmd ISA Reference](regcmd-ISA-Reference#rocket_registersh-cross-reference--name-corrections-2026-07-28).
 
