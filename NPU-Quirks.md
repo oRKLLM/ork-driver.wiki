@@ -116,3 +116,31 @@ The >4 GiB sliding window keeps weights resident across several 32-bit IOMMU dom
   - **Why it hid so long:** introduced by the blocking→NONBLOCK-doorbell **spine migration** (prior blocking submits waited in-kernel — no dispatch race to lose). Below single-run detection: `make test` runs the one guard (`test_stream_interleave`) ~420 rounds → passes ~80 % of the time → looked reliable; only surfaced under **dozens of back-to-back runs**. CI can't run the NPU tests, so no automated repetition accumulated.
   - **Fix** (`ork_dyn_end` + `mc_recover_resubmit`, `src/npu.c`): detect via a bounded **sentinel timeout** (300 ms for mc int8 — real decode/stream lands ≪ that), then `RKNPU_ACT_RESET` + **~1 ms settle** (a resubmit into a not-yet-quiesced NPU re-drops → *sticky/correlated* miss) + re-clean + re-seed + resubmit, **up to 6 retries**. Both `ORK_MC_ROUND` and colsplit stash their round context in the chain handle so `ork_dyn_end` can replay it. Fires only on a real drop (≈0 common-case cost). `test_stream_interleave` went **25/40 → 40/40**; `tools/mc_miss_repro` (stop-on-first-miss stress loop) survives 12000 iters bit-exact with recoveries logged (`ORK_MC_DIAG=1`). `submit1_db` (single-core `nc==1`) is **not** yet covered — no op was observed dropping on it (M=1 int8 decode routes through colsplit, not submit1_db); add the same pattern if one ever does.
   - **Lessons:** (1) a self-validating test run *once* per gate cannot catch a sub-0.1 %/round drop — use a **stop-on-first-miss stress loop**; (2) **verify a "counter" actually advances on this kernel before trusting it** — `dma_rw`=0-always was a trap that produced a false "never dispatched" reading and, when used to gate recovery, a reset storm that hard-wedged the board; (3) moving a path blocking→NONBLOCK trades latency for exposure to this dispatch race, so the recover is mandatory on every doorbell path.
+
+## M-fold weight layout & capture-replay gotchas (int8 matmul, task #39, 2026-07-29)
+
+RE'ing rkllm's fast int8 "M-fold" prefill matmul surfaced several traps. The full fold data layout (bit-exact
+validated on RK3588 via `tools/re/validate_layout.c`):
+- **A (input)** `nc16` = `(k/16)*(M*16)+m*16+(k%16)` — NC1HWC2 C2=16, M folded into WIDTH.
+- **W (weight)** `woff` = `((n/32)*(K/32)+(k/32))*1024+(n%32)*32+(k%32)` — the **documented** RK3588 int8
+  `rknn_matmul` NATIVE layout `(N/32,K/32,32,32)` (from `rknn_matmul_api.h`; per-chip `(subN,subK)` table in
+  [Reverse-Engineering-Roadmap] "Porting the fold to other Rockchip NPUs"). **Do not board-RE the weight pack —
+  read the header.**
+- **C (output)** `c4` = `(n/4)*(M*4)+m*4+(n%4)` — NC1HWC2 C2=4, int32.
+
+Gotchas:
+- **`ORK_REPLAY_RESET` is a WEDGE TRIGGER, not a stabilizer.** It issues `RKNPU_ACT_RESET` before the submit;
+  on the mfold replay path that reset hard-wedges the board (needs a power-cycle). WITHOUT it the replay runs
+  clean and repeatable (validated bit-exact twice). Do NOT set it for mfold replay.
+- **The captured output `mm_C.bin` is STALE — don't trust it as a bit-exact reference.** rkllm reuses a tiny
+  pool of ~5 scratch C buffers (e.g. `0xb17a000`), and the `rknpu_dump.so` shim dumps C *after the whole run*,
+  so it holds a LATER submit's result, not the captured tile's. The captured (A,W,C) is NOT a consistent
+  triple. Validate with a SELF-CONSISTENT test instead (ork's own A/W → replay → compare CPU ref), not against
+  the dumped C. (The int32 DST output IS raw signed `A·W`: no requant / zero-point — confirmed by one-hot
+  injection.)
+- **Injection-ramp aliasing when decoding a layout probe.** A recoverable ramp `A[i]=(i%251)-125` aliases a
+  value to `i ∈ {v+125, v+125+251, …}`; e.g. val −120 → i ∈ {5, 256, …}. Pick the i that is a valid `nc16`
+  index (256 = `nc16(0,32)` → k=32), not the smallest. A naïve inverse mis-reads the k it maps to.
+- **rkllm runs the fold as a `task_number=21` weight-resident chain, 3-core round-robin** — the per-tile speed
+  win is weight residency across the chain, NOT a single fold tile (a lone width-8 tile does not amortize the
+  weight DMA and loses ~4× to ork's normal M-scheduler at M=228: ~17 ms vs 4.6 ms).

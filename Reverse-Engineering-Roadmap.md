@@ -937,3 +937,39 @@ defconfig AND both distros' configs. So NO stock kernel (DietPi or Armbian vendo
 A kernel SWAP won't enable SRAM. ONLY path: custom kernel rebuild with CONFIG_ROCKCHIP_RKNPU_SRAM=y (rknpu
 is built-in, tristate but =y, so an out-of-tree module can't override it — needs a real image rebuild) + the
 DT (already done on the board, revertible via .bak). Weigh against the bounded 956KB (hot-tile) payoff.
+
+---
+
+## Porting the fold / int8 matmul to OTHER Rockchip NPUs — the weight layout is DOCUMENTED (2026-07-29)
+
+Task #39 spent weeks reverse-engineering rkllm's fast int8 "M-fold" matmul on RK3588. The decisive lesson for
+future SoC work: **the on-NPU weight (B) pack layout does NOT need board RE — it is published in the RKNN
+toolkit header.** Read it, don't grind the board.
+
+**Source:** `airockchip/rknn-toolkit2` → `rknpu2/runtime/Linux/librknn_api/include/rknn_matmul_api.h`
+(conversion `rknn_B_normal_layout_to_native_layout`). The B matrix native layout is `(N/subN, K/subK, subN, subK)`,
+K innermost, with per-chip `(subN, subK)`:
+
+| chip | dtype | native (N/subN, K/subK, subN, subK) | subN | subK | align |
+|---|---|---|---|---|---|
+| RK3566 / RK3568 / RK3562 | int8 | (N/16, K/32, 16, 32) | 16 | 32 | 32 B |
+| **RK3588 / RK3576** | **int8** | **(N/32, K/32, 32, 32)** | **32** | **32** | **32 B** |
+| RK3588 / RK3576 | int4 | (N/64, K/32, 64, 32) | 64 | 32 | 64 B |
+| (all) | fp16 | — | — | — | 16 B |
+
+**General weight byte offset** (int8):
+```
+woff(k,n) = ((n/subN)*(K/subK) + (k/subK)) * (subN*subK) + (n%subN)*subK + (k%subK)
+```
+The activation and output are NC1HWC2: input A = `nc16` (C2=16 int8 / 8 fp16, M folded into WIDTH) =
+`(k/16)*(M*16)+m*16+(k%16)`; output C = `c4` (C2=4, int32) = `(n/4)*(M*4)+m*4+(n%4)`. K,N pad up to the next
+multiple of `subK`/`subN`.
+
+**Validated:** RK3588 int8 `woff` reproduces rkllm's matmul bit-exact — `tools/re/validate_layout.c` packs ork's
+own A(`nc16`)/W(`woff`), replays a captured rkllm regcmd, de-tiles `c4`, compares CPU ref → **0/9728 mismatch**.
+
+**Porting recipe for a new Rockchip SoC:** (1) read its `(subN,subK)` from the header table above; (2) pack the
+weight with `woff`; (3) activation `nc16` / output `c4` are shared; (4) confirm bit-exact with the
+`validate_layout` pattern (capture one real regcmd via the `rknpu_dump.so` shim, replay with ork-packed
+operands). This turns a multi-week board-RE grind into a header lookup + one confirmation run. See also
+[NPU-Quirks] "M-fold weight layout & capture-replay gotchas".
