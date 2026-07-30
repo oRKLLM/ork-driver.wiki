@@ -144,3 +144,20 @@ Two confirmations (decode-tool anchored, `tools/re/regcmd_decode` + the capture 
 Net: the M=8-tile weight-resident chain (`ork_npu_mfold_chain_cap`) is bit-exact but re-streams the weight per
 tile; the 1.6x still requires implementing the big-M K-slice-accumulate chain (which supplies the inherited
 state), not a drop-in of a captured big-M tile.
+
+### CRACKED (2026-07-30): 0x1080 is a SIGNED stride — the "0x0fffffe8 sentinel" was never real
+Captured both `0x1080` (`CNA_DMA_CON2`) variants across the rkllm-7B dump (**4114 writes**) and settled what its
+`w1` upper bits mean: they are **two's-complement sign extension**, `0xfff` iff the 16-bit value is negative and
+`0x000` iff positive — **0/4114 violations**. So:
+- `0x1080` is a **signed 28-bit feature surface stride**, not a stride+mode pair and not a sentinel.
+- The infamous **`0x0fffffe8` is simply `-24`** (= `-3*M` at M=8) in two's complement, **read as unsigned**. A
+  small *negative* stride mistaken for a ~268 MB stride is what looked like an "inherit-CBUF / OOB sentinel" and
+  misled this RE for weeks. There is no chain-inherit marker here.
+- Per-`M` values are a **planner-chosen set** (`-3*M` is the common small-M value; `2160/M` appears at large M),
+  not a closed formula.
+
+Tooling: `tools/re/regcmd_decode` now decodes register values by width (16-bit `= w0>>16` with `w1&0xffff` a
+separate field; 32-bit for addresses/packed regs) and marks `0x1080` **signed**, printing e.g.
+`0x0fffffe8 (signed -24)`. The M=8 and M=36 tiles now decode with **0 unknown-value / 0 out-of-mask**. This
+supersedes every "0x1080 sentinel / 0x0fffffe8 = ~2GB stride" note on this page and in
+[NPU-Quirks](NPU-Quirks) — the value was always a signed stride.
