@@ -177,3 +177,20 @@ feature-DMA burst length and the fold width, verified across the rkllm-7B captur
 The only free-ish knob on this DMA path is the burst length (~`4·M`, a bandwidth choice bounded by the 128 cap);
 the stride follows. This meaningfully shrinks the "planner is an opaque multi-variable heuristic" conclusion for
 the CDMA registers (relevant to the register-naming roadmap, #40).
+
+#### Burst rule for the anomalies (M=20, M=36): per-output-position, not `4·M`
+Isolating the clean 108-reg tile body (words 0-215; the earlier per-M "tail" was next-task bleed) gives a single
+dominant `0x107c` per M:
+- **Matched single-pass tiles**: `0x107c = min(4·M, 128)` for M∈{1,2,4,6,8,10,12,14,16,24} and M=32 (=128).
+  Valid burst set is `{4, 8·k (k≤8), 96, 128}` — granularity jumps to 32 above 64 (no 72/80/88/…), hard cap 128.
+- **Large accumulate tiles (M=20, M=36 — the ones that can't run standalone)**: the burst is **per-sub-block,
+  tracking output position**, not `4·M`. For M=36, `0x107c` correlates exactly with the A/C offset:
+  `40 @ 0xa000`, `96 @ 0xa240`, `128 @ 0xa480` — offsets stepping by `0x240 = 576 = M·16` (one fold line), the
+  burst **growing 40→96→128 across the tile's three positions** (a progressive per-position DMA prefetch), capped
+  at 128. M=20 → 128 uniformly (its natural `4·20 = 80` is invalid in the coarse `{96,128}` region, so it lands at
+  the cap).
+
+So the previously-"opaque multivariable planner" burst is pinned: the free variable for the anomalous tiles is the
+**sub-block output position**, and `0x1080 = ±(0x107c − M)` still follows per task. Net for the CDMA schedule
+(`0x107c`/`0x1080`): matched tiles are `4·M` / `−3·M`; accumulate tiles are position-driven prefetch bounded by
+the 128 burst cap.
