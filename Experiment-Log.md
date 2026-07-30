@@ -8,6 +8,30 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-07-30 — ★★★★★ M-fold REPRODUCED end-to-end + beats ork-normal 1.6× in the lib — it's token-tiling; the "CBUF wall / chain-required" verdict was WRONG
+**Commit:** ork-driver `feat/ork-async-stream` — `src/npu.c` (`ork_npu_fold_run_i8`, `ork_npu_fold_batch`, `ork_npu_sdp_stamp`), `src/regcmd_fold_refs.h` (14 baked per-size templates), `tools/re/{fold_tiler,bigm_run,ab_fold}.c` + persistence-aware `regcmd_decode` · commits `c07c4a2`→`96c7c42`. Offline analysis: `full_sdp.py` / `full_regmap.py` / `decompose.py` over the 583 MB `~/pf.dump` prefill capture.
+
+The [2026-07-28 M-fold RE](Exp-2026-07-28-M-Fold-Schedule-and-CBUF-Bank-Capacity) concluded the fold was **chain-required** behind a **12-bank CBUF-capacity wall**, 1.66× as a *single-core replay only*, not integrated. **Both halves of that verdict were wrong**, and the fold is now reproduced end-to-end and integrated as a lib run-path.
+
+**What the fold actually is (decomposition, offline over 119k–134k captured tiles).** Not a chain of accumulating K-slices — plain **token-tiling**: a batch of `M_total` tokens is split into fold sub-tiles of `M ≤ 36` (set {36,32,28,24,20,16,14,12,10,8,6,4,2,1}) that **sum to M_total**; each sub-tile sets `surfstr(0x4024)=16·M_total`, writes its `M` rows at a **row offset** into ONE shared `M_total×N` output cube, streams its **own** weight (weight IOVA constant, full N, `WEIGHT_REUSE=0` in every tile), and the sub-tiles run as a single multi-task submit. There is **no weight reuse, no weight retention, and no CBUF-capacity wall.** The earlier "wall" (a self-contained M=36 tile hard-wedging) was a **self-inflicted bug**: forcing `surfstr=16·M` (standalone) onto a tile that is really a sub-tile with `surfstr=16·M_total`. Fix the stride + pack the input at the batch width and a real M=36 tile runs **standalone, bit-exact** (`bigm_run`). Only **4 registers depend on `M_total`** (`0x4024=16·M_total`, `0x107c=M_total`, `0x1080=M_total−M`, `0x40c0=128·M_total`); everything else is per-`M` geometry. The output stage is **one invariant config across the whole prefill**, spanning two blocks (`0x1001` DPU/SDP + `0x801` PDP/aux) and reconstructable from first principles (`ork_npu_sdp_stamp`, bit-exact). The persistence-aware `regcmd_decode` (never presumes a self-contained tile) quantified it: an M=36 sub-tile inherits 23 registers (20 output-stage + the op-enable doorbell) — none weight-related.
+
+**A/B — token-fold (`ork_npu_fold_run_i8`) vs ork-normal (`ork_mm_run_i8`), single-core, K=3584 N=1216, bit-exact (identical C):**
+
+| M (tokens) | ork-normal µs | token-fold µs | speedup |
+|---|---|---|---|
+| 36  | 722 | 440  | **1.64×** |
+| 72  | 1400 | 843 | **1.66×** |
+| 100 | 1654 | 1236 | 1.34× |
+| 128 | 1861 | 1639 | 1.13× |
+
+The fold **beats ork-normal** by 1.6× at the prefill sweet-spot M (36–72), tapering to ~parity at M=128 where baseline's `mg_max·64` tile catches up. This **retires the "M-fold has no perf niche" note** — that verdict was about the M≤8 chain (re-streams weight); the real fold is big-M tiles in one submit. (fold µs = pure submit avg; base µs = full call — gap holds either way.)
+
+**Shared-context fix (integration blocker):** `fold_batch` reused `c->task`, which lives in the *default* IOMMU domain, while submitting in `dom_active` — an EINVAL once the standard path activated a domain. It now allocates its **own task buffer in `dom`** (like the multicore `c->mtk[i]`); fold + `ork_mm_run_i8` now coexist in one context, bit-exact.
+
+**3-core round-robin — DEAD END (single-submit).** A single-ioctl multi-core fold (`core_mask=0x7` + `subcore_task` split, rkllm's `task_number=36`=12/core mechanism) **hard-wedges the RK3588 NPU** in ork's setup — confirmed on two runs (a sweep AND a minimal P=3 one-tile-per-core), each froze the board; single-core never wedged. ork's kernel/DRM path expects **per-core submits** (`core_mask=1u<<i`), not one `0x7` ioctl (the whole codebase uses `1<<i`). `ncore` is accepted but **clamped to 1**; real 3-core needs concurrent per-core submits (mcworker-style) — a separate build.
+
+**Verdict:** the M-fold is **real, reproduced, and a 1.6× single-core prefill kernel** at M≤72 — RE-complete and integrated (baked templates, no proprietary blob, no `/tmp` deps). But ork already reaches [~98% of rkllm on 7B prefill](Exp-2026-07-28-7B-Prefill-Parity) via `mg_max·64` + the K-schedule + 3-core doorbell — *without* the fold — so the fold's marginal **end-to-end** value stays open (largest at small M, gone by M=128, and 3-core is what would compound it). Next: per-core 3-core round-robin, then a gated end-to-end `llama-bench` A/B.
+
 ### 2026-07-28 — ★★★★ Qwen2.5-7B prefill reaches ~parity with librkllmrt (54% → ~98%) — the lever stack, and the fold is *not* in it
 **Stack:** ork-driver `feat/ork-async-stream` (+ ggml-ork fork). Board RK3588 (10.3.0.236), governors=performance, single-stream, resident orkpack. Full writeup: **[Exp-2026-07-28-7B-Prefill-Parity](Exp-2026-07-28-7B-Prefill-Parity)**.
 
