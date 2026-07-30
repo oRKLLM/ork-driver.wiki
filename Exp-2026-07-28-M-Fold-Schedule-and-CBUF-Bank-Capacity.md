@@ -161,3 +161,19 @@ separate field; 32-bit for addresses/packed regs) and marks `0x1080` **signed**,
 `0x0fffffe8 (signed -24)`. The M=8 and M=36 tiles now decode with **0 unknown-value / 0 out-of-mask**. This
 supersedes every "0x1080 sentinel / 0x0fffffe8 = ~2GB stride" note on this page and in
 [NPU-Quirks](NPU-Quirks) — the value was always a signed stride.
+
+#### Why the strides: `0x1080` is derived from the burst `0x107c` (verified on the dump)
+The per-tile `0x1080` values are **not** independent planner choices — they are a mechanical function of the
+feature-DMA burst length and the fold width, verified across the rkllm-7B capture:
+- **`0x1080 = ±(0x107c − M)`** — 82%+ of 3887 writes match exactly (residual = per-task multi-write pairing + the
+  `burst=4M` subcase). It is a **surface-stride correction**: after a burst of `0x107c`, rewind/advance by
+  `(burst − M)` to land on the next NC1HWC2 fold surface. Sign = traversal direction (rewind `−` / advance `+`).
+- **`0x107c` (feature-DMA line burst) `= 4·M`** is the dominant value for **every** M (top-count at
+  M=1,2,4,6,8,10,12,14,16,24,32), **hard-capped at 128** (M=36: `4·36=144` → 96/128; max `0x107c` observed = 128,
+  never exceeds; M=20 is a lone anomaly at 128). Minority per-M values are secondary in-task writes / tiling context.
+- Therefore the famous **`−3·M` stride is simply the `burst=4M` case**: `0x1080 = M − 4M = −3M` (a rewind).
+
+**Takeaway:** `0x107c`/`0x1080` are a **coupled burst+correction pair keyed to M**, not two free planner outputs.
+The only free-ish knob on this DMA path is the burst length (~`4·M`, a bandwidth choice bounded by the 128 cap);
+the stride follows. This meaningfully shrinks the "planner is an opaque multi-variable heuristic" conclusion for
+the CDMA registers (relevant to the register-naming roadmap, #40).
