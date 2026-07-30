@@ -125,3 +125,22 @@ weight (~397us) every tile** -> linear timing (P1 444 / P2 836 / P4 1618 / P8 31
 ork-normal at M=228 (which amortizes one weight stream over a big M-tile). The ~1.6x needs **weight residency**
 across chained tiles (load-once/reuse; rkllm varies `0x1040` per task) — decode the reuse config offline from a
 captured rkllm chain; do NOT sweep `0x1040` on-board.
+
+### Reinforcement (2026-07-30): word count is uniform — M>8 fails standalone because tiles inherit chain state
+Two confirmations (decode-tool anchored, `tools/re/regcmd_decode` + the capture task descriptors) that strengthen
+"M=8 is the largest STANDALONE full-K tile; M>8 needs the chain":
+- **Every matmul task is a uniform 232-word / 108-reg regcmd** (`regcfg_amount=108` for all 4395 matmul tasks in
+  the capture; the 40/56-word blocks are tiny non-matmul setup tasks). So the M>8 standalone failure is **NOT** a
+  word-count / program-length difference — an M=36 tile is the same size as an M=8 tile. (An earlier 364-word
+  "M=36 tile" was an *extraction* bug: `extract_tile.py` over-ran the block boundary; reading exactly the declared
+  header word count fixes it, and the clean M=36 tile decodes to the same 116 reg-writes as M=8.)
+- **A cleanly-extracted M=36 tile STILL errno-110s as a standalone `task_number=1` submit** — so the failure is the
+  tile schedule/CBUF config, not truncation. Tellingly, the M=8 tile **sets** `0x40c0=0x400` (self-contained)
+  while the M=36 tile **omits `0x40c0`** (decode shows it absent) — i.e. the larger-M tile **inherits** register
+  state from earlier chain tasks and cannot run in isolation. Concrete evidence that big-M tiles are
+  chain-context-dependent (they rely on state the earlier tasks left in the register/CBUF banks), consistent with
+  the K-slice-accumulate reading above.
+
+Net: the M=8-tile weight-resident chain (`ork_npu_mfold_chain_cap`) is bit-exact but re-streams the weight per
+tile; the 1.6x still requires implementing the big-M K-slice-accumulate chain (which supplies the inherited
+state), not a drop-in of a captured big-M tile.
