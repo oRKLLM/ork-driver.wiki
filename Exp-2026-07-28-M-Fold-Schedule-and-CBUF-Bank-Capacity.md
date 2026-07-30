@@ -100,3 +100,28 @@ chains (each task = one bank-full, accumulate). This is the mechanistic reason m
 
 Code: ork-driver `src/npu.c` `synth_i8_mfold` + `ork_npu_synth_i8_dump` (`ORK_MFOLD`), `ork_npu_replay_i8`
 (now patches `0x40c0`); probes `tools/re/{synth_dump,validate_mfold,nc1hwc2_test}.c`.
+
+## CORRECTION (2026-07-30): 0x40c0 is an elem-size CONFIG (not an IOVA); the m8 tile CHAINS bit-exact
+
+The "`0x40c0` = absolute output IOVA / patch it to the C base" reading above is **SUPERSEDED**. `0x40c0`
+(`DPU_SURFACE_ADD`) is an element/surface-**size CONFIG**: `0x20` int8, `0x80` int32, **`0x400` for the
+M-fold** (=128*M at M=8). It is **not** an address — do **not** patch it. The captured m8 tile carries
+`0x40c0=0x400` and replays *and chains* bit-exact with it **preserved untouched**; patching it to a C base is
+what pointed the WDMA at an unmapped low IOVA and hard-wedged. (`ork_regs.h RK_DPU_SURFACE_ADD` documents this;
+the earlier "IOVA" label was a misread of a magic value.)
+
+### The M>8 chain is bit-exact (`ork_npu_mfold_chain_cap`)
+"At M>8 you chain additional M<=8 tasks" — verified on RK3588 (governors=perf): chain P copies of the captured
+bit-exact width-8 mfold regcmd (`mm_regcmd_m8.txt`) as ONE `task_number=P` submit, shared **resident** weight,
+PC-chained at words 216-219. **0-mismatch / maxerr=0 at M=8/16/32/64, no wedge.** Two regcmd-prep requirements
+(the real cause of every prior "chain wedges / errno-110"):
+1. **Preserve `0x40c0`** (config, above) — do not patch it.
+2. **Neutralize the captured PC-chain descriptor keeping the reg-ids** — zero only the VALUE halves of the
+   `0x0010`/`0x0014` block-`0x101` entries (exactly like `ork_npu_replay_i8`). Zeroing whole words 216-219 drops
+   the `0x0014` next-amount terminator and even a single task hangs.
+
+**Open (perf):** each M=8 tile carries `0x1040=0xb1` (DATA_BANK=1/WEIGHT_BANK=11) and **re-streams the full K*N
+weight (~397us) every tile** -> linear timing (P1 444 / P2 836 / P4 1618 / P8 3182 us) -> ~7x slower than
+ork-normal at M=228 (which amortizes one weight stream over a big M-tile). The ~1.6x needs **weight residency**
+across chained tiles (load-once/reuse; rkllm varies `0x1040` per task) — decode the reuse config offline from a
+captured rkllm chain; do NOT sweep `0x1040` on-board.
