@@ -8,6 +8,24 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-08-05 — ★★★★★ fp16 3-core colsplit: the intermittent drop is a cross-buffer FETCH WILD — PREVENTED by a single contiguous weight buffer (CONTIG), not recovered
+**Commit:** ork-driver `feat/ork-async-stream` — `src/npu.c` (`ork_dyn_begin_colsplit` CONTIG default-on `w->Bbc`; `is_valid_dma_addr` +`Bbc`/`Bgap`; adaptive sentinel detect = 1.5× measured slice; `reap_stuck`+`ork_dummy_probe` recovery net; reset-first + short reap-timeout), `examples/test_f16colsplit.c` (`ORK_CAMPAIGN` per-iter bit-exact), diagnostics `ORK_F16_TRACE`. Kernel source cross-ref: `rknpu_job.c` (`rknpu_job_abort`/`timeout_clean`), `rknpu_iommu.c` (`iommu_domain_refcount`).
+
+The fp16 doorbell colsplit had an intermittent (~every op at K=3584) drop that made it unshippable (gated off). Root-caused and **fixed by prevention**. Two things had been conflated:
+
+- **The drop is a wild DMA, not the benign int8 dispatch-miss.** The 3 cores loop K-slices independently; the NPU **prefetches `Bb[ks+1]`'s weight base while `Bb[ks]`'s fp16 fetch still drains** → two distinct dma-buf fds on the CDMA → mis-addressed fetch. **Always the boundary slice** (`Kslice=1`, never `Kslice=0`) — the cross-boundary-prefetch signature. A CPU lockstep barrier can't gate a HW prefetch.
+- **A real fp16 drop is UNRECOVERABLE from userspace.** Exhaustively tried: in-place resubmit → sticky re-drop + D-state hang; `close(fd)` → refcount underflow; `timeout_clean` reap + fast-detect + reset-first → **kernel panic**. Any BLOCKING fallback that can't dispatch enters the 60→180 s `continue_wait` → `rknpu_job_abort`, which puts the IOMMU domain 100 ms **before** halting DMA; the device-global `iommu_domain_refcount` (gates `iommu_detach`/switch on `==0`) is over-decremented by the dropped job's double-cleanup → detach under a live matmul → wild write → slab-corruption panic in unrelated procs, delayed 1–2 min.
+- **THE FIX = CONTIG:** concat all K-slices into ONE weight buffer (`w->Bbc`) → no dma-buf boundary → prefetch stays in one mapping → **no wild, no drop**. 3 cores read regions of the one buffer (benign concurrency). What hid it for weeks: `is_valid_dma_addr` had no case for `Bbc`, so a *valid* CONTIG weight base was false-flagged "wild/unallocated" → `validate_regcmd` refused → fell back to the wedging per-slice path. One-line fix.
+
+**Validation (256×3584×3584, the drop-prone shape; per-slice dropped on iter 0):**
+
+| Path | drops (WEDGE-DETECT) | wrong | panic | nc3/nc1 |
+|---|---|---|---|---|
+| per-slice (K buffers) | on iter 0 | — | eventual | 0.38× |
+| **CONTIG (1 buffer), 1000 iters** | **0** | **0** | **0** | **0.38× (2.6×)** |
+
+Full shape suite (Sk=1 and Sk=2) **BIT-EXACT**; `make test` **all-PASS**. CONTIG is now the default for `Sn==1` (`ORK_F16_NO_CONTIG` opts out). The recovery protocol (adaptive detect + clean `timeout_clean` reap + int8 health-gate) is retained as the safety net for the **benign** miss class (int8/int4 doorbell drops, proven 12000 iters) and any future `Sn>1` fp16 shape. **Verdict:** prevention beats recovery — for a wild-DMA drop the corruption is done before any detect can fire, so the boundary must be removed, not the drop caught. Full writeup: **[Exp-2026-08-05-fp16-Colsplit-CONTIG](Exp-2026-08-05-fp16-Colsplit-CONTIG)**.
+
 ### 2026-07-30 — ★★★★★ M-fold REPRODUCED end-to-end + beats ork-normal 1.6× in the lib — it's token-tiling; the "CBUF wall / chain-required" verdict was WRONG
 **Commit:** ork-driver `feat/ork-async-stream` — `src/npu.c` (`ork_npu_fold_run_i8`, `ork_npu_fold_batch`, `ork_npu_sdp_stamp`), `src/regcmd_fold_refs.h` (14 baked per-size templates), `tools/re/{fold_tiler,bigm_run,ab_fold}.c` + persistence-aware `regcmd_decode` · commits `c07c4a2`→`96c7c42`. Offline analysis: `full_sdp.py` / `full_regmap.py` / `decompose.py` over the 583 MB `~/pf.dump` prefill capture.
 

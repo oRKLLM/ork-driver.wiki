@@ -117,6 +117,48 @@ The >4 GiB sliding window keeps weights resident across several 32-bit IOMMU dom
   - **Fix** (`ork_dyn_end` + `mc_recover_resubmit`, `src/npu.c`): detect via a bounded **sentinel timeout** (300 ms for mc int8 — real decode/stream lands ≪ that), then `RKNPU_ACT_RESET` + **~1 ms settle** (a resubmit into a not-yet-quiesced NPU re-drops → *sticky/correlated* miss) + re-clean + re-seed + resubmit, **up to 6 retries**. Both `ORK_MC_ROUND` and colsplit stash their round context in the chain handle so `ork_dyn_end` can replay it. Fires only on a real drop (≈0 common-case cost). `test_stream_interleave` went **25/40 → 40/40**; `tools/mc_miss_repro` (stop-on-first-miss stress loop) survives 12000 iters bit-exact with recoveries logged (`ORK_MC_DIAG=1`). `submit1_db` (single-core `nc==1`) is **not** yet covered — no op was observed dropping on it (M=1 int8 decode routes through colsplit, not submit1_db); add the same pattern if one ever does.
   - **Lessons:** (1) a self-validating test run *once* per gate cannot catch a sub-0.1 %/round drop — use a **stop-on-first-miss stress loop**; (2) **verify a "counter" actually advances on this kernel before trusting it** — `dma_rw`=0-always was a trap that produced a false "never dispatched" reading and, when used to gate recovery, a reset storm that hard-wedged the board; (3) moving a path blocking→NONBLOCK trades latency for exposure to this dispatch race, so the recover is mandatory on every doorbell path.
 
+## NEVER free/reuse a DMA buffer a dropped (never-completed) NPU job still references → delayed kernel crash (2026-08-05)
+
+- **Symptom (delayed, deadly):** after an *accepted-but-never-dispatched* doorbell drop (the quirk directly above),
+  if recovery **abandons** the job's output buffer — frees it, or de-escalates to a different code path that reuses
+  a *fresh* buffer instead of completing the dropped job — the box looks fine for **~1–2 minutes**, then the kernel
+  dies: `BUG: Bad page cache in process kworker … pfn:…` (a run of contiguous PFNs) → `page dumped because: still
+  mapped when deleted` on the shmem eviction path (`filemap_unaccount_folio ← truncate_inode_folio ←
+  shmem_undo_range ← shmem_evict_inode ← evict ← iput ← __dentry_kill ← dput`) → `Unable to handle kernel NULL
+  pointer dereference` → **Oops in `rknpu_gem_sync_ioctl`** (i.e. our own `bsync`) → soft-reset cascade → **hard
+  wedge (power-cycle only)**. The delay makes it easy to mis-blame the *next* thing that runs.
+- **Root cause:** an NPU job that was **accepted but never dispatched** (nonblock doorbell drop; `hw_elapse=0`,
+  `int_status=0`, `iommu=1` — the *NPU is healthy*, it just never ran) still **holds references to its output
+  buffer's shmem/DMA-buf pages**. Those refs are released **only when the job COMPLETES** — either it finally
+  dispatches and lands, or the kernel's ~60 s watchdog reaps it. **`RKNPU_ACT_RESET` alone does NOT release them**
+  (verified: a reset-then-abandon still crashed at teardown). So destroying that buffer (context free / `bdestroy`,
+  or the process exiting) while the phantom job still references it = pages "still mapped when deleted" = the crash.
+- **Rule:** **never free or hand back a DMA buffer while any in-flight OR dropped NPU job may still reference it.**
+  On a doorbell-drop recovery you MUST get the job *accounted* first: **(a)** complete it on the **original**
+  buffers — resubmit → poll to landing, as int8 `mc_recover_resubmit` does; the colsplit/mc per-core buffers are
+  **context-level and reused**, so the completing job reaps the phantom refs — or **(b)** let the kernel watchdog
+  reap it before freeing. Do **NOT** de-escalate to a path that leaves the colsplit buffers behind with the drop
+  still outstanding.
+- **Why int8 nonblock is safe and the fp16-colsplit *sentinel* path was not:** int8's recover always **lands/completes
+  on the reused buffers** → refs released → clean teardown. The fp16 sentinel recovery detected the drop fast (800 ms
+  nonblock poll) but then **de-escalated to nc=1**, abandoning the colsplit buffers with the dropped slice-1 job
+  never completed → the delayed crash. Fix direction: complete-the-job (resubmit to landing), never abandon.
+- **Diagnostic that nailed it:** `ork_npu_dump_state` / `ork_dyn_dump` fired **at detection, before recovery**, with
+  `fflush` + **live-streamed over ssh** (not captured in a shell `$(…)`, which buffers until exit and is lost when
+  the box hangs). Shows the drop is always the **2nd K-slice** (`Kslice=1`), `hw_elapse=0`. Fire your post-mortem
+  *before* you touch the NPU, and stream it off-box — a hard wedge loses anything still in a local buffer. See
+  `COLSPLIT_MULTIPREC_WIP.md` "ROOT CAUSE FOUND via auto-dump (2026-08-05)".
+
+## fp16 3-core colsplit drop = a concurrent CROSS-BUFFER weight-fetch WILD → prevent with CONTIG, do NOT try to recover (2026-08-05)
+
+**This resolves the fp16-colsplit drop above. The fix is PREVENTION, not recovery — and the two failure classes must not be conflated:**
+
+- **The fp16 drop is NOT the benign int8 dispatch-miss.** It is a **wild DMA**: when the 3 cores loop their K-slices, the NPU **prefetches the next slice's weight base (`Bb[ks+1]`) while `Bb[ks]`'s fp16 weight-DMA is still draining** → two *distinct* dma-buf fds on the CDMA at once → mis-addressed fetch. fp16's 2-byte weights double the fetch bytes; int8 tolerates the same pattern, fp16 wilds. **Signature: the drop is ALWAYS the boundary slice** (`Kslice=1` at Sk=2, never `Kslice=0`) — textbook cross-boundary prefetch. Same-buffer concurrency (3 cores reading regions of ONE buffer) is **benign**; only cross-*buffer* (distinct fds) wilds. A CPU lockstep barrier **cannot** fix it — it can't gate a hardware prefetch.
+- **A real fp16 drop is UNRECOVERABLE from userspace** (exhaustively tried 2026-08-05: in-place resubmit → sticky re-drop + uninterruptible D-state hang; `close(fd)` → refcount underflow; `timeout_clean` reap + fast-detect + reset-first → **kernel panic**). The wild write corrupts kernel RAM *at the drop instant*, microseconds before any 800 ms / 24 ms detect can react. And any **BLOCKING** submit that can't dispatch into the post-drop NPU (e.g. an nc=1 fallback) enters the kernel's 60→120→180 s `continue_wait` → **`rknpu_job_abort`**, which does `rknpu_iommu_domain_put()` → `msleep(100)` → `rknpu_soft_reset()` — **tears down the IOMMU 100 ms BEFORE halting DMA**. The device-**global** `iommu_domain_refcount` gates domain switching (`switch only if refcount==0`); a dropped job's **double-cleanup over-decrements it** → a later switch **`iommu_detach_device` under a live matmul** → wild write → slab corruption → `Oops`/panic in unrelated processes (`percpu_ref_put`, `rb_insert_color`, shmem eviction), delayed 1–2 min. `rknpu_job_timeout_clean` is safe *only* because it resets BEFORE teardown; `abort` is not.
+- **THE FIX = CONTIG (`w->Bbc`, default-on for `Sn==1`):** concatenate all K-slices into **ONE** weight buffer → there is **no dma-buf boundary**, so the "next base" is just the next address in the same fd/mapping → the prefetch stays in one mapping → **no wild → no drop → recovery never fires**. 3 cores read regions of the one buffer concurrently (benign). Validated: **1000-iter @256×3584×3584 = 0 drops / 0 wrong / 0 panic** (the per-slice path dropped on iter 0), full shape suite **BIT-EXACT** (Sk=1 and Sk=2), `make test` all-PASS, **2.6× preserved** (`nc3/nc1=0.38×`).
+- **The one-line blind spot that hid CONTIG:** `is_valid_dma_addr` (`src/npu.c`) validated the weight base against `w->Bb[]`/`w->Bf[]`/scratch but **not `w->Bbc`** → a *valid* `Bbc.dma+offset` base was FALSE-flagged "wild/unallocated (outside all valid buffers)" → `validate_regcmd` refused → CONTIG fell back to the wedging per-slice path. CONTIG's address math was correct the whole time. **Lesson: when a "wild address" is *inside* an expected buffer's range, suspect the validator's known-buffer list before the address arithmetic.**
+- **Taxonomy to keep straight:** *benign accepted-but-never-dispatched miss* (no DMA fired — int8/int4 doorbell drops) is **recoverable** (`mc_recover_resubmit`, reset+reap+resubmit-to-landing, proven 12000 iters); *wild-DMA drop* (fp16 cross-buffer) is **not** — it must be **prevented**. The recovery protocol (adaptive sentinel detect, `reap_stuck` clean `timeout_clean` reap, `ork_dummy_probe` int8 health-gate, reset-first) is retained as the safety net for the benign class and any future `Sn>1` fp16 shape where CONTIG's single-buffer assumption doesn't hold. Gate/knobs: `ORK_F16_COLSPLIT` (path), `ORK_F16_NO_CONTIG` (A/B opt-out), `ORK_F16_TRACE=<file>` (tailable step log), `ORK_CAMPAIGN` (per-iter bit-exact).
+
 ## M-fold weight layout & capture-replay gotchas (int8 matmul, task #39, 2026-07-29)
 
 RE'ing rkllm's fast int8 "M-fold" prefill matmul surfaced several traps. The full fold data layout (bit-exact
