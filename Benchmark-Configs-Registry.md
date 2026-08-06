@@ -87,6 +87,15 @@ The canonical apples-to-apples that the [Benchmark Standards](Benchmark-Standard
 
 > Note the size inversion vs BR-1: at 1.7B the open stack is at parity/ahead; at 7B it falls to 66–70 %. The delta is the bandwidth-utilization wall (BR-1) scaling with weight size.
 
+**Update · 2026-08-06 · ork-driver v1.0.7 — open-side re-measure (new record).** Re-ran the open side at the same config after the #45 mcworker removal + the int4-doorbell (BCHAIN) work, to validate no regression. Provenance: ork-driver **v1.0.7 (`267101b`**, code `7140726`; llama.cpp-rockchip master `f5a28e8` carries this submodule); `llama-bench` built from `~/llama-orkasync` (`feat/ork-async-stream`, **direct-default** frontend — `ork_npu_init()`); `-m qwen3-1.7b-q8_0.gguf -p 512 -n 128 -r 2 -t 4`; DIRECT transport (log line `[ork] routing: direct in-process lib`); governors=performance; single-stream.
+
+| open stack | Prefill (pp512) | Decode (tg128) |
+|---|---|---|
+| **v1.0.7 · 2026-08-06 (current record)** | **226.10 ± 0.07** | **13.25 ± 0.00** |
+| 2026-06-13 (original BR-2 reference, kept) | 178 | 12.8 |
+
+Prefill **178 → 226** is the cumulative prefill-lever stack landing since June (#37 pipelined accumulate, #38/#39 rkllm-schedule port, #43 doorbell-fold); decode **12.8 → 13.25**, still ahead of the librkllmrt reference (11.71). **The #45 mcworker removal is perf-neutral for int8** (colsplit was already the default path; mcworker was dead fall-through) — confirmed end-to-end, no regression. *rkllm 1.7B side NOT re-measured this pass:* the only board `.rkllm` is Qwen2.5-**7B**, and its **rkllm-toolkit 1.2.3** format needs runtime ≥1.2.3, but runtime 1.2.3+ can't `malloc` NPU memory on the board's **rknpu 0.9.8** kernel (`errno 22`, flags `0xa`) — a version-triangle wall, not a code issue; the 184/11.71 reference above stands. The original 2026-06-13 row is retained for the progression.
+
 ---
 
 ### BR-3 · Per-matmul — ork vs RKNN matmul API (kernel-level) · ongoing
@@ -305,3 +314,5 @@ Model `qwen3-1.7b-f16.gguf` (F16, 3.21 GiB), `-t 4 -p 512 -n 128 -r 2`, backend=
 | mcworker (`ORK_F16_NO_COLSPLIT=1`) | 224.2 ± 1.0 | 7.48 ± 0.00 |
 
 **End-to-end prefill is ~parity** (225.5 vs 224.2, within noise): the per-shape matmul wins (BR-6 table, 1.04–1.23×) net to a wash across this model's matmul mix, and decode is identical (M=1 → single-core, colsplit doesn't apply). So the CONTIG colsplit's end-to-end value is **safety, not raw speed** — the full model run drove hundreds of fp16 matmuls with **0 wedge / 0 panic**, real-world confirmation the drop is prevented, making the doorbell colsplit a safe default at prefill parity. A raw-speed win would need shapes skewed toward the wide-N/small-N cases where colsplit leads.
+
+**Reproduction · 2026-08-06 · ork-driver v1.0.7 (`267101b`) — validation, NOT a new record.** Re-ran the same config after #45 removed the blocking mcworker fallback (colsplit is now the *sole* fp16 multicore path; the `ORK_F16_NO_COLSPLIT` arm above no longer exists — the fp16 fallback is the single-core reference via `ORK_RC_F16_SC`). Build: `~/llama-orkasync` (`feat/ork-async-stream`, direct-default), `qwen3-1.7b-f16.gguf`, `llama-bench -p 512 -n 128 -r 2 -t 4`, DIRECT (`[ork] routing: direct in-process lib`), governors=performance; JIT-pack at load (no `ORK_PERSIST`). Result: **pp512 222.17 ± 0.77 / tg128 7.43 ± 0.01** — within noise of the 225.5 / 7.48 record (prefill −1.5 %, decode −0.7 %), on a heavily-used (non-fresh) boot. **No regression** from the mcworker removal (the fp16 colsplit default path is byte-identical to the record's; #45 only deleted the dead fallback). The 225.5 / 7.48 fresh-boot number stays as the record; this row is the 1.0.7 validation point. *(First 1.0.7 attempt failed with `bcreate Bb[0]` — a stale/partial auto-discovered `<model>.orkpack`; moving it aside so JIT-pack runs reproduced the number. Record with a clean pack or none.)*
