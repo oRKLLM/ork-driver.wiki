@@ -343,5 +343,8 @@ codebook; an already-quantized source falls back to the lossier uniform int4 (an
 you to regenerate from unquantized weights). The F16 arm's prefill (215) even edges the int8 reference (~178) —
 int4's smaller resident weights ease DMA/IOVA pressure while the compute stays int8-exact; the int4 *win* is storage
 (~⅓ of int8), not compute (~int8 speed). **Recommended int4 setup: build the `.orkpack` from the model's F16 GGUF.**
-PPL (wikitext-2, 20 chunks, W8A8-inflate): int4-uniform-from-Q8 16.40 vs int8 10.67 (+54 %, the inherent int4-storage
-cost via ork's per-channel scale — finer per-block scales / NF4 close part of it).
+PPL (wikitext-2, **20 chunks — noisy, ±~0.7**, W8A8-inflate, verified on the F16 pack with `quant_kind=1`=NF4):
+int4 **NF4-from-F16 = 16.40** vs int8 10.67 (+54 %). The gap is dominated by ork's **per-output-channel** weight
+scale (one scale over all K), which the NF4 codebook does NOT address — NF4 improves the weight-quant error
+(~0.70× uniform, per `test_matmul`) but not the scale granularity; finer per-K-block scales (Q4_K-style) would
+close more. (A uniform-from-Q8 PPL was not separately measured; a full-wikitext run would tighten these.)
