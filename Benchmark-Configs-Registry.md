@@ -316,3 +316,32 @@ Model `qwen3-1.7b-f16.gguf` (F16, 3.21 GiB), `-t 4 -p 512 -n 128 -r 2`, backend=
 **End-to-end prefill is ~parity** (225.5 vs 224.2, within noise): the per-shape matmul wins (BR-6 table, 1.04–1.23×) net to a wash across this model's matmul mix, and decode is identical (M=1 → single-core, colsplit doesn't apply). So the CONTIG colsplit's end-to-end value is **safety, not raw speed** — the full model run drove hundreds of fp16 matmuls with **0 wedge / 0 panic**, real-world confirmation the drop is prevented, making the doorbell colsplit a safe default at prefill parity. A raw-speed win would need shapes skewed toward the wide-N/small-N cases where colsplit leads.
 
 **Reproduction · 2026-08-06 · ork-driver v1.0.7 (`267101b`) — validation, NOT a new record.** Re-ran the same config after #45 removed the blocking mcworker fallback (colsplit is now the *sole* fp16 multicore path; the `ORK_F16_NO_COLSPLIT` arm above no longer exists — the fp16 fallback is the single-core reference via `ORK_RC_F16_SC`). Build: `~/llama-orkasync` (`feat/ork-async-stream`, direct-default), `qwen3-1.7b-f16.gguf`, `llama-bench -p 512 -n 128 -r 2 -t 4`, DIRECT (`[ork] routing: direct in-process lib`), governors=performance; JIT-pack at load (no `ORK_PERSIST`). Result: **pp512 222.17 ± 0.77 / tg128 7.43 ± 0.01** — within noise of the 225.5 / 7.48 record (prefill −1.5 %, decode −0.7 %), on a heavily-used (non-fresh) boot. **No regression** from the mcworker removal (the fp16 colsplit default path is byte-identical to the record's; #45 only deleted the dead fallback). The 225.5 / 7.48 fresh-boot number stays as the record; this row is the 1.0.7 validation point. *(First 1.0.7 attempt failed with `bcreate Bb[0]` — a stale/partial auto-discovered `<model>.orkpack`; moving it aside so JIT-pack runs reproduced the number. Record with a clean pack or none.)*
+
+### BR-7 · 1.7B int4 (W4A8-inflate) prefill+decode — NF4-from-F16 vs uniform-from-Q8 · 2026-08-07
+
+int4 via `ORK_QUANT=4` on **route B**: compact int4 **storage** (i4a8 `.orkpack`) + **W8A8-inflate compute**
+(int4 weights inflate int4→int8 and run on the robust int8 kernel — coherent, no wedge). This is what
+`ORK_QUANT=4` now selects by default; native W4A4 (single-row, prefill-wedge-prone) is opt-in only
+(`ORK_MIXED_W4A4`/`ORK_HADAMARD`). Route B is the fix that un-wedged the P=128 int4 prefill (native W4A4 grouped
+soft-reset-stormed at M=128; the int8 kernel handles M=128 fine).
+
+Provenance: ork-driver **`20ac059`** (`main`), llama.cpp-rockchip **`91e723b94`** (`diverged-history`); harness =
+**`ork_bench`** (one clock, `P=128 G=64`), NOT `llama-bench` — so these are single-run ork_bench numbers, not the
+standardized `pp512`/`tg128` of BR-2 (re-run under `llama-bench -r 2` for a record-grade claim). DIRECT transport,
+governors=performance, single-stream; reads the auto-persisted compact `.q4.orkpack` in READ mode (`loaded 193,
+packed 0` — no JIT-pack in the timed window). Coherent output confirmed.
+
+| arm (Qwen3-1.7B, ork_bench P=128 G=64) | prefill t/s | decode t/s | `.orkpack` size |
+|---|---|---|---|
+| **int4 NF4 — built from F16 (unquantized) source** | **215.0** | **6.77** | 674 MiB (~3.4× < int8) |
+| int4 uniform — built from Q8_K_XL source | 171.8 | 2.96 | 674 MiB |
+| int8 W8A8 (reference, BR-2 `llama-bench`) | ~178 | ~13 | 2.3 GiB |
+
+**NF4-from-F16 is both faster and higher-fidelity than uniform-from-Q8** (+25 % prefill, 2.3× decode). The codebook
+is routed by the SOURCE, not an env flag: a full-precision (F16/F32/BF16) source auto-selects the NF4 non-uniform
+codebook; an already-quantized source falls back to the lossier uniform int4 (and the build emits a warning steering
+you to regenerate from unquantized weights). The F16 arm's prefill (215) even edges the int8 reference (~178) —
+int4's smaller resident weights ease DMA/IOVA pressure while the compute stays int8-exact; the int4 *win* is storage
+(~⅓ of int8), not compute (~int8 speed). **Recommended int4 setup: build the `.orkpack` from the model's F16 GGUF.**
+PPL (wikitext-2, 20 chunks, W8A8-inflate): int4-uniform-from-Q8 16.40 vs int8 10.67 (+54 %, the inherent int4-storage
+cost via ork's per-channel scale — finer per-block scales / NF4 close part of it).
