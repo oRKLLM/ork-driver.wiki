@@ -74,7 +74,7 @@ The `ggml-ork` backend exposes knobs so each experiment's "on" and "off" arms ca
 |---|---|---|
 | `ORK_OFF=1` | Force every matmul to CPU (pure-CPU baseline) | all (baseline) |
 | `ORK_MINM=<n>` | Offload gate: matmuls with M≥n go to NPU (default 32). `1` = all-NPU; `99999` ≈ off | [Hybrid M-Gate](Exp-2026-06-13-Hybrid-M-Gate) |
-| `ORK_QUANT=4` | int4 W4A4 instead of int8 W8A8 | [int4 W4A4](Exp-2026-06-12-Int4-W4A4) |
+| `ORK_QUANT=4` | int4: compact int4 STORAGE + **W8A8-inflate** compute (route B — coherent, no wedge; native W4A4 is opt-in via `ORK_MIXED_W4A4`/`ORK_HADAMARD`). RECOMMENDED: build the `.orkpack` from an F16/F32/BF16 source so the NF4 codebook auto-selects | [BR-7](Benchmark-Configs-Registry) (int4 P=128: NF4-from-F16 215/6.77 vs uniform-from-Q8 172/2.96), [int4 W4A4](Exp-2026-06-12-Int4-W4A4) |
 | `ORK_FUSE=1` | Fuse adjacent same-input matmuls (QKV/gate-up) | [Fusion](Exp-2026-06-13-QKV-GateUp-Fusion) |
 | `ORK_NOREUSE=1` | Disable activation-quant reuse | [Activation reuse](Exp-2026-06-13-Activation-Quant-Reuse) |
 | `ORK_NOCACHE=1` | Re-pack the weight every matmul (no NPU-resident cache) | [Weight caching](Exp-2026-06-12-Weight-Caching) |
