@@ -214,10 +214,11 @@ W4A4 perplexity study or future wider-IOVA / DDR5 silicon where the dispatch flo
   hatch, unlike GPU grouped-GEMM).
 
 **Open (rung 3) — the full concurrent hybrid, all engines below the DRAM wall (which has headroom):**
-- **Little cores (A55) too.** CPU experts currently use `-t 4` (big A76 only) = 21 tok/s. `-t 8` historically
-  *hurt* (A55s drag the threadpool barrier — see decode note) but that was *barrier-synchronized* work; MoE
-  experts are *independent* GEMMs, so partitioning experts across big+little (not barrier-locked) may add
-  throughput here where it didn't before. Test `-t 8` / an explicit big+little expert split.
+- **Little cores (A55) — TESTED, no benefit.** CPU-experts pp512: `-t 4` 17.3, `-t 6` 16.9, `-t 8` 17.6 (all
+  ±noise, board cool at 32 °C so not thermal). Adding the A55s doesn't help even for the *independent* MoE
+  expert GEMMs — the per-`mul_mat_id` threadpool barrier + A55 contention with the NPU-attention driver
+  threads still cap it, as on the dense path. (Note: CPU-experts is run-variable ~17–21 tok/s; the rung-1
+  20.99±0.00 fresh-reboot figure was optimistically clean. Still ~3× the NPU path either way.)
 - **NPU async ∥ CPU** (`ORK_MOE_PATHB_FRAC`): run ~23 % of experts on the NPU async stream concurrently with
   the CPU GEMV. Balance point (NPU 6.13 ∥ CPU 21) projects to **~27 tok/s** if the overlap is real.
 - Combined ceiling: NPU-attention + A76-experts + A55-experts + NPU-experts, all concurrent, is bounded by
