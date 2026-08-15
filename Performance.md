@@ -169,6 +169,60 @@ single-layout route is (b): full-K-only with M≤R-chunk prefill** (no K-split f
 prefill re-reads each matmul's weights ⌈M/R⌉× — a bandwidth hit on the compute-bound prefill that
 must be measured against the K-split baseline. Probes: `tools/slice_probe`, `tools/ksubmit_probe`.
 
+## 35B MoE (Qwen3.6-35B-A3B) W4A4 — experts belong on the CPU, not the NPU
+
+Method: `llama-bench -m qwen3.6-35b-a3b-mixed.gguf -t 4 -p 512 -n 0 -r 2`, RK3588, DDR governor
+`performance`. W4A4 experts via `ORK_QUANT=4 ORK_HADAMARD=1`. Fast load from the pre-packed
+`ORK_PERSIST=…w4a4.orkpack` (the 22 GB gguf otherwise runtime-packs to int4 every run — the multi-minute
+cost; the orkpack skips it). *Iterate with `examples/test_moe_smoke.c` (~0.7 s, no model load — packs the
+real expert shapes, verifies bit-exact vs CPU ref + times the gate/up/down triple) — not the 15-min bench.*
+
+**Decisive result (pp512):**
+
+| experts on | tok/s |
+|---|---|
+| **CPU / NEON** (`ORK_MOE_NPU` unset; NPU still runs attention/dense) | **20.99** |
+| **NPU** W4A4 (`ORK_MOE_NPU=1`, all optimizations) | **6.13** |
+
+**CPU experts are 3.4× faster and ≈ the 22 tok/s target.** Root cause: a MoE prefill is ~800k *tiny*
+per-expert int4 matmul programs (256 experts × top-8 × 40 layers × tiles), and each pays a fixed
+**~18 µs/program dispatch floor** on the fixed-function NPU (regcmd fetch/decode + CNA/CBUF/MAC
+reconfigure + pipeline fill/drain — *not* compute (<1 µs), *not* weight-DMA, *not* activation feed). NEON
+has near-zero per-op setup, so it wins on tiny matmuls. This matches the edge-MoE literature (sparse-compute
+advantage doesn't survive on bandwidth/dispatch-bound edge HW). **Neither path saturates DRAM** (CPU is
+NEON-bound, NPU is dispatch-bound) — so DRAM is *not* the ceiling; there is headroom above 21.
+
+**Verdict:** for this MoE on RK3588, run **experts on CPU/NEON + attention/dense on NPU** (the default when
+`ORK_MOE_NPU` is unset). NPU-W4A4-experts is a documented **not-yet-viable** path — worthwhile only for a
+W4A4 perplexity study or future wider-IOVA / DDR5 silicon where the dispatch floor is a smaller fraction.
+
+**Levers tried on the NPU-expert path (for the record):**
+- **HW WEIGHT_REUSE** (`CNA_CBUF_CON0` 0x1040 bit13) on M-group tiles sharing a weight N-tile — **WORKS on
+  int4, bit-exact, now default-on** (`ORK_I4_WREUSE=0` opts out). ~8 % on the expert-triple at M=32
+  (gate/up ~9 %, down ~1 % — down is output-bound), scaling to ~15 % at M=128 (reuse fraction (NG−1)/NG grows
+  with tokens/expert ≈ ubatch/32). Never used on int4 before (rkllm leaves REUSE=0). Applies within an
+  expert only (can't reuse across N-tiles or experts).
+- **Nonblock doorbell is the fastest *correct* completion path** — blocking submit skips the int4 writeback
+  drain-verify and **miscomputes** M>1 (the DPU writeback lags job-done); nonblock's poll waits for the
+  actual landing, overlapped with HW (blocking+verify 768 µs > nonblock 712 µs). Now default.
+- **Expert-parallel** (whole experts one-per-core, the coalesce path) = **1.6×** on the matmuls vs per-expert
+  colsplit (which is floor-bound ≈ 1×) — DRAM-contention-capped below the ideal 3×. Still far below CPU.
+- **DEAD/flat** (all measured): submit-coalescing (ioctls were never the wall), SRAM-as-transfer-bus
+  (CPU↔SRAM is uncached ~1.2 GB/s → cacheable ~3 GB/s, and 956 KiB is too small; the feed isn't the
+  bottleneck), M-pad reduction, and a blocking+single-verify "poll fix". The floor is fixed-function
+  per-program setup — no memory/feed trick touches it (fixed-function NVDLA has no persistent-kernel escape
+  hatch, unlike GPU grouped-GEMM).
+
+**Open (rung 3) — the full concurrent hybrid, all engines below the DRAM wall (which has headroom):**
+- **Little cores (A55) too.** CPU experts currently use `-t 4` (big A76 only) = 21 tok/s. `-t 8` historically
+  *hurt* (A55s drag the threadpool barrier — see decode note) but that was *barrier-synchronized* work; MoE
+  experts are *independent* GEMMs, so partitioning experts across big+little (not barrier-locked) may add
+  throughput here where it didn't before. Test `-t 8` / an explicit big+little expert split.
+- **NPU async ∥ CPU** (`ORK_MOE_PATHB_FRAC`): run ~23 % of experts on the NPU async stream concurrently with
+  the CPU GEMV. Balance point (NPU 6.13 ∥ CPU 21) projects to **~27 tok/s** if the overlap is real.
+- Combined ceiling: NPU-attention + A76-experts + A55-experts + NPU-experts, all concurrent, is bounded by
+  DRAM (not yet saturated). Under investigation.
+
 ## Open levers (priority order)
 
 The decode bottleneck is **single-core idle** (RAM 18%, NPU C0 44%, C1/C2 = 0), so the levers add
