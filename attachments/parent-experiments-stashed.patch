@@ -1,0 +1,559 @@
+diff --git a/ggml/src/ggml-ork/NF4_ROUTE_WIP.md b/ggml/src/ggml-ork/NF4_ROUTE_WIP.md
+new file mode 100644
+index 000000000..185df309a
+--- /dev/null
++++ b/ggml/src/ggml-ork/NF4_ROUTE_WIP.md
+@@ -0,0 +1,177 @@
++# NF4/int4 CPU-prefill route — WIP recovery
++
++## Goal (task #54, this session)
++Run the 35B MoE prefill using the **int4/NF4 experts from the orkpack on the CPU** (batched NEON
++GEMM), as the "resident int4 for both NPU and CPU" A/B. Then benchmark prefill t/s + accuracy vs the
++NPU path and vs ggml Q4_K.
++
++## What's built (all gated, uncommitted)
++- `ork-driver/include/ork_native_cpu.h`: `ork_gemm_i4_4x4`+`ork_cpu_gemm_i4` and
++  `ork_gemm_nf4_4x4`+`ork_cpu_gemm_nf4` — 4x4 register-blocked batched GEMM (weight/unpack amortized
++  across M rows). NF4 unpacks via `vqtbl1q_s8(lut,...)`; I4 via sign-extend.
++- `ork-driver/examples/test_i4_gemm.c` (+Makefile EXAMPLES): validates batched vs M=1 gemv,
++  bit-exact + speedup sweep. **Must run on the board (NEON dotprod).**
++- `ggml-ork.cpp` run_cold batched cold path (~4234): `if (ork_native && batch_fmt && cold_batch)`
++  gathers each cold expert's M_e rows → one `ork_cpu_gemm_i4/nf4`. `[ork COLD-GATE]` diag under
++  ORK_VERBOSE. ofmt from orkpack O4N1 header qk (0=I4, 1=NF4).
++- `ggml-ork.cpp` NEW: **`ORK_MOE_CPU`** flag (~4174 decl, ~4203 gate) — forces ALL experts to the CPU
++  cold path (skips the NPU resolve). This is the switch that makes the experts reach run_cold. Without
++  it, orkpack-resident experts route to hot_e (NPU) and run_cold/COLD-GATE never fires.
++
++## Root cause found (why COLD-GATE never printed before)
++`run_cold()` only runs for experts NOT admitted to the NPU. orkpack experts are int4-resident on the
++NPU IOVA → `ork_resolve_weight_i8` succeeds → they route to `hot_e` (NPU), so S≠0 and the batched CPU
++path is never reached. `ORK_MOE_HOT=0` does NOT force cold (that caps the old hot-slot cache, not the
++footprint-resident resolve). Fix = the new `ORK_MOE_CPU` gate.
++
++## Board facts
++- board reachable (aarch64), governors=performance, DMC=performance.
++- orkpack: `~/qwen3.6-35b-a3b-w4a4.orkpack` (16.9 GB, has all 30720 routed experts — verified).
++- Single-stream: ONE run at a time, SIGTERM not SIGKILL, `sudo reboot` on wedge.
++- Board runs the llama.cpp fork; ork sources live under `~/llama.cpp/ggml/src/ggml-ork/` (submodule
++  path). Must sync BOTH ggml-ork.cpp AND ork-driver/include/ork_native_cpu.h before building llama-bench.
++
++## Next steps
++1. Sync sources to board (ggml-ork.cpp + ork_native_cpu.h + test_i4_gemm.c + Makefile).
++2. Fast proxy: build+run `test_i4_gemm` on the board → confirm batched I4+NF4 bit-exact on real NEON.
++3. Build llama-bench with ork backend.
++4. A/B prefill: `ORK_PERSIST=~/qwen3.6-35b-a3b-w4a4.orkpack ORK_MOE_CPU=1 ORK_VERBOSE=1 -t4 -p512`
++   - confirm `[ork COLD-GATE] ...batched=1` prints (path executes) BEFORE trusting numbers.
++   - batched vs `ORK_MOE_COLD_BATCH=0` (per-row) A/B.
++   - vs NPU path (no ORK_MOE_CPU) and vs ggml Q4_K mixed.gguf.
++5. Accuracy: perplexity NF4-CPU vs Q4_K.
++6. Consolidate/commit (gated), update memory + OPS_REGISTRY, board cleanup.
++
++## Gotchas
++- fast-validation: confirm path EXECUTES (COLD-GATE) before measuring; don't trust t/s that's ≈native.
++- test_i4_gemm earlier "bit-exact" may have been pre-power-cycle; re-run on board to be sure. [DONE: bit-exact on board]
++
++## UPDATE 2026-08-17 — full root-cause chain + DATA LOSS incident
++
++### DATA LOSS (surface to user)
++The first probe run (ORK_PERSIST=<w4a4 file> ORK_QUANT=4 ORK_MOE_CPU=1) had `quant_sig 52` which
++mismatched the stored `quant_sig 564` on the existing 16.9 GB `qwen3.6-35b-a3b-w4a4.orkpack`, so the
++loader auto-**regenerated** it — and clobbered it down to a **673 MB dense-only** file. The original
++16.9 GB expert-bearing orkpack is GONE (no backup). It is a *derived* artifact (rebuildable from the
++GGUF), not source — recoverable, but the user should know the file was overwritten.
++- To rebuild the ORIGINAL (NPU path, task #54): `ORK_QUANT=4 ORK_HADAMARD=1 ORK_MOE_NPU=1` write mode
++  (sig 564 = 52 + hd<<9). Its experts are `ORKPACK_DT_I4_NATIVE` (dtype 5, Hadamard-rotated).
++
++### ork_build_sig() decode (line 194)
++`sig = qb | (hy<<8) | (hd<<9) | (gq<<10)`, qb = first char of $ORK_QUANT ('4'=52). So:
++- 52  = ORK_QUANT=4 (plain)        → O4N1 experts (dtype 4, CPU-readable)  ← the CPU route wants THIS
++- 564 = ORK_QUANT=4 + ORK_HADAMARD → I4_NATIVE experts (dtype 5, NPU only) ← what the old file was
++
++### The format gap (why the CPU route never had a compatible pack)
++- CPU batched cold path detects `ork_native` only when expert `dtype == ORKPACK_DT_I4` (O4N1, line 3756).
++- The old orkpack's experts were `I4_NATIVE` (dtype 5) → CPU path would NOT have engaged even before
++  the overwrite. The "30720 experts present" was true but in the wrong format for CPU.
++
++### Two code fixes applied (gated, uncommitted)
++1. `ORK_MOE_CPU` flag (routing ~4174/4203): forces all experts to the CPU cold path.
++2. `ORK_MOE_CPU` in supports_op (~7510): CLAIM MUL_MAT_ID (else the handler never runs → the routing
++   flag was dead code AND write-mode never packs experts). Guarded the ORK_MOE_NPU warning too.
++
++### persist expert-packing (ork_persist_write_experts, line 1233)
++- Only runs in `persist_mode==2` (WRITE) AND only if supports_op claims MUL_MAT_ID (needs
++  ORK_MOE_NPU / ORK_NO_EXPERT_REPACK / ORK_MOE_BIGLITTLE / now ORK_MOE_CPU).
++- tier==4 (int4) O4N1 path (line 1319) is PURE CPU (ork_pack_i4a8_cpu_blob, no bcreate), parallel.
++- NF4 codebook is auto: `nf4 = ork_src_type_bits(type) >= 16` (line 1321). So **NF4 requires an
++  f16/f32 source** (qwen3.6-35b-a3b-f16.gguf, 69 GB). Q4_K source (mixed.gguf) → uniform int4 only.
++
++### Current build in flight
++Building `qwen3.6-35b-a3b-o4n1.orkpack` (NEW file) from mixed.gguf: `ORK_MOE_CPU=1 ORK_QUANT=4` write
++mode → O4N1 UNIFORM int4 experts (dtype 4). This validates the CPU batched route end-to-end + gives a
++perf number. NF4 accuracy path = same build from the f16 gguf (documented next step).
++
++### Benchmark plan (once o4n1 pack exists)
++- confirm: `ORK_MOE_CPU=1 ORK_VERBOSE=1` load → `[ork COLD-GATE] ork_native=1 ofmt=0 ...batched=1`.
++- A/B: batched vs `ORK_MOE_COLD_BATCH=0` (per-row); vs ggml Q4_K native (no ork MoE).
++- accuracy: perplexity (needs f16-NF4 pack for the real NF4 accuracy claim).
++
++## RESULTS (2026-08-18) — o4n1 pack built (16.9 GB, 30930 weights)
++- CPU int4 route EXECUTES: `[ork COLD-GATE] ork_native=1 ofmt=0(I4) cold_experts=223 cold_batch=1 -> batched=1`.
++- **CONTAMINATION**: building with `ORK_QUANT=4` forced the DENSE/attn weights to int4-on-NPU too;
++  at prefill they hit `bcreate FAIL errno=14 (Bad address)` (multi-domain IOVA mapping wall) → dense
++  falls back slow. So these numbers are NOT a clean CPU-MoE measure — the dense path is degraded.
++  At M=512 the dense NPU path crashes outright (`res=-3`); only M≤64 completes.
++- pp64 CPU int4 **batched**  (ORK_MOE_CPU=1):                 **6.17 t/s**
++- pp64 CPU int4 **per-row**  (ORK_MOE_CPU=1 COLD_BATCH=0):    **5.83 t/s**  → batched = **1.06× end-to-end**
++  (vs 2.3× at the KERNEL level — the expert GEMM is a small slice of total prefill; dense/quant/scatter dominate).
++- Native ggml mixed.gguf ceiling (no orkpack): **pp64 = 25.48 t/s** (pp512 hits the same M=512
++  dense-NPU multi-domain wall → run errors after pp64; 25.48 is the valid M=64 ceiling).
++
++### VERDICT (M=64, apples-to-apples M)
++| config | pp64 t/s |
++|---|---|
++| native ggml mixed (dense f16/Q4_K, experts ggml Q4_K) | **25.48** |
++| CPU int4 batched (ORK_MOE_CPU=1) | 6.17 |
++| CPU int4 per-row (COLD_BATCH=0) | 5.83 |
++
++CPU int4 route is ~4× slower than native — mostly the broken forced-int4 dense path, but even a clean
++dense wouldn't flip it: the batched kernel's 2.3× is only 1.06× end-to-end, and native's ggml Q4_K
++repack GEMM already batches the experts well. **The CPU int4/NF4 route does not beat native prefill.**
++Route is BUILT + PROVEN CORRECT (bit-exact, executes); it just isn't a prefill win — exactly what
++[[moe-w4a4-prefill-wall]] predicted (compute-bound on dequant; ~28 t/s native ceiling > 22 target).
++
++### Interpretation
++Consistent with [[moe-w4a4-prefill-wall]] + [[moe-ork-dense-only-experts-cpu-floored]]: CPU MoE prefill
++is compute-bound on dequant; the batched int4 kernel (real 2.3× kernel win, bit-exact) barely moves
++end-to-end because the expert GEMM isn't the dominant term and the forced-int4 dense path is broken on
++NPU. The native mixed Q4_K path (~28 t/s, dense stays f16/Q4_K) remains the better prefill.
++A clean CPU-int4 measure needs a pack that keeps DENSE at int8/f16 and only EXPERTS int4 — the current
++ORK_QUANT=4 global forces dense int4 too. That, plus the f16-NF4 accuracy build, are the open items.
++
++## NF4 REBUILD (2026-08-18, user: "redo the nf4 orkpack according to this need")
++Clean recipe found via `ork_orkpack_tier` (line 988):
++- `ORK_QUANT=4` forces int4 for EVERY tensor (→ dense int4 → crash). AVOID it.
++- `ORK_ORKPACK_I4_FFN=1` forces int4 ONLY for ffn/exps/shexp tensors; attn/dense stay int8
++  (source-driven: f16 → int8). No dense-int4 crash, better dense accuracy.
++- NF4 codebook auto: `nf4 = ork_src_type_bits >= 16` → build from the **f16 gguf**.
++- `ORK_MOE_CPU=1` to claim the MoE op in write mode (else experts don't persist).
++- NO ORK_QUANT/HADAMARD → `ork_build_sig()==0`; LOAD must also omit them (sig must match).
++BUILD: `ORK_PERSIST=qwen3.6-35b-a3b-nf4.orkpack ORK_ORKPACK_I4_FFN=1 ORK_MOE_CPU=1` on f16.gguf,
++`-p 8 -n 0` (persist_write_experts packs ALL experts per tensor, so one short pass suffices).
++NEW filename (learned from the w4a4 clobber): `qwen3.6-35b-a3b-nf4.orkpack`.
++Rebooted board first (clean CMA) — prior runs left bcreate/CMA fragmentation.
++LOAD/bench: `ORK_PERSIST=...nf4.orkpack ORK_ORKPACK_I4_FFN=1 ORK_MOE_CPU=1` (no ORK_QUANT) → expect
++`[ork COLD-GATE] ork_native=1 ofmt=1(NF4) ...batched=1`. Compare vs o4n1 (uniform int4) + native (PPL).
++
++## NF4 RESULT — PREFILL WIN (2026-08-18), reverses the earlier contaminated negative
++Build OK: `qwen3.6-35b-a3b-nf4.orkpack` 18 GB, 31010 weights; tier log confirms `attn -> int8`,
++experts -> NF4-int4. Load confirms `COLD-GATE ork_native=1 ofmt=1(NF4) batched=1`.
++Same-fresh-board llama-bench (mixed.gguf base, -t4):
++| config | pp64 | pp512 |
++|---|---|---|
++| native ggml mixed | 24.04 | 28.65 |
++| **NF4 route (experts NF4-CPU + attn int8-NPU)** | **32.86** | **38.64** |
++→ **~1.35× FASTER than native** at prefill. The earlier 6.17 "not a win" was the BROKEN dense-int4-NPU
++path (ORK_QUANT=4 global) — a contaminated negative. With attn kept int8 + NF4 experts, the batched
++NF4 CPU kernel (1-op vqtbl unpack) + int8 attn on NPU beats native's Q4_K-CPU experts.
++CAVEAT — DECODE (M=1) under ORK_MOE_CPU is PATHOLOGICAL (~0.1 t/s): the batched kernel has no rows to
++amortize. So ORK_MOE_CPU is a PREFILL lever only; decode must NOT use it (llama-cli hung 7 min on it).
++VALIDATION: use `ork_bench <gguf> <promptfile> P G` (not llama-cli) — prefill P (fast NF4 path) + read
++G generated tokens for coherence.
++
++### VALIDATED (2026-08-18)
++- Correctness: `ork_bench` "What color is the sky? Answer:" → generated **"1. Blue 2. Green 3. Red"**
++  (coherent, correct). NF4 batched CPU expert path computes correctly.
++- Decode fine: 3.99 t/s (~native). The llama-cli 7-min hang was CONVERSATION MODE (`-no-cnv` didn't
++  take), NOT the MoE path. Use ork_bench or `-no-cnv`/`-st` for one-shot.
++- CLEAN A/B (performance governor pinned — reboot had reset DDR to dmc_ondemand; -t4, r=3, same board):
++| config | pp64 | pp512 |
++|---|---|---|
++| native ggml mixed | 24.18 | 27.20 |
++| **NF4 route** | **31.18** | **36.19** |
++| speedup | **1.29×** | **1.33×** |
++→ **VALIDATED WIN: 1.33× over native at pp512.** Reverses the earlier contaminated 6.17 negative.
++
++### Board tool note (user pointer): use `ork_bench <gguf> <prompt> [P] [G]`, not llama-cli, for ork
++validation. Also ALWAYS re-pin governors after a reboot (dmc reverts to ondemand).
++
++### OPEN
++- Perplexity (NF4 accuracy vs native) — not yet measured (needs a corpus on-board; llama-perplexity or
++  ork's own path). This is the remaining "how much accuracy does NF4 cost" number.
++- Commit path: ork-driver changes (ork_native_cpu.h + test_i4_gemm + Makefile) need board `make test` +
++  refreshed tests/sbc_attest.txt + OPS_REGISTRY row before commit. ggml-ork.cpp (ORK_MOE_CPU) is
++  gated default-off. Decode-path optimization if ORK_MOE_CPU decode ever matters.
+diff --git a/ggml/src/ggml-ork/ggml-ork.cpp b/ggml/src/ggml-ork/ggml-ork.cpp
+index 856f04439..640b54f53 100644
+--- a/ggml/src/ggml-ork/ggml-ork.cpp
++++ b/ggml/src/ggml-ork/ggml-ork.cpp
+@@ -196,7 +196,8 @@ static uint32_t ork_build_sig(void) {
+     uint32_t qb = (q && *q) ? (uint32_t) (unsigned char) q[0] : 0u;   // '4','8',… or 0 = source-driven default
+     uint32_t hy = (getenv("ORK_HYBRID")   != nullptr) ? 1u : 0u;
+     uint32_t hd = (getenv("ORK_HADAMARD") != nullptr) ? 1u : 0u;
+-    return (qb & 0xffu) | (hy << 8) | (hd << 9);
++    uint32_t gq = (getenv("ORK_GPTQ")     != nullptr) ? 1u : 0u;   // GPTQ Hessian-error-feedback int4 rounding (W4A4)
++    return (qb & 0xffu) | (hy << 8) | (hd << 9) | (gq << 10);
+ }
+ 
+ // Custom-loader memory relief: once a weight is packed NPU-resident, its source GGUF plane is dead weight.
+@@ -463,6 +464,15 @@ struct ggml_backend_ork_context {
+     // MUL_MAT_ID kernel (NOT the per-expert vec_dot loop) on a compacted sub-graph. Created lazily.
+     ggml_backend_t cpu_backend = nullptr;          // ggml_backend_cpu_init() (lazy)
+     int      pathb_cpu_threads = 0;                // ORK_MOE_CPU_THREADS (default 4)
++    // ---- BIG.LITTLE proportional CPU MoE dispatcher (ORK_MOE_BIGLITTLE) ----
++    // Two AFFINITY-PINNED CPU backends: bl_big -> A76 cluster (cpu4-7), bl_little -> A55 cluster (cpu0-3).
++    // Prefill MoE splits the active experts by routed-row count into a big share + a proportionally smaller
++    // little share, computed CONCURRENTLY on the two independent threadpools (no shared barrier -> the slow
++    // A55s never stall the A76s), each via ggml's repacked fused MUL_MAT_ID. Created lazily; freed in _free.
++    ggml_backend_t    bl_big = nullptr,    bl_little = nullptr;
++    ggml_threadpool_t bl_tp_big = nullptr, bl_tp_little = nullptr;
++    long   bl_calls = 0, bl_big_e = 0, bl_little_e = 0;
++    double bl_big_t = 0, bl_little_t = 0, bl_wall_t = 0;
+     // ---- ASYNC CROSS-STREAM (ORK_ASYNC / ggml_backend_ork_graph_compute_async) ----
+     // A per-context worker thread runs the (blocking) graph_compute body so the launching stream can do CPU
+     // work while this stream's NPU submits are in flight. At most ONE in-flight job per backend. The worker
+@@ -2525,6 +2535,10 @@ static void ork_profile_dump(ggml_backend_ork_context * ctx) {
+     if (!ctx || g_ork_prof_dumped) return;
+     if (ctx->profile) fprintf(stderr, "[ork DUMP] profile=%d n_mm=%ld t_quant=%.0fms t_run=%.0fms t_deq=%.0fms t_actq=%.0fms\n",
+                               ctx->profile, ctx->n_mm, ctx->t_quant/1e3, ctx->t_run/1e3, ctx->t_deq/1e3, ctx->t_actq/1e3);
++    if (ctx->profile && ctx->bl_calls)   // BIG.LITTLE accumulated averages: per-MoE-op wall + big-cluster + little-cluster
++        fprintf(stderr, "[ork BL-AVG] calls=%ld | avg wall=%.0fus  avg big=%.0fus  avg little=%.0fus | tot wall=%.0fms big=%.0fms little=%.0fms\n",
++            ctx->bl_calls, ctx->bl_wall_t/ctx->bl_calls, ctx->bl_big_t/ctx->bl_calls, ctx->bl_little_t/ctx->bl_calls,
++            ctx->bl_wall_t/1e3, ctx->bl_big_t/1e3, ctx->bl_little_t/1e3);
+     if (ctx->profile && ctx->n_mm) {
+         g_ork_prof_dumped = 1;
+         double tot = ctx->t_quant + ctx->t_run + ctx->t_deq;
+@@ -2685,6 +2699,10 @@ static void ggml_backend_ork_free(ggml_backend_t backend) {
+     for (auto & p : ctx->moe_pools) for (auto & s : p.second) if (s.w) ork_w_free(s.w);   // MoE expert pool
+     for (auto & tk : ctx->moe_hot) for (auto & es : tk.second) if (es.second.w) ork_w_free(es.second.w);   // hot-expert partition
+     if (ctx->cpu_backend) ggml_backend_free(ctx->cpu_backend);   // PATH (b) cached CPU backend
++    if (ctx->bl_big)    ggml_backend_free(ctx->bl_big);          // BIG.LITTLE pinned CPU backends
++    if (ctx->bl_little) ggml_backend_free(ctx->bl_little);
++    if (ctx->bl_tp_big)    ggml_threadpool_free(ctx->bl_tp_big);
++    if (ctx->bl_tp_little) ggml_threadpool_free(ctx->bl_tp_little);
+     for (auto & kv : ctx->pathb_repack) { if (kv.second.buf) ggml_backend_buffer_free(kv.second.buf); if (kv.second.gctx) ggml_free(kv.second.gctx); }
+     attn_pool_free(ctx);                                         // per-context fused-attention pool (needs ctx->npu)
+     { struct ork_attn_sm & s = ctx->attn_sm;                     // per-context softmax scratch
+@@ -3207,6 +3225,199 @@ static void ork_moe_deq_row(void * vctx, int n, float * dst, int K) {
+ }
+ 
+ static void * ork_dma_grow(ork_npu * npu, void ** buf, size_t * sz, size_t need);   // defined below; used by the #14 multi-core NONBLOCK path
++
++// ===================== BIG.LITTLE proportional CPU MoE dispatcher (ORK_MOE_BIGLITTLE) =====================
++// Native CPU MoE is compute-bound on the 4 A76 cores (measured pp512 28.35 t/s, DRAM-BW only 8% -> huge
++// headroom) while the 4 A55 little cores sit idle; naive -t8 makes them DRAG the shared threadpool barrier
++// (28.35 -> 25.9). This dispatcher instead splits the TOKENS into a big share and a PROPORTIONALLY SMALLER
++// little share (ORK_BL_LITTLE_FRAC, default 0.15 ~ the measured A55/A76 cluster ratio), and runs the NATIVE
++// fused MUL_MAT_ID over each token slice on its own AFFINITY-PINNED CPU backend (big=cpu4-7, little=cpu0-3)
++// CONCURRENTLY on INDEPENDENT threadpools. No shared barrier -> a slow A55 slice never stalls the A76s; the
++// little cluster just carries fewer tokens so both finish together, adding A55 throughput below the DRAM
++// wall. Token is the OUTER dim so a slice is a contiguous sub-block: all operands are in-place VIEWS (no
++// gather, no scatter) and weights are ALIASED (src0->buffer carried) so ggml's repacked kernel fires with no
++// copy. Reachable via ORK_MOE_BIGLITTLE=1 (leave ORK_MOE_NPU UNSET so the experts stay in the repack buffer).
++// frac=0 => all tokens on the big backend (Stage-A validation that the delegated path == native).
++
++// Run the NATIVE fused MUL_MAT_ID over a contiguous TOKEN range [t0, t0+tn) on `backend`, writing IN PLACE
++// into dst. All operands are VIEWS (token is the outer dim, so a token sub-range is a contiguous sub-block):
++// as = src0 aliased (repacked weights -> the fast kernel fires), b/ids/out = src1/ids/dst offset by t0. No
++// gather, no scatter, no compaction — the exact native kernel on a token slice. This is the fix for Stage A:
++// the earlier expert-partition path gathered every routed row into a 33 MB/call buffer (18% slower than
++// native); token-split reads activations in place, so frac=0 == native and the little share is pure upside.
++static bool ork_bl_run_range(ggml_backend_t backend, const struct ggml_tensor * src0,
++        const struct ggml_tensor * src1, const struct ggml_tensor * ids, struct ggml_tensor * dst, int t0, int tn) {
++    if (tn <= 0) return true;
++    { static int logged = 0; if (!logged && getenv("ORK_VERBOSE")) { logged = 1;
++        const int repacked = src0->buffer && src0->buffer->buft == ggml_backend_cpu_repack_buffer_type();
++        fprintf(stderr, "[ORK BIG.LITTLE] src0 buffer=%s repacked=%d (repacked=1 -> fast kernel; 0 -> slow plain-Q4_K -> "
++            "claiming the op forfeits the repack buffer; the -17%% wall)\n",
++            src0->buffer ? ggml_backend_buft_name(src0->buffer->buft) : "(none)", repacked); } }
++    size_t mem = 8 * ggml_tensor_overhead() + 2 * ggml_graph_overhead() + 256;
++    struct ggml_init_params ip = { mem, nullptr, true };
++    struct ggml_context * gctx = ggml_init(ip);
++    struct ggml_tensor * as_t = ggml_new_tensor_3d(gctx, src0->type, src0->ne[0], src0->ne[1], src0->ne[2]);
++    as_t->data=src0->data; as_t->nb[0]=src0->nb[0]; as_t->nb[1]=src0->nb[1]; as_t->nb[2]=src0->nb[2]; as_t->nb[3]=src0->nb[3];
++    as_t->buffer=src0->buffer; as_t->extra=src0->extra;
++    struct ggml_tensor * b_t = ggml_new_tensor_3d(gctx, src1->type, src1->ne[0], src1->ne[1], tn);
++    b_t->data = (char *) src1->data + (size_t) t0 * src1->nb[2];
++    b_t->nb[0]=src1->nb[0]; b_t->nb[1]=src1->nb[1]; b_t->nb[2]=src1->nb[2]; b_t->nb[3]=src1->nb[3];
++    struct ggml_tensor * id_t = ggml_new_tensor_2d(gctx, ids->type, ids->ne[0], tn);
++    id_t->data = (char *) ids->data + (size_t) t0 * ids->nb[1];
++    id_t->nb[0]=ids->nb[0]; id_t->nb[1]=ids->nb[1];
++    struct ggml_tensor * out = ggml_mul_mat_id(gctx, as_t, b_t, id_t);
++    out->data = (char *) dst->data + (size_t) t0 * dst->nb[2];
++    out->nb[0]=dst->nb[0]; out->nb[1]=dst->nb[1]; out->nb[2]=dst->nb[2]; out->nb[3]=dst->nb[3];
++    struct ggml_cgraph * gf = ggml_new_graph(gctx); ggml_build_forward_expand(gf, out);
++    enum ggml_status st = ggml_backend_graph_compute(backend, gf);
++    ggml_free(gctx);
++    return st == GGML_STATUS_SUCCESS;
++}
++
++// EXPERT-split: gather THIS cluster's experts' routed rows into a compacted b'[K,1,P] + ids'[1,P] and run
++// ONE batched MUL_MAT_ID (repacked kernel via the src0 alias). Each cluster owns DISTINCT experts, so each
++// expert weight is read EXACTLY ONCE across the two clusters (no token-split double-read) and full M_e per
++// expert is preserved (amortization intact). Cost: a per-cluster ACTIVATION gather (weights are untouched).
++// Fills `pairs` (token,slot per output column) for the caller's scatter + `dstp` [N,P] f32. `buckets` read
++// const (safe under concurrent big/little).
++static bool ork_bl_compute_set(ggml_backend_t backend, const struct ggml_tensor * src0,
++        const struct ggml_tensor * src1, int K, int N, bool bcast,
++        const std::unordered_map<int, std::vector<std::pair<int,int>>> & buckets,
++        const std::vector<int> & experts, std::vector<std::pair<int,int>> & pairs, std::vector<float> & dstp) {
++    pairs.clear();
++    for (int e : experts) { auto it = buckets.find(e); if (it == buckets.end()) continue;
++        for (auto & pr : it->second) pairs.push_back(pr); }
++    const int P = (int) pairs.size();
++    if (P == 0) { dstp.clear(); return true; }
++    size_t mem = 8 * ggml_tensor_overhead() + 2 * ggml_graph_overhead() + 256;
++    struct ggml_init_params ip = { mem, nullptr, true };
++    struct ggml_context * gctx = ggml_init(ip);
++    std::vector<float>   bP((size_t) K * P);   // gathered token columns for this cluster's experts
++    std::vector<int32_t> idP(P);               // expert id per column (same iteration order as pairs)
++    dstp.assign((size_t) N * P, 0.f);
++    for (int p = 0; p < P; p++) { const int t = pairs[p].first, j = pairs[p].second;
++        const float * y = (const float *)((const char *) src1->data + (size_t)(bcast?0:j)*src1->nb[1] + (size_t) t*src1->nb[2]);
++        memcpy(bP.data() + (size_t) p * K, y, (size_t) K * sizeof(float)); }
++    { int p = 0; for (int e : experts) { auto it = buckets.find(e); if (it == buckets.end()) continue;
++        for (size_t i = 0; i < it->second.size(); i++) idP[p++] = e; } }
++    struct ggml_tensor * as_t = ggml_new_tensor_3d(gctx, src0->type, K, N, src0->ne[2]);   // alias src0 (repacked)
++    as_t->data=src0->data; as_t->nb[0]=src0->nb[0]; as_t->nb[1]=src0->nb[1]; as_t->nb[2]=src0->nb[2]; as_t->nb[3]=src0->nb[3];
++    as_t->buffer=src0->buffer; as_t->extra=src0->extra;
++    struct ggml_tensor * b_t  = ggml_new_tensor_3d(gctx, GGML_TYPE_F32, K, 1, P); b_t->data = bP.data();
++    struct ggml_tensor * id_t = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, 1, P);    id_t->data = idP.data();
++    struct ggml_tensor * out  = ggml_mul_mat_id(gctx, as_t, b_t, id_t);           out->data = dstp.data();
++    struct ggml_cgraph * gf = ggml_new_graph(gctx); ggml_build_forward_expand(gf, out);
++    enum ggml_status st = ggml_backend_graph_compute(backend, gf);
++    ggml_free(gctx);
++    return st == GGML_STATUS_SUCCESS;
++}
++
++// lazily create one cpumask-pinned CPU backend over cores [c0,c1) with nth threads.
++static void ork_bl_init_backend(ggml_backend_t * be, ggml_threadpool_t * tp, int c0, int c1, int nth) {
++    if (*be) return;
++    *be = ggml_backend_cpu_init();
++    struct ggml_threadpool_params pp = {};
++    ggml_threadpool_params_init(&pp, nth);
++    for (int i = 0; i < GGML_MAX_N_THREADS; i++) pp.cpumask[i] = false;
++    for (int i = c0; i < c1 && i < GGML_MAX_N_THREADS; i++) pp.cpumask[i] = true;
++    pp.strict_cpu = true;
++    pp.poll = getenv("ORK_BL_POLL") ? atoi(getenv("ORK_BL_POLL")) : 50;   // poll level; 0 blocks on idle (no
++        // spin between MoE calls) but adds a futex wake per op (the ~2 t/s delegation handoff); 50 (native's
++        // default) trims that at the cost of brief idle spin during attention. Sweepable via ORK_BL_POLL.
++    *tp = ggml_threadpool_new(&pp);
++    if (*tp) ggml_backend_cpu_set_threadpool(*be, *tp);
++    ggml_backend_cpu_set_n_threads(*be, nth);
++}
++
++static bool ggml_backend_ork_mul_mat_id_biglittle(ggml_backend_ork_context * ctx, struct ggml_tensor * dst) {
++    const struct ggml_tensor * src0 = dst->src[0];   // experts [K, N, n_expert]
++    const struct ggml_tensor * src1 = dst->src[1];   // input   [K, n_b1, n_tokens]
++    const struct ggml_tensor * ids  = dst->src[2];   // ids     [n_used, n_tokens] (i32)
++    const int K = (int) src0->ne[0], N = (int) src0->ne[1];
++    const int n_used = (int) ids->ne[0], n_tokens = (int) src1->ne[2];
++    const bool bcast = ((int) src1->ne[1] == 1);
++    char * dbase = (char *) dst->data;
++    const double t0 = ork_now_us();
++    // little_frac = the A55 cluster's target share of the WORK (rows, or tokens for token-split). ~0.15 ~ the
++    // measured A55/A76 cluster ratio. ORK_BL_SPLIT=token forces the old token-split (fragments M_e, double-
++    // reads weights); default EXPERT-split partitions DISTINCT experts per cluster (weight read once, M_e kept).
++    static const double little_frac = getenv("ORK_BL_LITTLE_FRAC") ? atof(getenv("ORK_BL_LITTLE_FRAC")) : 0.15;
++    static const bool token_split = getenv("ORK_BL_SPLIT") && strcmp(getenv("ORK_BL_SPLIT"), "token") == 0;
++    const int lt = getenv("ORK_BL_LITTLE_THREADS") ? atoi(getenv("ORK_BL_LITTLE_THREADS")) : 4;
++    const int bt = getenv("ORK_BL_BIG_THREADS") ? atoi(getenv("ORK_BL_BIG_THREADS")) : 4;   // big-pool core count
++    ork_bl_init_backend(&ctx->bl_big, &ctx->bl_tp_big, 8 - bt, 8, bt);   // A76 cluster: top `bt` big cores (cpu 8-bt..7)
++
++    std::atomic<int> lrc(0); double lt_dt = 0, bt_dt = 0; bool bok = true;
++    int e_big = 0, e_little = 0;
++
++    if (token_split) {
++        // --- TOKEN-split (legacy): little takes the last little_frac of tokens; native kernel in place ---
++        int T_little = (int) (little_frac * (double) n_tokens + 0.5);
++        if (T_little < 0) T_little = 0; if (T_little > n_tokens) T_little = n_tokens;
++        const int T_big = n_tokens - T_little;
++        if (T_little > 0) ork_bl_init_backend(&ctx->bl_little, &ctx->bl_tp_little, 0, lt < 4 ? lt : 4, lt);
++        std::thread lth;
++        if (T_little > 0) lth = std::thread([&](){ const double s = ork_now_us();
++            lrc.store(ork_bl_run_range(ctx->bl_little, src0, src1, ids, dst, T_big, T_little) ? 0 : 1); lt_dt = ork_now_us() - s; });
++        const double bs = ork_now_us();
++        bok = ork_bl_run_range(ctx->bl_big, src0, src1, ids, dst, 0, T_big);
++        bt_dt = ork_now_us() - bs;
++        if (lth.joinable()) lth.join();
++        e_big = T_big; e_little = T_little;
++    } else {
++        // --- EXPERT-split (default): distinct experts per cluster (weight read ONCE, M_e preserved) ---
++        std::unordered_map<int, std::vector<std::pair<int,int>>> buckets;
++        for (int t = 0; t < n_tokens; t++) {
++            const int32_t * idp = (const int32_t *)((const char *) ids->data + (size_t) t * ids->nb[1]);
++            for (int j = 0; j < n_used; j++) buckets[idp[j]].push_back(std::make_pair(t, j));
++        }
++        // balance by ROWS weighted by cluster rate: assign largest-row experts first to whichever cluster is
++        // furthest below its weighted target (little target = little_frac of total rows).
++        std::vector<std::pair<int,int>> act; long total_rows = 0;
++        for (auto & kv : buckets) { act.push_back({(int) kv.second.size(), kv.first}); total_rows += (long) kv.second.size(); }
++        std::sort(act.begin(), act.end(), [](const std::pair<int,int>&a, const std::pair<int,int>&b){ return a.first > b.first; });
++        std::vector<int> big_e, little_e; long lr = 0, br = 0; const double lf = little_frac;
++        for (auto & pr : act) {
++            if (lf > 0.0 && (double) lr * (1.0 - lf) <= (double) br * lf) { little_e.push_back(pr.second); lr += pr.first; }
++            else { big_e.push_back(pr.second); br += pr.first; }
++        }
++        e_big = (int) big_e.size(); e_little = (int) little_e.size();
++        if (little_e.empty()) {
++            // frac=0 (or all rows to big): just run the native full op in place — no gather.
++            const double bs = ork_now_us();
++            bok = ork_bl_run_range(ctx->bl_big, src0, src1, ids, dst, 0, n_tokens);
++            bt_dt = ork_now_us() - bs;
++        } else {
++            ork_bl_init_backend(&ctx->bl_little, &ctx->bl_tp_little, 0, lt < 4 ? lt : 4, lt);
++            std::vector<std::pair<int,int>> lp, bp; std::vector<float> ld, bd;
++            std::thread lth([&](){ const double s = ork_now_us();
++                lrc.store(ork_bl_compute_set(ctx->bl_little, src0, src1, K, N, bcast, buckets, little_e, lp, ld) ? 0 : 1);
++                lt_dt = ork_now_us() - s; });
++            const double bs = ork_now_us();
++            bok = ork_bl_compute_set(ctx->bl_big, src0, src1, K, N, bcast, buckets, big_e, bp, bd);
++            bt_dt = ork_now_us() - bs;
++            lth.join();
++            if (bok && !lrc.load()) {   // scatter both partials into dst[:, slot, token]
++                auto scatter = [&](const std::vector<std::pair<int,int>> & pr, const std::vector<float> & dv){
++                    for (size_t p = 0; p < pr.size(); p++) { const int t = pr[p].first, j = pr[p].second;
++                        memcpy(dbase + (size_t) j*dst->nb[1] + (size_t) t*dst->nb[2], dv.data() + (size_t) p*N, (size_t) N*sizeof(float)); } };
++                scatter(bp, bd); scatter(lp, ld);
++            }
++        }
++    }
++    if (!bok || lrc.load()) { if (getenv("ORK_VERBOSE")) fprintf(stderr, "[ORK BIG.LITTLE] compute failed\n"); return false; }
++
++    if (ctx->profile) {
++        ctx->bl_calls++; ctx->bl_big_t += bt_dt; ctx->bl_little_t += lt_dt; ctx->bl_wall_t += ork_now_us() - t0;
++        ctx->bl_big_e += e_big; ctx->bl_little_e += e_little;
++        if (ctx->bl_calls <= 4)
++            fprintf(stderr, "[ORK BIG.LITTLE %s] K=%d N=%d big=%d little=%d big_t=%.0fus little_t=%.0fus wall=%.0fus\n",
++                token_split ? "token" : "expert", K, N, e_big, e_little, bt_dt, lt_dt, ork_now_us() - t0);
++        ctx->t_run += ork_now_us() - t0; ctx->n_mm++;
++    }
++    return true;
++}
++
+ // MoE expert matmul (GGML_OP_MUL_MAT_ID), int8 path. Handles any n_tokens.
+ // dst[N, n_used, n_tokens] = for each (token t, slot j): W[ids[j,t]] (K x N) @ x_t (K).
+ // We GROUP tokens by their selected expert and run ONE M=count matmul per active expert (M-padded to 32
+@@ -3286,8 +3497,8 @@ static bool ggml_backend_ork_mul_mat_id_i8(ggml_backend_ork_context * ctx, struc
+         // NO per-layer evict/re-import. The auto-sizer sizes n_domains to the full ~15.6 GiB int4 footprint so
+         // the whole model lives across the domains at once. (Legacy ORK_MOE_STREAM_MB eviction removed — it forced
+         // 19 GiB through one domain, the wrong regime for this NPU.)
+-        // #54: pass 1 builds each M>=2 expert's int4 activation into a PERSISTENT slot + gathers a task; a
+-        // per-expert ork_mm_run_i4 submits each through the doorbell; pass 2 dequants. reserve() so push_back
++        // #54 COALESCE: pass 1 builds each M>=2 expert's int4 activation into a PERSISTENT slot + gathers a task;
++        // one ork_mm_run_i4_experts chains them all through the doorbell; pass 2 dequants. reserve() so push_back
+         // never reallocs (task pointers stay valid). All same domain (ork_weight_domain is per-layer deterministic).
+         const int n_bkt = (int) buckets.size();
+         std::vector<std::vector<int8_t>>  co_ai;  co_ai.reserve(n_bkt);
+@@ -3301,8 +3512,8 @@ static bool ggml_backend_ork_mul_mat_id_i8(ggml_backend_ork_context * ctx, struc
+             const int e = kv.first; auto & rows = kv.second;
+             // PREFILL-ONLY on the NPU: route M=1 expert buckets (decode, or a rarely-routed prefill expert) to
+             // the CPU. Matches the design (decode runs on CPU via the mmap'd weights) and keeps the int4 NPU
+-            // path to the M>=2 BCHAIN case only — the M=1 per-row int4 path is not used.
+-            if ((int) rows.size() == 1) {
++            // path to the M>=2 BCHAIN case only — the M=1 per-row int4 path is not used. ORK_I4_M1_NPU forces old.
++            if ((int) rows.size() == 1 && !getenv("ORK_I4_M1_NPU")) {
+                 const char * x = (const char *) src0->data + (size_t) e * src0->nb[2];
+                 std::vector<float> wcol(K);
+                 const int t = rows[0].first, jj = rows[0].second;
+@@ -3385,10 +3596,11 @@ static bool ggml_backend_ork_mul_mat_id_i8(ggml_backend_ork_context * ctx, struc
+             // #54 M-pad granularity: was hard 32 ("like the dense path"), but MoE experts avg ~16 routed rows,
+             // so pad-to-32 DOUBLES the BCHAIN M-groups (NG=ceil(Mp/H), H=8 for gate/up K=2048) → ~1.6x wasted
+             // programs. BCHAIN handles any M (partial last group), so pad only to 16 (aligned to both H=8/H=16;
+-            // halves NG for the common Mr~16). MEASURED (35B pp512, 2026-08-11): 32→5.57, 16→5.38, 8→4.03 t/s
+-            // — reducing the pad does NOT help end-to-end (routed Mr mostly rounds to 32; the prefill wall isn't
+-            // the expert-matmul NG count). Pad fixed at the 32 baseline.
+-            static const int mpad = 32;
++            // halves NG for the common Mr~16). ORK_MOE_MPAD=32 restores baseline; =8 or =1 (exact Mr) sweep further.
++            // MEASURED (35B pp512, 2026-08-11): 32→5.57, 16→5.38, 8→4.03 t/s — reducing the pad does NOT help
++            // end-to-end (the isolated single-matmul 1.6× doesn't translate: routed Mr mostly rounds to 32 anyway,
++            // and the prefill wall isn't the expert-matmul NG count). Default stays 32; knob kept for experiments.
++            static const int mpad = getenv("ORK_MOE_MPAD") ? atoi(getenv("ORK_MOE_MPAD")) : 32;
+             const int Mp = (mpad <= 1) ? Mr : ((Mr + mpad - 1) / mpad) * mpad;
+             co_ai.emplace_back((size_t) Mp * K); co_ci.emplace_back((size_t) Mp * N); co_as.emplace_back(Mp);
+             std::vector<int8_t> & aiE = co_ai.back(); std::vector<float> & asE = co_as.back();
+@@ -3414,9 +3626,17 @@ static bool ggml_backend_ork_mul_mat_id_i8(ggml_backend_ork_context * ctx, struc
+         if (!co_tasks.empty()) {
+             // #54 DEFAULT = per-expert via ork_mm_run_i4 -> run_i4_bchain_db, which rides the PROVEN doorbell
+             // recover (mc_recover_resubmit: RESET + re-seed + resubmit missed cores, domain-safe — the same path
+-            // Per-expert int4 submit (rides mc_recover_resubmit; multi-domain-safe). co_ci[q] feeds the dequant below.
+-            for (size_t q = 0; q < co_tasks.size(); q++)
+-                if (ork_mm_run_i4(ctx->npu, co_tasks[q].w, co_tasks[q].M, co_ai[q].data(), co_ci[q].data())) return false;
++            // int8 colsplit uses across 8 domains). The COALESCED worker (ork_mm_run_i4_experts / bch_mw_worker)
++            // does NOT ride mc_recover_resubmit — its raw submit + inline drop corrupts the IOMMU domain-switch
++            // in multi-domain (soft reset -> "switch iommu domain time out"). Opt into coalescing (once ported
++            // onto mc_recover_resubmit) with ORK_I4_COALESCE=1. Both write co_ci[q] for the dequant below.
++            static const bool coalesce = getenv("ORK_I4_COALESCE") != nullptr;
++            if (coalesce && ork_mm_run_i4_experts(ctx->npu, co_tasks.data(), (int) co_tasks.size(), 3) == 0) {
++                /* coalesced landed */
++            } else {
++                for (size_t q = 0; q < co_tasks.size(); q++)
++                    if (ork_mm_run_i4(ctx->npu, co_tasks[q].w, co_tasks[q].M, co_ai[q].data(), co_ci[q].data())) return false;
++            }
+             for (size_t q = 0; q < co_tasks.size(); q++) {
+                 const int32_t * ciq = co_ci[q].data(); const float * asq = co_as[q].data(); const float * bs = co_bs[q];
+                 for (int r = 0; r < co_Mr[q]; r++) {
+@@ -6551,6 +6771,12 @@ static enum ggml_status ggml_backend_ork_graph_compute(ggml_backend_t backend, s
+                 break;
+             }
+             case GGML_OP_MUL_MAT_ID: {
++                if (getenv("ORK_VERBOSE")) fprintf(stderr, "[ORK MMID-COMPUTE] node src0=%s\n",   // DIAG: does ork ever run the MoE op?
++                    node->src[0] ? node->src[0]->name : "?");
++                if (env_enabled("ORK_MOE_BIGLITTLE")) {
++                    if (!ggml_backend_ork_mul_mat_id_biglittle(ctx, node)) return GGML_STATUS_FAILED;
++                    break;
++                }
+                 if (!ggml_backend_ork_mul_mat_id_i8(ctx, node)) return GGML_STATUS_FAILED;
+                 break;
+             }
+@@ -7277,12 +7503,16 @@ static bool ggml_backend_ork_device_supports_op(ggml_backend_dev_t dev, const st
+             // legacy alias: ORK_NO_EXPERT_REPACK). NOTE: the matching repack-buffer exclusion in
+             // ggml-cpu/repack.cpp is gated on bare getenv presence, so to actually route experts to the
+             // NPU set the var to a truthy value (don't disable here by setting 0 while leaving it present).
++            // ORK_MOE_BIGLITTLE: claim MUL_MAT_ID for the proportional big+little CPU dispatcher (NOT the
++            // NPU). Weights stay in the CPU repack buffer (repack.cpp still assigns it: gated on !ORK_MOE_NPU,
++            // independent of who claims the compute), so the delegated sub-graph gets the repacked fast kernel.
++            const bool biglittle = env_enabled("ORK_MOE_BIGLITTLE");
+             // ORK_MOE_CPU (task #54, NF4/int4 CPU route): claim MUL_MAT_ID so the handler runs and routes
+             // every expert to the batched CPU int4/NF4 NEON GEMM (the "prefill using only int4 from orkpack
+             // on CPU" A/B). Also required in WRITE mode so persist_write_experts emits the O4N1 experts.
+             const bool cpu_only_op = env_enabled("ORK_MOE_CPU");
+-            if (!cpu_only_op && !env_enabled("ORK_MOE_NPU") && !env_enabled("ORK_NO_EXPERT_REPACK")) return false;
+-            if (!cpu_only_op) {   // one-time loud warning when the experimental MoE-on-NPU path is actually enabled
++            if (!biglittle && !cpu_only_op && !env_enabled("ORK_MOE_NPU") && !env_enabled("ORK_NO_EXPERT_REPACK")) return false;
++            if (!biglittle && !cpu_only_op) {   // one-time loud warning when the experimental MoE-on-NPU path is actually enabled
+                 static bool warned = false;
+                 if (!warned) { warned = true;
+                     fprintf(stderr, "[ork] WARNING: ORK_MOE_NPU MoE-on-NPU expert offload is EXPERIMENTAL "
+@@ -7295,6 +7525,15 @@ static bool ggml_backend_ork_device_supports_op(ggml_backend_dev_t dev, const st
+             const struct ggml_tensor * b = op->src[1];   // input
+             const struct ggml_tensor * c = op->src[2];   // ids (i32)
+             const int64_t K = a->ne[0], N = a->ne[1];
++            // REPACK-PRESERVING BIG.LITTLE: ork's ORK_Weights buft is FIRST in the load-time buft_list, so
++            // if we claim MUL_MAT_ID for ANY buffer, select_weight_buft parks the experts in ORK_Weights
++            // (plain, non-repacked) BEFORE reaching the CPU repack buffer -> the delegated CPU kernel runs
++            // slow plain-Q4_K (-17%). Fix: DECLINE when src0 is in ork's OWN buffer type, so at load
++            // select_weight_buft falls through to the repack buffer; ACCEPT when src0 is in a host CPU
++            // buffer, so at schedule time the offload_op override (ggml-backend.cpp) still routes the
++            // COMPUTE to ork (zero-copy, weight stays repacked). The big.little handler aliases src0->buffer
++            // so ggml's repacked fused kernel then fires. (BIGLITTLE only; the NPU path packs its own int4.)
++            if (biglittle && a->buffer && a->buffer->buft == ggml_backend_ork_buffer_type()) return false;
+             // NOTE: must accept ALL n_tokens (not just decode) — the graph split is planned with a
+             // worst-case multi-token batch, and gating on b->ne[2]==1 made the planner leave the
+             // experts on CPU. The handler loops over tokens, so multi-token is handled (correctly,
+@@ -7405,6 +7644,16 @@ static bool ggml_backend_ork_device_supports_op(ggml_backend_dev_t dev, const st
+ }
+ 
+ static bool ggml_backend_ork_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
++    // BIG.LITTLE unlock: also accept the CPU repack buffer. It is PHYSICALLY host memory (CPU RAM) in a
++    // tile-reordered layout; is_host() returns false only to stop other backends reading it raw. ork's MoE
++    // handler never reads it raw — it re-runs ggml_mul_mat_id on it, so ggml's own repack-aware kernel
++    // interprets the layout. Declaring support makes ggml_backend_sched_backend_from_buffer route the
++    // repack-resident routed experts to ork (highest-prio backend that supports_buft+supports_op), so the
++    // big+little dispatcher actually executes WITH the repacked kernel — resolving the host-vs-repack
++    // catch-22 (offload needs host; fast kernel needs the non-host repack buffer). No copy: ork reads the
++    // host bytes in place via delegation. Gated on ORK_MOE_BIGLITTLE so no other routing changes; dense
++    // Q4_K weights in the same buffer still stay on CPU (ork's supports_op declines them: sub-5-bit gate).
++    if (env_enabled("ORK_MOE_BIGLITTLE") && buft == ggml_backend_cpu_repack_buffer_type()) return true;
+     return ggml_backend_buft_is_host(buft); GGML_UNUSED(dev);
+ }
+ 

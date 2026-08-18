@@ -8,6 +8,21 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-08-18 — ★★★★★ NF4 experts on CPU beat native at MoE prefill (1.4×)
+**Commit:** ork-driver `main` `96efa7a` (`include/ork_native_cpu.h` batched `ork_cpu_gemm_i4`/`ork_cpu_gemm_nf4`, probe `examples/test_i4_gemm.c`) + llama.cpp-rockchip `diverged-history` `4cf8661d0` (`ggml-ork.cpp` `ORK_MOE_CPU` route + `run_cold` batched path + footprint residence; submodule → `96efa7a`).
+
+Prefill is compute-bound on expert *dequant* (weights read ~once/batch ≈ 1 GB/s ≈ 5% of the bus), so a **cheaper unpack** on the CPU beats native ggml Q4_K. Store experts as **NF4-int4 resident** in the orkpack, run them with a batched (M>1) 4×4 NEON GEMM (NF4 unpack = one `vqtbl1q_s8`, no Hadamard), keep attention on the NPU (int8).
+
+**A/B — 35B Qwen3.6-A3B, RK3588, mixed.gguf base, `-t4`, r=3, governors=performance, same board:**
+
+| config | pp64 | pp512 |
+|---|---|---|
+| native ggml mixed (experts Q4_K-CPU, attn f16→NPU) | 24.2 | 27.2 |
+| **NF4 route** (experts NF4-CPU + attn int8-NPU) | **31.2** | **36.2–38.5** |
+| speedup | **1.29×** | **1.33–1.42×** |
+
+Kernel bit-exact vs the M=1 gemv (I4 2.3× / NF4 1.85×, NF4 faster absolute). Correctness validated (`ork_bench`: "What color is the sky?" → "Blue"); `make test` ALL PASS; **decode unchanged** (native path, 4.4 t/s pre/post — the route is a prefill-only lever). **Recipe:** build the orkpack from an **f16 gguf** with `ORK_ORKPACK_I4_FFN=1 ORK_MOE_CPU=1` (experts int4/NF4, attn/dense int8), no `ORK_QUANT`. A first attempt with `ORK_QUANT=4` forced *dense* int4-on-NPU → `bcreate` IOVA wall → a contaminated 6.17 "not a win" (a scrutinize-negatives miss). Full writeup: **[Exp-2026-08-18-NF4-CPU-Prefill](Exp-2026-08-18-NF4-CPU-Prefill)**. Sibling experiments stashed this saga (patches in `attachments/`, snapshot branch `wip/moe-saga-2026-08-18`): [big+little CPU dispatcher](Exp-2026-08-17-BigLittle-CPU-Dispatcher) ❌ parity/HW-defeated · [int4 expert-parallel coalesce](Exp-2026-08-18-Int4-Expert-Coalesce) ⚖️ 1.6× on matmuls, unwired · [GPTQ int4](Exp-2026-08-18-GPTQ-Int4) 🧪 unvalidated (task #56) · [int4 MoE A/B knobs](Exp-2026-08-18-Int4-MoE-AB-Knobs) (mpad/m1npu flat, removed).
+
 ### 2026-08-05 — ★★★★★ fp16 3-core colsplit: the intermittent drop is a cross-buffer FETCH WILD — PREVENTED by a single contiguous weight buffer (CONTIG), not recovered
 **Commit:** ork-driver `feat/ork-async-stream` — `src/npu.c` (`ork_dyn_begin_colsplit` CONTIG default-on `w->Bbc`; `is_valid_dma_addr` +`Bbc`/`Bgap`; adaptive sentinel detect = 1.5× measured slice; `reap_stuck`+`ork_dummy_probe` recovery net; reset-first + short reap-timeout), `examples/test_f16colsplit.c` (`ORK_CAMPAIGN` per-iter bit-exact), diagnostics `ORK_F16_TRACE`. Kernel source cross-ref: `rknpu_job.c` (`rknpu_job_abort`/`timeout_clean`), `rknpu_iommu.c` (`iommu_domain_refcount`).
 
