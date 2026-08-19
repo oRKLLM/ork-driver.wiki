@@ -621,6 +621,21 @@ knobs; ork-driver `f968b56`, fork `diverged-history` `58f52c75f`).
   MR=6144/4096** — unchanged with `ORK_ATTN_TNORM_OFF` + `ORK_ATTN_MAX_CPU` + `ORK_ATTN_SM_SUMCPU`, so it is
   that op, not the surrounding math. Currently only *mitigated*: on-NPU softmax is now opt-in
   (`ORK_ATTN_SM_NPU`). Characterise the valid range and refuse/fix outside it.
+- ⬜ **`ork_gptq_i4` is a DECLARED-BUT-UNIMPLEMENTED public symbol.** `include/ork_npu.h` has shipped the
+  declaration on `main` since the int4 pack-time API went in, but no implementation was ever committed —
+  any caller got a link error, and the gap was invisible because nothing in-tree calls it. Found
+  2026-08-19 by diffing declared-vs-defined `ork_*` symbols across the headers (the only real hit of three
+  candidates; `ork__spine_unit_loop` and `ork_slice_caps` are header-local). **Now stubbed** to
+  `-ENOSYS` in `src/ork_gptq.c` (compiled via `COBJ`, deliberately **not** `CORE`/`ATTEST` — a pure-CPU
+  pack-time quantizer determines no NPU output), with the header doc corrected to say so, so the symbol
+  links and misuse fails loudly instead of silently. The **real** quantizer is written and parked on
+  `origin/wip/moe-saga-2026-08-18` (`src/ork_gptq.c` + `examples/test_gptq.c`, a mechanism check that GPTQ's
+  H-weighted error beats RTN): error-compensated column-sequential int4 rounding, hand-rolled dense
+  Cholesky, no external deps, native-W4A4 output so it composes with the Hadamard rotation (QuaRot).
+  **Blocked on task #56** — a byte/PPL cross-check against AutoGPTQ on a fixed (W,H) golden. Swap the stub
+  for it when that passes; until then nothing should route through `ORK_GPTQ`.
+  *Lesson (worth a lint):* the declared-vs-defined sweep is cheap and caught this in one pass — worth
+  wiring into `make check-registry` so a future dangling public declaration fails the build.
 - ⬜ **`dom_dirty` is int4-only.** Set at the two int4 doorbell drop sites (one gated `mc_dt == DT_I4`), so an
   **int8/fp16** doorbell drop never arms `ork_dom_flush_if_dirty` — a stuck job can still stall the next
   `switch iommu domain` for the full 60 s. Latent only because the per-domain attention pool removed the
@@ -637,7 +652,8 @@ knobs; ork-driver `f968b56`, fork `diverged-history` `58f52c75f`).
   that gave SSM its 2×.)
 - ⬜ Fold the two scratch WIP docs in the fork (`NF4_ROUTE_WIP.md`, `FP16_BMM_DOMAIN_WIP.md`) into wiki pages,
   then delete them (AGENTS: don't commit stale scratch). Also unpublished: experiment-log entries for
-  big+little (PARITY), int4 expert-coalesce (1.6× at the matmul, unwired), GPTQ (unvalidated, task #56), and
+  big+little (PARITY), int4 expert-coalesce (1.6× at the matmul, unwired), GPTQ (unvalidated, task #56 — now
+  stubbed on `main`, see Tier 14 A), and
   the flat `ORK_MOE_MPAD`/`ORK_I4_M1_NPU` A/B knobs — recoverable from ork-driver branch `wip/moe-saga-2026-08-18`.
 
 **C. Owned by the consuming repos — tracked on their roadmaps, not here**
