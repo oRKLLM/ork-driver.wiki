@@ -603,9 +603,74 @@ Follow-on to the M-fold (output-stationary) prefill matmul: the fold is **weight
 - **Incidental finding — `run_chain_i8` HW-chain envelope** (`chain_shape_probe`): chains iff **`K%512==0 && K≤4096`** (board-confirmed exactly); else `rc=-3` → correct fall-back to per-task `run_i8` (the `synth_i8(sched=1)` K-schedule is only valid there). Not a bug.
 - **If pursued:** (1) lean single-`task_number=N` chain submit to measure the floor without the `ork_dyn` host wrapper; (2) WR=1 correctness on a resident matmul tile; (3) cross-task on-chip accumulator retention. Probes: `tools/re/{ws_model,chain_marginal_probe,chain_shape_probe}.c` (+ superseded `ws_xition_probe.c`, `gen_bigconv.py`); ork-driver commits `0924a5d`,`7a7628b`,`c68dcc3`,`767b323`,`babb3be`,`c6a938a`.
 
+## <a name="tier-14"></a>Tier 14 — Punch-list carried into the ork-driver refactor (2026-08-19) ⬜
+
+Items left **open** at the refactor boundary, with the evidence that produced them. Line numbers will have
+moved — grep symbols. Landed-and-pushed context for this batch: the MoE **prefill win is shipped** (auto-profile,
+NF4 experts on CPU + int8 attn on NPU: **pp512 36.9 vs native 23.3 = 1.59×**, PPL 10.77 vs 10.21, zero env
+knobs; ork-driver `f968b56`, fork `diverged-history` `58f52c75f`).
+
+**A. Driver correctness (highest value)**
+- ⬜ **`ork_mm_run_stream_f16{,_chain}` must REFUSE out-of-envelope `M`, not miscompute.** Valid only to
+  `mg_max(K)*64` — 704@K=256, **320@K=512, 128@K=1024**. **Two callers silently miscomputed, months apart:**
+  the `FLASH_ATTN_EXT` handler passed `M = n_tokens` (fixed 2026-08-19 via `ork_f16_mtile` /
+  `ork_attn_chain_mtiled`), and `feat/gdn`'s ST6 hit it at `M=d=128` in July (fixed inside that kernel). A
+  refusal would have turned two investigations into two instant errors. `npu.c` ⇒ board `make test` + refreshed
+  `tests/sbc_attest.txt` in the SAME commit.
+- ⬜ **`ork_npu_exp_i16` has an unmapped row-count envelope.** NRMSE **2e-4 @ MR=8192** but **0.55–0.69 @
+  MR=6144/4096** — unchanged with `ORK_ATTN_TNORM_OFF` + `ORK_ATTN_MAX_CPU` + `ORK_ATTN_SM_SUMCPU`, so it is
+  that op, not the surrounding math. Currently only *mitigated*: on-NPU softmax is now opt-in
+  (`ORK_ATTN_SM_NPU`). Characterise the valid range and refuse/fix outside it.
+- ⬜ **`dom_dirty` is int4-only.** Set at the two int4 doorbell drop sites (one gated `mc_dt == DT_I4`), so an
+  **int8/fp16** doorbell drop never arms `ork_dom_flush_if_dirty` — a stuck job can still stall the next
+  `switch iommu domain` for the full 60 s. Latent only because the per-domain attention pool removed the
+  switching that exposed it.
+
+**B. Discoverability**
+- ⬜ **The GDN verdict is invisible from `main`** — `grep -i gdn OPS_REGISTRY.md AGENTS.md` = **0 hits**; it
+  lives only on branch `feat/gdn` (`GDN_ON_NPU_WIP.md`). A fresh investigation on 2026-08-19 nearly rebuilt
+  `ork_gdn_scan_f32` from scratch before finding it. Add a registry row pointing at the branch. (Recap: the
+  on-NPU GDN scan is coherent and byte-identical end-to-end but **1.9× slower (0.8B Q8) → 4.8× (9B Q4)** than
+  ggml's CPU scan, because the chunked form needs a **CPU forward-substitution UT-transform `(I+A)⁻¹` = 38% of
+  the scan** that ggml's solve-free per-token recurrence never pays; plus small-matmul submit overhead; plus
+  **no scale crossover** — GDN state is a cache-resident 128×128/head, unlike Mamba-2's memory-bound recurrence
+  that gave SSM its 2×.)
+- ⬜ Fold the two scratch WIP docs in the fork (`NF4_ROUTE_WIP.md`, `FP16_BMM_DOMAIN_WIP.md`) into wiki pages,
+  then delete them (AGENTS: don't commit stale scratch). Also unpublished: experiment-log entries for
+  big+little (PARITY), int4 expert-coalesce (1.6× at the matmul, unwired), GPTQ (unvalidated, task #56), and
+  the flat `ORK_MOE_MPAD`/`ORK_I4_M1_NPU` A/B knobs — recoverable from ork-driver branch `wip/moe-saga-2026-08-18`.
+
+**C. Measurement (blocked, in order)**
+- ⬜ **`res=-3` "failed to decode prompt batch" at pp512** on the q8attn base, appearing *after* the
+  per-domain-pool commit (pp512 was clean at 36.38/36.58 before). Regression or a cache-drop artifact?
+  **Blocks the next two items — no clean baseline, no valid A/B.**
+- ⬜ **`ORK_ALLOW_Q4_SRC` speed probe (avoids a requantize).** Relax the `sbits < 5.0` decline in `supports_op`
+  behind an env knob so the Q4_K **`ssm_*` projections** take the ordinary **W8A8-inflate** route onto the
+  ~11.6 %-utilised NPU. They are the **largest CPU-backend item: 1132 ms / 31 %, n=78 ≈ 4 projections × 18 GDN
+  layers** (`ORK_OPPROF`). **Speed only** — Q4_K→int8 is lossy double quant, so PPL from such a run is
+  meaningless. Do **not** use `ORK_MIXED_DISPATCH` for this (it accepts sub-5-bit but runs **native-W4A4**,
+  ~54× the W8A8 path — it would fake a negative). Expect loud "NOT in the loaded .orkpack → live conversion"
+  warnings and a slow load, since `supports_op` also gates pack time.
+- ⬜ If that wins: build `llama-quantize --tensor-type attn=q8_0 --tensor-type shexp=q8_0 --tensor-type ssm=q8_0
+  … Q4_K_M` and re-measure **speed *and* PPL** properly. (Precedent: moving attention f16→q8_0 was the single
+  biggest decode lever found all session — **+25 %**, a *file* property, no code.)
+
+**D. Loose ends**
+- ⬜ `ORK_OPPROF` per-op CPU-backend profiler (env-gated, inert; caller-side hook in ggml's graph loop, splits
+  `MUL_MAT` into dynamic-src0 vs weight buckets) is **uncommitted** in the fork's `ggml/src/ggml-cpu/ggml-cpu.c`.
+  It produced the composition numbers above (pp512 wall 42.0 s: NPU matmul 4.88 s = 11.6 %; `GATED_DELTA_NET`
+  874 ms = 23.9 % of CPU-backend, n=18; `CONCAT` 687 ms; `FLASH_ATTN_EXT` 267 ms). Land as a diagnostic or drop.
+- ⬜ Board disk: `qwen3.6-35b-a3b-o4n1.orkpack` (~16 GB, contaminated/superseded) is deletable; several other
+  18 GB packs + f16/mixed/q4km GGUFs are retained deliberately.
+- ℹ️ **Board-ops:** after repeated 18 GB loads (and after `make test`) weight import can fail with
+  `PRIME_FD_TO_HANDLE: Cannot allocate memory` **with GB free** — page-cache pressure, not a code bug;
+  `sync; echo 3 > /proc/sys/vm/drop_caches`, and a reboot clears the stubborn cases.
+
 ## Progress log
 
 _(entries added as steps complete, newest first; each links to its experiment writeup)_
+
+- 2026-08-19 — **[Tier 14] MoE prefill win shipped (1.59× native, knob-free) + three attention-path defects fixed; GDN offload closed twice over.** Shipped: a routed-MoE model now auto-selects the measured-optimal scheme with **no env knobs** (experts int4/**NF4 on CPU** via a batched 4×4 NEON GEMM, attn/dense int8 on NPU at prefill, all-CPU decode; orkpack path derived from the model): **pp512 36.9 vs native ggml 23.3 = 1.59×**, PPL 10.7718 vs 10.2058 (+5.5 %), decode 6.3–6.6 vs 7.5 — an explicit **trade**, prefill-heavy workloads win. Biggest single decode lever was a **file** property, not code: GGUF attention precision (f16 38.4/5.26 · **q8_0 36.9/6.59** · Q4_K 26.8/7.42 — below 5 bits the NPU declines the source entirely and the prefill path is lost). Driver fixes: `ork_mm_repack_f16` left the fp16 multi-core colsplit's cached contiguous weight (`Bbc`) **stale** behind a never-cleared `*_valid` latch, so every multi-core submit after the first used the *first* weight packed into that slot; new `ork_npu_active_domain()` lets a transient scratch weight be placed in the already-active domain (a shared fp16 attention pool spanning dom0/dom1 forced **two `switch iommu domain` per attention layer** → 3×60 s stalls → pp64 30.3→1.01). `ORK_ATTN` itself: **transposed B fill** in `bmm_fp16` (the 10.83→**67.86** PPL blowup; proven by an emulated transposed-B product matching the NPU to NRMSE 1.9e-4), the `M`-envelope overrun above, and on-NPU softmax made opt-in ⇒ PPL back to **10.7607**; still **off by default** (perf-neutral: 0.96×, NPU matmul is 11.6 % of the wall, marshalling costs ~2.4× the matmul time saved). New differential oracles `tools/re/{fa_diff_probe,bmm_diff_probe}.cpp` (build one node, compute on the ggml CPU backend as oracle vs the ORK backend, diff — ~20 s answers; `bmm_diff_probe` also carries a *mechanism* oracle that recomputes with a deliberately mis-indexed B). `check_registry.sh`'s artifact scan was non-recursive and `.c/.sh`-only, so it could not see **any** `tools/re/` harness — now recursive + `.cpp`-aware. GDN-on-NPU closed on two independent lines (this session's Amdahl/marshalling measurement + `feat/gdn`'s 1.9–4.8×-slower measurement and its structural UT-solve cause); also established that llama.cpp emits GDN as a **single fused `GGML_OP_GATED_DELTA_NET`**, not chunk matmuls, so there was never anything to "claim and chain". ork-driver `f968b56`, fork `58f52c75f`.
 
 - 2026-07-30 — **[Tier 13] Weight-stationary matmul dataflow — modeled + measured → BREAK-EVEN.** Can keeping the weight CBUF-resident + reusing it (`WEIGHT_REUSE`) beat the weight-DMA-bound M-fold? `ws_model.c` (pure math) + three board probes. `WEIGHT_REUSE` is real but vendor-used only for **conv** (weight fits CBUF); an LLM matmul weight is ~76× the 57 KB CBUF, so reuse needs weight-tiling + K-accumulate → ~100× more tiles than the fold. `ORK_TRACE` proved `run_chain_i8` is a single-ioctl `task_number=S` HW chain; `chain_marginal_probe` measured **`per_task = 4.38 µs floor + weight_DMA@10.8 GB/s`** (slope == DRAM BW ⇒ the rest is re-stream, removable by reuse). Feeding 4.4 µs into the model: **WS-chip ×0.98–1.03 (dead heat)**, @4.0 µs ×1.07–1.13; WS-dram loses (×0.78). Break-even, not dead — a plausible modest win at scale **iff** a lean chain submit shaves the floor **and** two unproven HW mechanisms hold (cross-task `WEIGHT_REUSE` for a matmul weight + on-chip int32 accumulator retention). Also confirmed the `run_chain_i8` envelope `K%512==0 && K≤4096` (else `rc=-3` → `run_i8`, a correct guard). ork-driver `c6a938a` (+ `0924a5d`,`7a7628b`,`c68dcc3`,`767b323`,`babb3be`).
 
