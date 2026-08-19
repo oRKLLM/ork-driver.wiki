@@ -640,31 +640,26 @@ knobs; ork-driver `f968b56`, fork `diverged-history` `58f52c75f`).
   big+little (PARITY), int4 expert-coalesce (1.6× at the matmul, unwired), GPTQ (unvalidated, task #56), and
   the flat `ORK_MOE_MPAD`/`ORK_I4_M1_NPU` A/B knobs — recoverable from ork-driver branch `wip/moe-saga-2026-08-18`.
 
-**C. Measurement (blocked, in order)**
-- ⬜ **`res=-3` "failed to decode prompt batch" at pp512** on the q8attn base, appearing *after* the
-  per-domain-pool commit (pp512 was clean at 36.38/36.58 before). Regression or a cache-drop artifact?
-  **Blocks the next two items — no clean baseline, no valid A/B.**
-- ⬜ **`ORK_ALLOW_Q4_SRC` speed probe (avoids a requantize).** Relax the `sbits < 5.0` decline in `supports_op`
-  behind an env knob so the Q4_K **`ssm_*` projections** take the ordinary **W8A8-inflate** route onto the
-  ~11.6 %-utilised NPU. They are the **largest CPU-backend item: 1132 ms / 31 %, n=78 ≈ 4 projections × 18 GDN
-  layers** (`ORK_OPPROF`). **Speed only** — Q4_K→int8 is lossy double quant, so PPL from such a run is
-  meaningless. Do **not** use `ORK_MIXED_DISPATCH` for this (it accepts sub-5-bit but runs **native-W4A4**,
-  ~54× the W8A8 path — it would fake a negative). Expect loud "NOT in the loaded .orkpack → live conversion"
-  warnings and a slow load, since `supports_op` also gates pack time.
-- ⬜ If that wins: build `llama-quantize --tensor-type attn=q8_0 --tensor-type shexp=q8_0 --tensor-type ssm=q8_0
-  … Q4_K_M` and re-measure **speed *and* PPL** properly. (Precedent: moving attention f16→q8_0 was the single
-  biggest decode lever found all session — **+25 %**, a *file* property, no code.)
+**C. Owned by the consuming repos — tracked on their roadmaps, not here**
 
-**D. Loose ends**
-- ⬜ `ORK_OPPROF` per-op CPU-backend profiler (env-gated, inert; caller-side hook in ggml's graph loop, splits
-  `MUL_MAT` into dynamic-src0 vs weight buckets) is **uncommitted** in the fork's `ggml/src/ggml-cpu/ggml-cpu.c`.
-  It produced the composition numbers above (pp512 wall 42.0 s: NPU matmul 4.88 s = 11.6 %; `GATED_DELTA_NET`
-  874 ms = 23.9 % of CPU-backend, n=18; `CONCAT` 687 ms; `FLASH_ATTN_EXT` 267 ms). Land as a diagnostic or drop.
-- ⬜ Board disk: `qwen3.6-35b-a3b-o4n1.orkpack` (~16 GB, contaminated/superseded) is deletable; several other
-  18 GB packs + f16/mixed/q4km GGUFs are retained deliberately.
+The remaining items from this batch are backend/model-prep concerns, not driver internals. They are recorded
+where they belong so this page stays driver-scoped:
+
+- **fork `llama.cpp-rockchip`** → [SBC Performance Optimization Roadmap](https://github.com/oRKLLM/llama.cpp-rockchip/wiki/SBC-Performance-Optimization-Roadmap):
+  the shipped knob-free MoE auto-profile, the `res=-3` pp512 blocker, the `ORK_ALLOW_Q4_SRC` speed probe for the
+  Q4_K `ssm_*` projections (`supports_op` lives in `ggml-ork.cpp`), the `ORK_OPPROF` per-op CPU profiler
+  (`ggml/src/ggml-cpu/ggml-cpu.c`), and folding the fork's two scratch WIP docs.
+- **`oRKLLM`** → [Large-Model Streaming & `.orkpack` Conversion](https://github.com/oRKLLM/oRKLLM/wiki/Large-Model-Streaming-and-orkpack-Conversion):
+  the GGUF **quantize recipe** (`--tensor-type attn=q8_0 --tensor-type shexp=q8_0`, candidate `ssm=q8_0`), the
+  attention-precision ladder, the `sbits < 5.0` rule that makes sub-5-bit tensors NPU-ineligible, and the
+  `.orkpack` path now being **derived from the model** (no `ORK_PERSIST`) with one pack scheme per model type.
+
+**D. Driver loose ends**
 - ℹ️ **Board-ops:** after repeated 18 GB loads (and after `make test`) weight import can fail with
   `PRIME_FD_TO_HANDLE: Cannot allocate memory` **with GB free** — page-cache pressure, not a code bug;
   `sync; echo 3 > /proc/sys/vm/drop_caches`, and a reboot clears the stubborn cases.
+- ⬜ Board disk hygiene: `qwen3.6-35b-a3b-o4n1.orkpack` (~16 GB, contaminated/superseded) is deletable; the
+  other 18 GB packs + f16/mixed/q4km GGUFs are retained deliberately.
 
 ## Progress log
 
