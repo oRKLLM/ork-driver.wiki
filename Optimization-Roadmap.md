@@ -68,6 +68,15 @@ int4 W4A4 is now fully optimized for native multi-row M execution, resolving the
 
 ## <a name="tier-5"></a>Tier 5 — MoE expert offload (MUL_MAT_ID) ⚖️ not yet viable, but closing (now ~7× under CPU, was ~80×)
 
+> ⚠️ **SUPERSEDED (2026-08-19) — the "closing" framing did not resolve the way this section expects.** MoE
+> experts belong on the **CPU**, not the NPU: NF4-quantized experts computed with a batched 4×4 NEON GEMM
+> (weights from the `.orkpack`) now beat native ggml **1.59× at prefill** (36.9 vs 23.3 t/s, Qwen3.6-35B-A3B),
+> with attention/dense int8 on the NPU. Experts-on-NPU is closed by a hard fork, not a gap that narrows:
+> int8-inflated experts are ~35 GB ≫ the 4 GiB IOVA window, while int4-native *fits* but its kernel measures
+> ~54× the W8A8-inflate path. See [Tier 14](#tier-14) and the
+> [fork roadmap §4c](https://github.com/oRKLLM/llama.cpp-rockchip/wiki/SBC-Performance-Optimization-Roadmap).
+
+
 Target: Qwen3-35B-A3B (Q4_K, 128 experts top-8). Built the full path end-to-end — `MUL_MAT_ID` handler
 (`ggml_backend_ork_mul_mat_id_i8`, group-tokens-by-expert), a fixed resident expert pool reused via
 [`ork_mm_repack_i8`](Exp-2026-06-23-MoE-Expert-Offload) (no IOMMU churn), and the repack-buffer exclusion
@@ -148,6 +157,18 @@ to route experts to ork. **It works (offload is correct, 0 fails) but is a NET L
   baseline (22.59). Go/no-go: prefill must beat CPU after chaining + cross-core.
 
 ## <a name="moe-saturation"></a>MoE-on-NPU saturation milestone thread (Branch A — NPU-centric) — M0 ✅ · M1a ✅ · M3-skew ✅
+
+> ⚠️ **SUPERSEDED (2026-08-19) — read M0 and M3-skew with this caveat.** This thread's premise ("keep the
+> experts int4-resident/streamed, run the GEMM on the NPU, free the CPU") was overtaken: the shipped answer is
+> **experts on the CPU** (see [Tier 5 banner](#tier-5)).
+> **M0 is an ISOLATED-PRIMITIVE result and inverts when integrated.** "NPU beats CPU at every expert shape and
+> every M∈{8..128}, 3–10× at M=8, no crossover" is true per-GEMM, but the integrated path measured **5.33 t/s
+> vs 27–28 t/s for CPU experts** — ~4M tiny expert programs each pay the ~18 µs dispatch floor, which no
+> per-GEMM win can recover. (The floor *does* amortize under chaining — `run_chain_i4` 3.40×,
+> `run_i4_experts` 3.40–3.67× — but not enough, and decode-on-NPU additionally needs a per-token-varying
+> resident set.) **M3-skew's "hot-cache VIABLE / ~50 % of decode lookups NPU-resident" is contradicted:** NPU
+> decode loses to CPU decode at any hit-rate (measured 3.86 vs native ~5.7–7.5 t/s).
+
 
 A re-scoped successor to Tier 5. Tier 5 measured the *integrated ggml-ork* `mul_mat_id` path at ~7× under CPU (walled by the **CPU-side Q4_K→int8 repack**, not the NPU). This thread restarts from the matmul-level primitive and the [phase-aware saturation architecture](Heterogeneous-Serving-and-Scheduling): keep the experts int4-resident/streamed, run the GEMM on the NPU, and free the CPU for prefetch/expand/non-matmul ops.
 
