@@ -634,8 +634,15 @@ knobs; ork-driver `f968b56`, fork `diverged-history` `58f52c75f`).
   Cholesky, no external deps, native-W4A4 output so it composes with the Hadamard rotation (QuaRot).
   **Blocked on task #56** — a byte/PPL cross-check against AutoGPTQ on a fixed (W,H) golden. Swap the stub
   for it when that passes; until then nothing should route through `ORK_GPTQ`.
-  *Lesson (worth a lint):* the declared-vs-defined sweep is cheap and caught this in one pass — worth
-  wiring into `make check-registry` so a future dangling public declaration fails the build.
+  ✅ *Lint landed (`807b69a`):* `check_registry.sh` **check 5** now fails the build on any `ork_*`/`orkd_*`
+  prototype in `include/*.h` or `src/*.h` with no implementation in `src/`. Getting to zero false positives
+  needed four discrimination rules, each earned from a real miss: a line is a prototype iff (comment-stripped)
+  it has no `{` **and** ends in `;` (an ends-with-`;` rule alone false-positived 13 one-liner bodies such as
+  `ork_npu_sram_free`); the name comes from before the **first** `(`, not the last (else a one-line body
+  calling another `ork_*` reports the callee — `ork_dma_alloc_sram` → `ork_dma_alloc_flags`); `static` in a
+  header is a header-local *definition* that satisfies includers (`ork__spine_unit_loop`); and typedefs /
+  preprocessor lines are skipped (`ork_slice_caps` is a struct tag, not a function). Verified on both BSD and
+  GNU `sed`/`grep`: clean at 286 declared / 476 defined, and rc=1 when the stub is removed.
 - ⬜ **`dom_dirty` is int4-only.** Set at the two int4 doorbell drop sites (one gated `mc_dt == DT_I4`), so an
   **int8/fp16** doorbell drop never arms `ork_dom_flush_if_dirty` — a stuck job can still stall the next
   `switch iommu domain` for the full 60 s. Latent only because the per-domain attention pool removed the
