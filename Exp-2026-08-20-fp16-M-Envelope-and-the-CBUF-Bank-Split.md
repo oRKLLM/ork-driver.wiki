@@ -168,6 +168,38 @@ a datum already in hand: int8 K=1024 M=256 is bit-exact at its natural `DBNK=8` 
 forced to 11. Same staged A, two different bank counts, both correct. A layout that tracked `DBNK`
 could not do that.
 
+### Can the pool be stretched past 12? NO — measured in both directions
+
+The obvious follow-on: NVDLA's CBUF is **16** banks, `DBNK`/`WBNK` are 4-bit fields, and there is a
+third field `FC_DATA_BANK[10:8]` (always 0 in our templates). So is the usable pool really 12, or are
+we leaving banks on the table? Tested by forcing over-committed splits with `ORK_R1040`:
+
+| forced `v` | DBNK | WBNK | sum | int8 K=1024 | result |
+|---|---|---|---|---|---|
+| `0x2a` | 10 | 2 | 12 | M=320 | **OK, bit-exact** (the natural value) |
+| `0x2b` | 11 | 2 | **13** | M=352 | **22471/22528 elements wrong (99.7%)** |
+| `0x0c` | 12 | **0** | 12 | M=352 | **submit HANGS** (wedges core 0) |
+
+**The pool is 12, and both edges are hard.** `WBNK` cannot go below 1 (hang), and `DBNK+WBNK` cannot
+exceed 12 (garbage). Note the sum-13 case is *worse* than the natural clamp at the same M — 99.7% wrong
+versus 55% — which is the signature of an invalid allocation rather than an insufficient one. So fp16's
+11 data banks is the hard maximum: 12 total, minus the one bank the weight must always hold.
+
+*(Validity of the override is established independently: at K=1536 M=128 the natural `v=0x66` is
+bit-exact while a forced `v=0x1b` breaks every element — same shape, different result, so `ORK_R1040`
+demonstrably takes effect. The `0x2a` row above is NOT proof of that, since 0x2a is what mg=5 programs
+anyway.)*
+
+### Is there reclaimable slack inside a partly-used bank? NO
+
+`DBNK[3:0]` / `WBNK[7:4]` are integer **bank counts** — a bank belongs to data or to weights, and there
+is no field to express a fractional split, so space left over inside the weight's last bank is
+unreachable. At N=64 there is no slack to reclaim anyway: the packing is exact (K=1536 → 9 data banks =
+294912 B for 192×1536 = 294912 B, and 3 weight banks = 98304 B for a 98304 B weight). Slack appears only
+when `ww` is non-integral — e.g. K=512/N=96 needs 1.5 banks, rounds to 2, and strands 16 KB (~5% of the
+achievable M) — and it is not recoverable at this granularity. "Rounding up" is not an option either:
+using more rows than the allocated banks hold is exactly what miscomputes.
+
 ### Residual gap
 
 **K=4096 int8** does not fit the model: `ww=8`, so `floor(12/8 - 1) = 0`, yet M=64 (mg=1, `WBNK=4`)
