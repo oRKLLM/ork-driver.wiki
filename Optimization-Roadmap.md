@@ -632,12 +632,18 @@ NF4 experts on CPU + int8 attn on NPU: **pp512 36.9 vs native 23.3 = 1.59×**, P
 knobs; ork-driver `f968b56`, fork `diverged-history` `58f52c75f`).
 
 **A. Driver correctness (highest value)**
-- ⬜ **`ork_mm_run_stream_f16{,_chain}` must REFUSE out-of-envelope `M`, not miscompute.** Valid only to
-  `mg_max(K)*64` — 704@K=256, **320@K=512, 128@K=1024**. **Two callers silently miscomputed, months apart:**
-  the `FLASH_ATTN_EXT` handler passed `M = n_tokens` (fixed 2026-08-19 via `ork_f16_mtile` /
-  `ork_attn_chain_mtiled`), and `feat/gdn`'s ST6 hit it at `M=d=128` in July (fixed inside that kernel). A
-  refusal would have turned two investigations into two instant errors. `npu.c` ⇒ board `make test` + refreshed
-  `tests/sbc_attest.txt` in the SAME commit.
+- ✅ **`ork_f16_mm_run_stream{,_chain}` out-of-envelope `M` — DONE, and the envelope itself was wrong**
+  (ork-driver `main` `6584e2a`, 2026-08-20; writeup: [[Exp 2026-08-20 fp16 M Envelope and the CBUF Bank
+  Split|Exp-2026-08-20-fp16-M-Envelope-and-the-CBUF-Bank-Split]]). Measuring before guarding showed
+  `0x1040` is a **CBUF bank split** (`DBNK+WBNK==12`, 32 KB banks), so the fp16 rule is
+  `banks × 32 KB / row-bytes`: `sched=0` → `M ≤ 16384/K`, `sched=1` → `M ≤ 180224/K`
+  (**352@K512 / 176@K1024**, vs the inherited 320/128). Found **two live miscomputes**: the stream's
+  doorbell guard was the int8 *byte* budget (2× too loose at 2 B/elem → wrong output at non-pow2 K), and
+  `ork_f16_mm_run` miscomputed at K=128 for any `M ∈ [257,1472]`. Now one `orki_f16_mcap(K,sched)`
+  replaces five drifted copies and drives both TILING and refusal; only inexpressible cases (differing
+  `M` across a batch) refuse. `make test` byte-identical. **int8 needs no change** (measured-correct at
+  `mg_max*64`) — do not unify them; why fp16 attains the fractional bound and int8 does not is OPEN.
+
 - ⬜ **`ork_npu_exp_i16` has an unmapped row-count envelope.** NRMSE **2e-4 @ MR=8192** but **0.55–0.69 @
   MR=6144/4096** — unchanged with `ORK_ATTN_TNORM_OFF` + `ORK_ATTN_MAX_CPU` + `ORK_ATTN_SM_SUMCPU`, so it is
   that op, not the surrounding math. Currently only *mitigated*: on-NPU softmax is now opt-in

@@ -8,6 +8,17 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-08-20 — ★★★★ `0x1040` is a CBUF bank split, not a schedule: fp16 M envelope measured, two silent miscomputes fixed
+**Commit:** ork-driver `main` `6584e2a`. **Probes:** `tools/re/f16_mcap_probe.c`, `tools/re/f16_k128_probe.c`, `tools/re/i8_mcap_probe.c`. **Full writeup:** [[Exp 2026-08-20 fp16 M Envelope and the CBUF Bank Split|Exp-2026-08-20-fp16-M-Envelope-and-the-CBUF-Bank-Split]].
+
+Tier 14 A asked for a refusal on out-of-envelope `M`; measuring the envelope first showed the envelope itself was wrong. **`0x1040` is a CBUF bank split** — `v = (WEIGHT_BANK<<4)|DATA_BANK`, `DBNK+WBNK == 12`, walked one bank data-ward per 64-row group, bank = 32 KB — so the fp16 rule is just `banks × 32 KB / row-bytes`: **`sched=0` → `M ≤ 16384/K`, `sched=1` → `M ≤ 180224/K`**. Measured 704@K256 / **352@K512** / **176@K1024** (vs the inherited 320/128), and 8@K2048 … 256@K64 for sched=0, each with `ceiling+1` confirmed wrong. **Two live miscomputes fixed:** `ork_f16_mm_run_stream`'s guard was the int8 *byte* budget (`M*K>32768`), 2× too loose at 2 B/elem → wrong output at non-pow2 K; and `ork_f16_mm_run` miscomputed at K=128 for any `M ∈ [257,1472]` (`4*R` gave a 1024-row tile against a real 256). Both now tile to one measured `orki_f16_mcap(K,sched)`, which replaced **five drifted copies** of the old formula; only inexpressible cases (differing `M` across a batch) refuse. **K=128 is broken by encoding** — it needs half-bank steps (`slope=(int)7.5=7`), so its envelope is *non-monotonic* (256 ok, 320 bad, 384 ok, …) and only the 256-row prefix is usable. `make test` byte-identical.
+
+**Why it went unnoticed:** `silu_f16_check` had validated fp16 at 320 and 384 — never 352 — so the boundary sat between the probe points. **Two methodology rules came out of it:** never bisect this predicate (non-monotonic), and never derive an fp16 tile from an int8 constant.
+
+**int8 checked and unchanged:** predicted the same win, measured none — int8 is already correct at its truncated `mg_max*64` (704/320/128/64 at K=512/1024/2048/4096). **Open question:** both dtypes carry the same 11-bank bound symbolically, yet fp16 attains the fraction (5.5, 2.75 groups) and int8 floors to whole groups. Not a clamp artifact, not capacity, not a register-programming difference — and with `v` pinned to `0x1b` the int8 failures leave exactly 160 correct rows *scattered*, a layout signature. See the writeup.
+
+**Board-ops:** forcing `v` below the `0x1b` floor (`WEIGHT_BANK=0`) hangs the submit; an external `timeout` then killed it mid-submit and hard-wedged the board (plug cycle recovered it, no SPI damage). Use `ORK_MM_TIMEOUT` so the driver reaps its own job.
+
 ### 2026-08-18 — ★★★★★ NF4 experts on CPU beat native at MoE prefill (1.4×)
 **Commit:** ork-driver `main` `96efa7a` (`include/ork_native_cpu.h` batched `ork_cpu_gemm_i4`/`ork_cpu_gemm_nf4`, probe `examples/test_i4_gemm.c`) + llama.cpp-rockchip `diverged-history` `4cf8661d0` (`ggml-ork.cpp` `ORK_MOE_CPU` route + `run_cold` batched path + footprint residence; submodule → `96efa7a`).
 

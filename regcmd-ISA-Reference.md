@@ -98,6 +98,19 @@ The NPU iterates M in internal tiles of **R rows** within one submit. `R = cbuf_
 - `0x1040` (clean power-of-2 K): `base - slope*(mg-1)`, where `lg=log2(K/256)`,
   `base=0xb1-15*(2^lg-1)`, `slope=15*2^lg`, `mg=max(1, M/64)`, floored at `0x1b`.
   int8 uses the same formula at **effective K = K/2**.
+  ⚠️ **That expression is a LINEAR FIT to a bank split, not a schedule code** (measured 2026-08-20,
+  [[Exp 2026-08-20 fp16 M Envelope and the CBUF Bank Split|Exp-2026-08-20-fp16-M-Envelope-and-the-CBUF-Bank-Split]]).
+  `v = (WEIGHT_BANK<<4)|DATA_BANK` with **`DBNK+WBNK == 12`** at every step — each `mg` step moves one
+  bank from weights to data — and the `0x1b` floor is exactly `DBNK ≤ 11 / WBNK ≥ 1` (forcing `v` below
+  it **hangs the submit**). Bank = 32 KB. Consequences:
+  - **fp16 M ceiling = `banks × 32 KB / (K × 2 B)`**: `sched=0` (template default `0xb1`, 1 data bank)
+    → `M ≤ 16384/K`; `sched=1` (up to 11 data banks) → `M ≤ 180224/K`. Measured 704@K256, **352@K512**,
+    **176@K1024** — the truncated `mg_max*64` under-reports by 10–37%. Use `orki_f16_mcap(K,sched)`.
+  - **int8 does NOT follow this** — it is measured-correct at the truncated `mg_max*64` (704/320/128/64
+    at K=512/1024/2048/4096). Same register, same algebra, different outcome; unexplained. Do not unify.
+  - **K=128 (fp16) is broken**: it needs half-bank steps (`slope=(int)7.5=7`), so the formula emits
+    invalid splits and the envelope is **non-monotonic** (256 ok, 320 bad, 384 ok, …). Cap at 256.
+  - **Never bisect for a ceiling here** — the predicate is not monotonic. Scan upward.
 - **Decode (M=1): `0x1010=0x20`, `0x1040=0xb1`** — one submit for any K **up to ≈10752 elements**
   (raw, dtype-independent; see below). Larger K still needs K-split.
 - The `0x2000` bit in `0x1040` is a **"subsequent M-tile" flag** (used when PC-chaining M-tiles),
