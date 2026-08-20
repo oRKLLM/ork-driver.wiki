@@ -3,7 +3,7 @@
 What each precision datapath implements, and — the part that matters — **which blanks are real**.
 
 Generated from the source tree by `tools/precision_matrix.sh` (`make matrix`); the same table is in
-README.md. Function counts: `i8=167  f16=57  i4=63  i16=18`.
+README.md. Function counts: `i8=179  f16=65  i4=62  i16=22`.
 
 | capability | i8 | f16 | i4 | i16 |
 |---|:--:|:--:|:--:|:--:|
@@ -14,7 +14,7 @@ README.md. Function counts: `i8=167  f16=57  i4=63  i16=18`.
 | load / .orkpack persist | ✅ | — | ✅ | — |
 | zero-copy import / adopt | ✅ | — | ✅ | — |
 | quantise from f32 | ✅ | — | ✅ | — |
-| run — single core | ✅ | ✅† | ✅ | — |
+| run — single core | ✅ | ✅ | ✅ | — |
 | run — multicore | ✅ | ✅† | ✅ | — |
 | run — HW chain | ✅ | — | ✅ | ✅† |
 | run — async stream | ✅ | ✅ | ✅ | — |
@@ -32,14 +32,13 @@ README.md. Function counts: `i8=167  f16=57  i4=63  i16=18`.
 | probes / RE replay | ✅ | ✅ | ✅ | ✅ |
 | regcmd fuzz hooks | ✅ | ✅ | ✅ | — |
 
-† **f16 / run — single core** — ork_mm_run / orki_run in npu.c dispatch fp16 — the dispatcher is dtype-agnostic by design, so there is no token to match (`orki_run`)
 † **f16 / run — multicore** — i8/colsplit.c is the ONLY fp16 multicore path (#45) (`ork_dyn_begin_colsplit`)
 † **f16 / run — NONBLOCK doorbell** — same colsplit path — fp16 wide-K rides the doorbell (`ork_dyn_begin_colsplit`)
 † **i16 / run — HW chain** — the i16 chain rides the general PC-chain core in i8/probe.c rather than a dedicated i16 one (`ork_npu_chain_progs`)
 
 ## Reading the blanks
 
-The 167-vs-18 function gap between int8 and int16 reads like a huge hole. It is mostly not. Sorting the
+The 179-vs-22 function gap between int8 and int16 reads like a huge hole. It is mostly not. Sorting the
 blanks by *why*:
 
 ### By design — the dtype is not that kind of thing (no work to do)

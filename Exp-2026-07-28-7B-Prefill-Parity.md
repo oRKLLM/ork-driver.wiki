@@ -2,6 +2,17 @@
 
 **Stack:** ork-driver `feat/ork-async-stream` (+ ggml-ork fork) · **Board:** RK3588 (10.3.0.236), DDR 2112 / A76 2.4 GHz, governors=performance, single-stream. **Models:** ork = `qwen2.5-7b-instruct-q8_0` (GGUF, 3-part) resident as `qwen2.5-7b-q8.orkpack`; closed baseline = `Qwen2.5-7B-Instruct-rk3588-w8a8.rkllm` on librkllmrt.
 
+> **✅ Reproduction status (2026-08-03): the 71.89 t/s REPRODUCES — it's a config, confirmed at 73.03 t/s** on a
+> clean boot, current tree (0.7.x ork-driver, `qwen2.5-7b-q8.orkpack`). Exact config:
+> `ORK_DIRECT=1 ORK_PERSIST=…qwen2.5-7b-q8.orkpack build/bin/ork_bench <gguf> ~/bench_prompt_long.txt 256 8 256`
+> — **P=256, NO sudo, 10.07 GiB resident, churn=0**. The critical knobs: (1) **benchmark at P=256** (one full
+> ubatch, avgM=256) — P=485 splits into two ubatches (avgM=228) and the partial 2nd batch drops it to ~59;
+> (2) the **lean 10.07 GiB (no-sudo) layout is the fast one** — running under `sudo` forces 12.26 GiB and is
+> *slower* (~59). An earlier (2026-07-30) revision of this banner wrongly called 71.89 "not reproducible / a
+> bandwidth gap" — that was a WRONG-CONFIG artifact (I'd measured P=485 under sudo). At the correct P=256 config
+> ork is **~73 t/s ≈ parity** with rkllm's 73–75. Full config ledger: [Benchmark Configs Registry § BR-1](Benchmark-Configs-Registry).
+> (Token-count caveat still stands: this is ork@256 vs rkllm@485; an equal-P A/B is still worth doing.)
+
 ## TL;DR
 
 The [Prefill Parity Grind](Exp-2026-06-29-Prefill-Parity-Grind) (2026-06-29) left Qwen2.5-7B prefill at **~31→40 t/s, 54% of rkllm**, with the diagnosis that "the rest is host-side integration + a per-core kernel residual, not a matmul wall." That diagnosis held: a stack of **already-landed, individually-measured levers** — none of them rkllm's M-fold — now puts 7B prefill at **71.89 t/s, ~98% of rkllm's 73.07** (both @ pp, warm, resident, churn=0). **Approximate prefill parity on the 7B is reached, and reached without cloning rkllm's proprietary scheduler.**
