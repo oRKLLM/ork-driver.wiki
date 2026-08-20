@@ -37,6 +37,10 @@ and why the driver is shaped this way*.
 - **[Benchmark Standards & Methodology](Benchmark-Standards-and-Methodology)** — the canonical
   procedure every perf number must follow (same model, `llama-bench` warm, governors verified,
   prefill + decode, ≥2 runs, librkllmrt on the same `.rkllm`) and the env knobs for A/B arms.
+- **[Benchmark Configs Registry](Benchmark-Configs-Registry)** — the reproducibility ledger: per-run
+  git commits (both repos), env vars, exact tool + args, model/orkpack artifact, board config, result,
+  and the gotchas that silently change the number (layout non-determinism, one-run-per-boot IOVA, CMA
+  red-herring, mmap-eviction). Includes the 7B bandwidth A/B (ork 21% vs rkllm 44% DRAM load).
 - **[Quantization Paths & Baselines](Quantization-Paths-and-Baselines)** — the w8a8/.rkllm vs GGUF-Q8
   vs int4 ceilings and the "never compare across paths" rule (the 178/12.8 figures are w8a8, NOT GGUF-Q8 ~83/4).
 - **[CPU Big-Core Contention](CPU-Big-Core-Contention)** — why a co-resident *idle* server (e.g. oRKLLM)
@@ -59,3 +63,4 @@ a CPU-fp16 reference to ~0.01. **RK3588 validated**; RK3576 shares the ISA with 
 ork-driver spun out of [oRKLLM](https://github.com/oRKLLM/oRKLLM) (the LLM server that currently
 ships on Rockchip's closed `librkllmrt`). The oRKLLM wiki keeps the `librkllmrt`/Eagle-3
 investigations; the open-driver RE moved here.
+- [Precision Capability Matrix](Precision-Capability-Matrix) — what each dtype datapath implements, and which blanks are hardware limits vs genuinely open work
