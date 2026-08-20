@@ -107,7 +107,9 @@ The NPU iterates M in internal tiles of **R rows** within one submit. `R = cbuf_
     → `M ≤ 16384/K`; `sched=1` (up to 11 data banks) → `M ≤ 180224/K`. Measured 704@K256, **352@K512**,
     **176@K1024** — the truncated `mg_max*64` under-reports by 10–37%. Use `orki_f16_mcap(K,sched)`.
   - **int8 does NOT follow this** — it is measured-correct at the truncated `mg_max*64` (704/320/128/64
-    at K=512/1024/2048/4096). Same register, same algebra, different outcome; unexplained. Do not unify.
+    at K=512/1024/2048/4096). Reason: the split walks data-ward as M grows, so **`WEIGHT_BANK` shrinks**,
+    and **int8 keeps its weight CBUF-resident** (it dies once `WBNK` < the weight's bank count) whereas
+    **fp16 streams its weight**. int8 at N=64: `M_max = 64·floor(12/w − 1)`, `w = K/512`. Do not unify.
   - **K=128 (fp16) is broken**: it needs half-bank steps (`slope=(int)7.5=7`), so the formula emits
     invalid splits and the envelope is **non-monotonic** (256 ok, 320 bad, 384 ok, …). Cap at 256.
   - **Never bisect for a ceiling here** — the predicate is not monotonic. Scan upward.

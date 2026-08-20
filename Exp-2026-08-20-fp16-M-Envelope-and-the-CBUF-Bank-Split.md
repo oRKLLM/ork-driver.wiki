@@ -20,8 +20,11 @@ entrypoint), `tools/re/f16_k128_probe.c` (non-monotonicity + bank columns), `too
 - The `mg_max*64` formula fp16 had inherited from int8 is an artifact of a *linear fit to the bank
   encoding*. Symbolically it reduces to exactly the bank bound — `165/15 = 11` — so the "11" is not an
   empirical constant.
-- **fp16 attains the bound; int8 floors to a whole 64-row group.** Same register, same algebra,
-  measured on both sides at identical `base`/`slope`. **Unexplained — the open question here.**
+- **fp16 attains the bound; int8 stops short — RESOLVED:** the split walks data-ward as `M` grows, so
+  **`WEIGHT_BANK` shrinks**. **int8 keeps its weight CBUF-resident and dies once `WBNK` no longer fits
+  it; fp16 streams its weight and is unaffected.** Closed form for int8 at N=64:
+  `M_max = 64·floor(12/w − 1)`, `w = K/512` — exact at K=512/1024/1536/2048. (One corner survives: see
+  *Residual gap*.)
 - **K=128 is broken by encoding** and its envelope is **non-monotonic**; only the contiguous prefix
   (256) is usable.
 
@@ -113,33 +116,64 @@ bit-exact vs a CPU int32 reference:
 
 int8 is already correct at its truncated `mg_max*64`, reproducing
 [Weight-DMA Amortization](Exp-2026-06-30-Weight-DMA-Amortization) exactly. **Do not move int8 onto the
-fp16 rule.**
+fp16 rule** — and the reason is now known, not a coincidence: see the resolution below.
 
-### THE OPEN QUESTION
+### RESOLVED (2026-08-20, later the same session) — int8 keeps its weight CBUF-RESIDENT; fp16 STREAMS it
 
-Symbolically both dtypes carry the *same* 11-bank bound (`mg_max_real = 11/x`, `x = K/256` fp16 or
-`K/512` int8 — the scale factor is exactly the byte-size compensation). In whole 64-row groups:
+The divergence is not about groups, capacity, or precision arithmetic. It is about **who else is
+using the banks**.
 
-    fp16:  11.0,  5.5,  2.75       <- exact
-    int8:  11.0,  5.0,  2.0,  1.0  <- floored
+`DBNK + WBNK = 12`, and as `M` grows the split walks **data-ward** — so **`WEIGHT_BANK` shrinks**.
+Writing `wd` = data banks per 64-row group and `ww` = banks the weight needs:
 
-**Why does fp16 attain the fractional bound and int8 floor to a whole group?** Established so far:
+    wd = 64*K*elsz / 32768      (int8: K/512 ;  fp16: K/256)
+    ww = K*N*elsz / 32768
+    DBNK(mg) = mg * wd          WBNK(mg) = 12 - DBNK(mg),  floored at 1 (v >= 0x1b)
 
-- Not a clamp artifact: int8 K=1024 M=256 with `v` **forced** to `0x1b` is bit-exact, so a clamped `v`
-  is not inherently fatal.
-- Not capacity: with `v` **pinned** to `0x1b` (DBNK=11), int8 K=1024 still fails at M=336 **and** M=352.
-- Not a register-programming difference: `orki_i8_synth` and `orki_f16_synth` write the **same eight**
-  `mc`-dependent registers. The int8-only ones (`DATA_SIZE_BATCH`, `CBUF_CON1=(K/64)·mc`, …) belong to
-  `orki_i8_synth_mfold`, not the main path.
-- **New clue:** those two pinned failures each leave **exactly 160 correct rows** (= 5 banks) with
-  `firstbad_row=0` — the correct rows are **scattered, not a prefix**. That is a *layout/interleave*
-  signature, not a truncation.
+- **fp16 streams its weight**, so only `DBNK` binds: it runs until `DBNK` saturates at 11 →
+  `M ≤ 11*32768/(K*2) = 180224/K`.
+- **int8 holds its weight resident**, so it *additionally* needs `WBNK ≥ ww`. It dies at the first
+  `mg` where the shrinking weight bank no longer fits the weight.
 
-**Hypothesis (UNPROVEN):** the host-side activation staging layout is a function of `DATA_BANK`, and
-ork's stager assumes a fixed one, so it only agrees with the hardware at certain bank counts. Settling
-it needs a regcmd/memory dump diff. Two candidate leads: `PROC_PRECISION` in `0x4010`
-(`OUT[31:29]/IN[28:26]/PROC[2:0]`, int8=0/fp16=2) is a pipeline-wide mode set by the **template**, not by
-`synth`; and NVDLA notes a precision asymmetry ("int16/fp16 small cube 128 B, int8 64 B").
+At **N=64** the two coincide (`wd == ww == K/512`), which gives the closed form
+`M_max = 64 * floor(12/w - 1)` — and it reproduces every int8 measurement exactly:
+
+| K | w = wd = ww | WBNK(mg) = 12 - mg*w | last mg with WBNK ≥ w | predicted | measured |
+|---|---|---|---|---|---|
+| 512  | 1 | 11,10,…,1 | 11 | 704 | **704** ✓ |
+| 1024 | 2 | 10,8,6,4,2,(1) | 5 | 320 | **320** ✓ |
+| 1536 | 3 | 9,6,3,(1) | 3 | 192 | **192** ✓ |
+| 2048 | 4 | 8,4,(1) | 2 | 128 | **128** ✓ |
+
+**Why the dtypes appeared to agree at one point:** when the weight is exactly **1 bank**, the clamp's
+`WBNK=1` is still sufficient — so int8 K=512 and fp16 K=256 both reach the full 11 data banks (704).
+They diverge everywhere else because only int8 is competing for the banks.
+
+**Evidence fp16 does not compete:** its ceilings 704/352/176 at K=256/512/1024 are *all exactly 11
+data banks*, with weights of 1, 2 and 4 banks respectively. Weight size does not move the fp16 ceiling.
+
+**Evidence int8 does:** at K=1536 (3-bank weight) the natural walk is bit-exact at M=192
+(`WBNK=3`) and **every element is wrong** at M=193, the first `mg` where the clamp drops `WBNK` to 1.
+Forcing `v=0x1b` at K=1536 breaks it even at **M=128**, far inside any capacity bound — the weight has
+nowhere to live.
+
+**Falsifiable prediction (untested):** since `ww` scales with **N**, the int8 ceiling should be
+**N-dependent** — doubling N to 128 halves `ww`'s headroom and should roughly halve the ceiling. The
+fp16 ceiling should not move at all. One N sweep would settle it.
+
+### The hypothesis this replaces (refuted)
+
+The earlier guess — "the host A-staging layout is a function of `DATA_BANK`" — is **wrong**, killed by
+a datum already in hand: int8 K=1024 M=256 is bit-exact at its natural `DBNK=8` **and** with `DBNK`
+forced to 11. Same staged A, two different bank counts, both correct. A layout that tracked `DBNK`
+could not do that.
+
+### Residual gap
+
+**K=4096 int8** does not fit the model: `ww=8`, so `floor(12/8 - 1) = 0`, yet M=64 (mg=1, `WBNK=4`)
+works. With 8 data + 8 weight banks > 12 the weight *cannot* be fully resident there, so int8 must be
+streaming (or K-slicing) it at large K — but it then stops at 64 rather than the `DBNK`-bound 88. The
+"whole group vs fractional group" question survives only in that corner.
 
 ## Board-ops: how this wedged the board
 
