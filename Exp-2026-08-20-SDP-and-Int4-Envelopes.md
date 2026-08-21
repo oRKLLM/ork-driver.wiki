@@ -188,6 +188,52 @@ Practical consequence: **do not port either rounding to the other dtype.** That 
 bound measured on one datapath transfers to another — is the single most common defect this whole
 campaign corrected.
 
+## END-TO-END BENCHMARK OF THE 0x1040 LEVER: no measurable gain (2026-08-21)
+
+The `ORK_I4_DBNK=4` lever (4x the activation banks => 4x rows per weight stream) was measured
+end-to-end. **It works mechanically and delivers nothing at the model level.**
+
+    mamba2-130m-f16, ORK_QUANT=4 ORK_HADAMARD=1, P=256, fresh boot per arm, governors pinned
+    rep 1 (separate boots): default 394.77 -> DBNK=4 397.05 tok/s   (+0.6%)
+    rep 2 (paired, 1 boot): default 390.45 -> DBNK=4 391.03 tok/s   (+0.15%)
+    BCHAIN engaged both arms (48 dispatches); H went 11 -> 43 as designed, bit-exact.
+
+Both deltas are noise. The 4x weight-stream reduction that is worth ~10% at the matmul level does
+NOT survive contact with a real model here — mamba2-130m is SSM-dominated and only issues 48 int4
+matmuls, so BCHAIN weight streaming is nowhere near the bottleneck. **=> Keep the default. Do not
+enable DBNK rebalancing without a model where int4 matmuls actually dominate prefill.**
+
+The proper test would be a dense transformer under W4A4, but qwen2.5-7b does not fit: packed int4
+it needs ~3.5 GB against the ~3.9 GB per-domain 32-bit IOVA ceiling
+(`CREATE FAIL errno=14 size=3584KB dom=5 dom_iova=3503MB ceil=3900MB`). That is the real gate on
+validating any int4 prefill lever.
+
+### Two traps that made this benchmark hard to get right
+
+**1. `ORK_QUANT=4` does NOT engage native int4 — by design.** ggml-ork.cpp's own header:
+*"int4: compact int4 STORAGE + W8A8-inflate compute … int4 weights inflate int4->int8 and run on
+the robust int8 kernel. The win is the .orkpack STORAGE (~3.4x smaller), not the compute. Native
+W4A4 … is OPT-IN via `ORK_MIXED_W4A4` / `ORK_HADAMARD`."* So `ORK_QUANT=4` alone never calls
+`ork_i4_mm_run` (`ORK_I4_DIAG` prints nothing, `[bch]` count 0) and any int4-lever A/B under it
+measures the int8 kernel. **Native W4A4 needs `ORK_QUANT=4 ORK_HADAMARD=1`.**
+
+**2. The fork VENDORS its own ork-driver copy, and it was ~4 months stale.** `ork_bench` builds
+against `llama.cpp/ggml/src/ggml-ork/ork-driver/`, whose git HEAD read v1.0.14 while its files were
+stock ork-driver at 39740e6 (verified by md5 against that commit — no fork-specific patches, the
+"modified" flags are just the stale HEAD). Every end-to-end number is therefore the VENDORED
+driver, not `~/ork-driver`. The tell is cheap: `ORK_BCH_DEBUG=1` printed `H=10` at K=1536 where the
+current rule gives 11. **Before ANY end-to-end claim about a driver change, sync the fork's copy and
+confirm a version-distinguishing value in the trace.** After syncing, `H=11` (default) and `H=43`
+(DBNK=4) confirmed the new driver was live.
+
+### Board-ops addendum
+
+A long probing session degrades the DMA/IOVA allocator until `bcreate` fails for buffers as small as
+**512 KB** with `dom_iova=30-35MB` against a 3900MB ceiling — this broke `make test` and every model
+load. `sync; drop_caches` does NOT clear it; a **reboot does**. Distinguish it from genuine
+exhaustion by the `dom_iova` figure: ~30MB used = degraded allocator, ~3500MB used = the real 4 GiB
+wall. (AGENTS Tier 14 D suggests caches first; caches were not sufficient in any case here.)
+
 ## Cross-references
 
 - Companion: [[Exp 2026-08-20 fp16 M Envelope and the CBUF Bank Split|Exp-2026-08-20-fp16-M-Envelope-and-the-CBUF-Bank-Split]]
