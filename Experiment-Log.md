@@ -8,6 +8,20 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-08-20 — ★★★ int16 SDP ceiling is a measured 8176, not the inferred 8192; and Tier 14 A #2 does not reproduce
+**Commit:** ork-driver `main` `b351c14`. **Probe:** `tools/re/i16_mcap_probe.c`.
+
+Applied the fp16 playbook to the int16 activation path (`orki_i16_act_lut`, shared by
+`ork_i16_npu_{exp,silu,gelu,rsqrt}`). Two results.
+
+**The roadmap item does not reproduce.** Tier 14 A #2 claims "`ork_npu_exp_i16` has an unmapped row-count envelope, NRMSE 0.55–0.69 @ MR=6144/4096". The op is **bit-exact at all 37 probed points** — M=8..8176 at N=64 and N=8..2048 at M=512 — *including M=4096 and M=6144 exactly*. The knobs that item cites to isolate it (`ORK_ATTN_TNORM_OFF`, `ORK_ATTN_MAX_CPU`, `ORK_ATTN_SM_SUMCPU`) **do not exist in ork-driver**; they are fork-side, so the NRMSE was measured through the fork's attention composition, not this op. Re-filed against the fork.
+
+**But a real bug sat underneath it.** The guard accepted `M<=8192` while the hardware stops at **8176**: `M=8184` returns **errno=110 (submit TIMEOUT)** plus a self-healing reset — the guard was admitting a *fault-generating* shape rather than refusing it. 8192 was never measured; it is `RK_DPU_DATA_CUBE_WIDTH`'s 13-bit field (`mask 0x1fff` ⇒ `M-1 <= 8191`) read as a capability — **the same provenance as the fp16 bound fixed the same day**. It is a **row** limit, not a size limit: 8176 is bit-exact at N=64 *and* N=128 (twice the bytes).
+
+The guard is copy-pasted **26×** across the SDP family, so the fix adds one `ORK_SDP_MAXM` constant and applies it to the 8 int16 sites. The f16 perchan/replay and i8 SDP sites are deliberately **left at 8192** — same geometry patcher, likely the same ceiling, but unmeasured, and propagating an unmeasured bound across dtypes is exactly what put an int8 constant on the fp16 datapath. Probing them is the open follow-up.
+
+**Pattern worth naming:** three bounds audited this session, three that were *inferred* rather than measured — fp16's `mg_max*64` (from int8), fp16's sched=0 cap (an int8 element count at 2 B/elem), and int16's 8192 (a register field width). A field width is an upper bound on what you can *encode*, never evidence of what the hardware *completes*.
+
 ### 2026-08-20 — ★★★★ `0x1040` is a CBUF bank split, not a schedule: fp16 M envelope measured, two silent miscomputes fixed
 **Commit:** ork-driver `main` `6584e2a`. **Probes:** `tools/re/f16_mcap_probe.c`, `tools/re/f16_k128_probe.c`, `tools/re/i8_mcap_probe.c`. **Full writeup:** [[Exp 2026-08-20 fp16 M Envelope and the CBUF Bank Split|Exp-2026-08-20-fp16-M-Envelope-and-the-CBUF-Bank-Split]].
 

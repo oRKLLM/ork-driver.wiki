@@ -644,10 +644,25 @@ knobs; ork-driver `f968b56`, fork `diverged-history` `58f52c75f`).
   `M` across a batch) refuse. `make test` byte-identical. **int8 needs no change** (measured-correct at
   `mg_max*64`) — do not unify them; why fp16 attains the fractional bound and int8 does not is OPEN.
 
-- ⬜ **`ork_npu_exp_i16` has an unmapped row-count envelope.** NRMSE **2e-4 @ MR=8192** but **0.55–0.69 @
-  MR=6144/4096** — unchanged with `ORK_ATTN_TNORM_OFF` + `ORK_ATTN_MAX_CPU` + `ORK_ATTN_SM_SUMCPU`, so it is
-  that op, not the surrounding math. Currently only *mitigated*: on-NPU softmax is now opt-in
-  (`ORK_ATTN_SM_NPU`). Characterise the valid range and refuse/fix outside it.
+- ⚖️ **`ork_npu_exp_i16` row-count envelope — RE-SCOPED (2026-08-20, ork-driver `b351c14`).** The claim
+  does **not reproduce against this op**: `ork_i16_npu_exp` is **bit-exact at all 37 probed points**
+  (M=8..8176 at N=64; N=8..2048 at M=512) — *including M=4096 and M=6144 exactly*, the values this item
+  flagged at NRMSE 0.55–0.69. The knobs it cites to isolate the op (`ORK_ATTN_TNORM_OFF`,
+  `ORK_ATTN_MAX_CPU`, `ORK_ATTN_SM_SUMCPU`) **do not exist in ork-driver** — they are fork-side, so that
+  NRMSE was measured through the **fork's attention composition**, not this op. Its "good" 2e-4 figure is
+  LUT error vs a CPU reference, not an op-vs-op comparison. **Re-file against `llama.cpp-rockchip`.**
+  Probe: `tools/re/i16_mcap_probe.c`.
+  ✅ *A real bug WAS underneath it:* the guard admitted `M<=8192` but the measured ceiling is **8176** —
+  `M=8184` returns **errno=110 (submit TIMEOUT)** + a self-healing reset, so the guard was letting a
+  FAULT-GENERATING shape through. 8192 was never measured; it is `RK_DPU_DATA_CUBE_WIDTH`'s 13-bit field
+  (`mask 0x1fff`) read as a capability — the same provenance as the fp16 bound. It is a **row** limit,
+  not a size limit (8176 bit-exact at N=64 *and* N=128). Fixed via one `ORK_SDP_MAXM` constant applied to
+  the 8 int16 sites.
+  ⬜ *Follow-up:* the guard is copy-pasted **26×** across the SDP family; the **f16 perchan/replay and i8
+  SDP sites are still at 8192**, deliberately — they share `orki_set_mul_geom` and are likely subject to
+  the same ceiling, but that is UNMEASURED. Probe them before widening the constant (propagating an
+  unmeasured bound across dtypes is what put an int8 constant on the fp16 datapath).
+
 - ⬜ **`ork_gptq_i4` is a DECLARED-BUT-UNIMPLEMENTED public symbol.** `include/ork_npu.h` has shipped the
   declaration on `main` since the int4 pack-time API went in, but no implementation was ever committed —
   any caller got a link error, and the gap was invisible because nothing in-tree calls it. Found
