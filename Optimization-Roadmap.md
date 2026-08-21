@@ -658,7 +658,7 @@ knobs; ork-driver `f968b56`, fork `diverged-history` `58f52c75f`).
   (`mask 0x1fff`) read as a capability — the same provenance as the fp16 bound. It is a **row** limit,
   not a size limit (8176 bit-exact at N=64 *and* N=128). Fixed via one `ORK_SDP_MAXM` constant applied to
   the 8 int16 sites.
-  ⬜ *Follow-up:* the guard is copy-pasted **26×** across the SDP family; the **f16 perchan/replay and i8
+  ⬜ *Follow-up:* the guard is copy-pasted **21×** across the SDP family; the **f16 perchan/replay and i8
   SDP sites are still at 8192**, deliberately — they share `orki_set_mul_geom` and are likely subject to
   the same ceiling, but that is UNMEASURED. Probe them before widening the constant (propagating an
   unmeasured bound across dtypes is what put an int8 constant on the fp16 datapath).
