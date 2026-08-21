@@ -658,10 +658,14 @@ knobs; ork-driver `f968b56`, fork `diverged-history` `58f52c75f`).
   (`mask 0x1fff`) read as a capability — the same provenance as the fp16 bound. It is a **row** limit,
   not a size limit (8176 bit-exact at N=64 *and* N=128). Fixed via one `ORK_SDP_MAXM` constant applied to
   the 8 int16 sites.
-  ⬜ *Follow-up:* the guard is copy-pasted **21×** across the SDP family; the **f16 perchan/replay and i8
-  SDP sites are still at 8192**, deliberately — they share `orki_set_mul_geom` and are likely subject to
-  the same ceiling, but that is UNMEASURED. Probe them before widening the constant (propagating an
-  unmeasured bound across dtypes is what put an int8 constant on the fp16 datapath).
+  ✅ *Follow-up DONE (`3b1eb96`):* all 21 SDP guards now measured, per dtype — int8 SDP **8176**
+  (exact; 8177 fails) and fp16 SDP **8188** (contiguous max; it frays 8189 BAD / 8190 OK / 8191 BAD).
+  Two constants, since fp16 reaches 12 rows further. Zero `M>8192` remain in `src/`.
+  ✅ *And int4 (`6033334`+`bfefc64`):* `H` was `16384/K` capped at an invented 16 → now `CEIL(16384/K)`
+  capped 64, measured at six K. 2× at K=512, 4× at K=256, +1 row at every non-dividing K.
+  ⬜ *Next in this class:* `Wb=(131072/K)&~63` (int4, one line below the H fix) discards 25% of the
+  N-tile at K=768/1536 and is UNPROBED — same shape, same production K. See
+  [[Exp 2026-08-20 SDP and Int4 Envelopes|Exp-2026-08-20-SDP-and-Int4-Envelopes]] for the ranked list.
 
 - ⬜ **`ork_gptq_i4` is a DECLARED-BUT-UNIMPLEMENTED public symbol.** `include/ork_npu.h` has shipped the
   declaration on `main` since the int4 pack-time API went in, but no implementation was ever committed —

@@ -8,6 +8,26 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-08-20 — ★★★ SDP + int4 envelopes closed: 21 guards, 4 inferred bounds, 2 of them fault-generating
+**Commits:** ork-driver `main` `3b1eb96` (int8+fp16 SDP), `6033334` + `bfefc64` (int4). **Probes:** `tools/re/sdp_mcap_probe.c`, `tools/re/i4_hcap_probe.c`. **Full writeup:** [[Exp 2026-08-20 SDP and Int4 Envelopes|Exp-2026-08-20-SDP-and-Int4-Envelopes]].
+
+Finishes the sweep started on the fp16 matmul path, so **every precision now runs on a measured bound**.
+
+| path | was | measured |
+|---|---|---|
+| int16 act | `M<=8192` | **8176** (8184 TIMES OUT) |
+| int8 SDP | `M<=8192` | **8176** — EXACT, 8177 fails |
+| fp16 SDP | `M<=8192` | **8188** — 12 rows further, so its own constant |
+| int4 `H` | `16384/K`, cap 16 | **`CEIL(16384/K)`**, cap 64 |
+
+**The SDP `8192` was a register FIELD WIDTH** (`RK_DPU_DATA_CUBE_WIDTH` mask `0x1fff`) read as a capability, copy-pasted to 21 sites. A field width bounds what you can ENCODE, never what the hardware COMPLETES — and here the guard was admitting a shape that *faults the NPU* rather than refusing it. **fp16 SDP frays rather than cliffs** (8188 OK, 8189 BAD, **8190 OK**, 8191 BAD), so the usable bound is the CONTIGUOUS max.
+
+**int4 was a throughput bound, not a correctness one** — BCHAIN already tiles M. But `if(H>16)H=16` was invented (2× at K=512, 4× at K=256), and `16384/K` needed to be **CEIL**: plain integer division is right only when K divides 16384, losing a row at K=768 (22 not 21) and K=1536 (11 not 10) — K=768 being a real down-proj shape. Six K bracketed at integer resolution. Checksums-across-processes was the trick: H only changes M-tiling, so a valid H must reproduce a known-good H bit-for-bit, needing no model of int4 packing.
+
+**★ The recurring error is LADDER RESOLUTION.** The int4 sweep first used only powers of two — every K probed happens to divide 16384, so floor and ceil coincided and the data looked conclusive. Same error hid the fp16 352 ceiling behind a 320/384 probe. *A ladder proves nothing between its rungs.*
+
+**★ Derived probe list** (in the writeup): `Wb=(131072/K)&~63` one line below the H fix is the same class and UNPROBED — it discards 25% of the N-tile at K=768/1536; the int4 `H>64` clamp is a boundary this campaign introduced; the fp16 `CBUF>32768` clamp discards 43% of `cbuf_elems`. Also recorded as already-fine so nobody re-probes: fp16 sched=0 floor (bracketed at 4 non-dividing K), fp16 sched=1 (moot — all legal K divide evenly), int8 `mg_max` floor (bracketed at K=1536). **And a live inconsistency: fp16 FLOORS while int4 CEILS on the same nominal 16384 budget, both measured at K=768 — so the "16384" is not the same quantity in both. Do not port either rounding across dtypes.**
+
 ### 2026-08-20 — ★★★ int16 SDP ceiling is a measured 8176, not the inferred 8192; and Tier 14 A #2 does not reproduce
 **Commit:** ork-driver `main` `b351c14`. **Probe:** `tools/re/i16_mcap_probe.c`.
 
