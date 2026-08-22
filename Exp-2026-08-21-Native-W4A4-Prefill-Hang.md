@@ -74,7 +74,7 @@ to produce the single largest valid value.
 
 | K | 1536 | 2048 | 2560 | 3072 | 3584 | 4096 | 5120 | 6144 | 8192 |
 |---|---|---|---|---|---|---|---|---|---|
-| **H max** | 11 | 8 | 7 | **4** | **4** | 4 | **3** | 3 | 2 |
+| **H max** | 11 | 8 | 7 | **4** | 4 | **4** | **4** | 4 | **3** | 3 | 2 |
 | `ceil(16384/K)` | 11 | 8 | 7 | ~~6~~ | ~~5~~ | 4 | ~~4~~ | 3 | 2 |
 
 **Below K=256 the envelope goes FLAT** — 128 for K≤128, 64 for 128<K<256 — with no relation to
@@ -182,7 +182,7 @@ All five are now table entries (measured beats conservative), and all five were 
 stable **as a slice remainder** at `K=8192+rem`, 5/5 each — a distinct check from the standalone
 ceiling, for the reason in the next section.
 
-## OPEN BUG — a K=2560 slice remainder is non-deterministic
+## FIXED (2026-08-22) — a K=2560 slice remainder was non-deterministic
 
 Found while measuring the above; **pre-existing, not fixed.**
 
@@ -202,13 +202,58 @@ What it is not:
 What pins it: forcing `ORK_I4_H=2` makes 10752 and 18944 **6/6 stable on the majority value**. So it
 is H=7 specifically, and only inside the slice int32 K-accumulate.
 
-Two ways to fix, not chosen here:
-1. **Root-cause the slice accumulate** — the right fix; the bug is there, not in the table.
-2. **Lower the K=2560 table entry** — a workaround that pessimises standalone K=2560, which is
-   provably correct at 7.
+### Where it actually was
 
-Note `test_slice_rescue` covers "i4-wideK (2 K-slice-accum)" but no remainder that triggers this,
-which is why it went unnoticed.
+Per-sub-tile partial checksums settled it in one run. The two K=8192 tiles are **bit-identical on
+every run**; only the K=2560 tile varies:
+
+```
+[slice] ki=0 subK=8192 part=582cc6e8606eb32d   <- same every run
+[slice] ki=1 subK=8192 part=318d5ebbce84d215   <- same every run
+[slice] ki=2 subK=2560 part=c477629c… / 746b5811… / 9b91edef…   <- varies
+```
+
+So it is the BCHAIN submit itself, upstream of the int32 accumulate. Each remaining candidate was
+then killed by a measurement rather than an argument:
+
+| candidate | killed by |
+|---|---|
+| accumulate race | only one tile varies, and it varies before the accumulate runs |
+| recover corrupting the int16 accumulator | **0 recovers** on the wrong runs (`ORK_MC_DIAG`) |
+| poll completing before the NPU finished | a **2 ms dwell** after the poll changes nothing |
+| overrun past the `part` buffer | padding it by 256 rows changes nothing |
+
+Inputs are fixed and nothing errors, yet the NPU writes different data **depending on what ran
+before it** — stale-CBUF-residue behaviour that only a marginal H exposes. That is precisely why
+standalone looks clean: there is no preceding submit. The rate falls smoothly with H, which is the
+signature of a marginal geometry rather than a wrong constant:
+
+| H at K=2560 | 7 | 6 | 5 | 4 | 3 | 2 |
+|---|---|---|---|---|---|---|
+| wrong runs | ~50% | 5/8 | 4/8 | **0/8** | 0/8 | 0/8 |
+
+### The fix, and the lesson that generalises
+
+**K=2560: 7 → 4.** Four is the largest fully stable value and is exactly where 2816/3072/3584/4096
+already sit — 2560 was the odd one out. The standalone result is unchanged (`ea4360d5`; H=4 was
+inside the agreeing cluster), so this costs standalone throughput at that one K and buys a correct
+wide-K path.
+
+**Validate every entry TWICE: standalone AND as a slice remainder (`K=8192+rem`).** These are
+different tests and standalone is the weaker one. K=2560 agreed *six ways* standalone at H=7 and was
+still wrong in the slice path. Repetition matters as much as the checksum compare — a single
+agreeing run passes H=7 about half the time. All 25 entries are now confirmed stable as remainders
+(6 runs each), including the seven never previously checked that way (256/512/768/1024/3072/3584/
+6144).
+
+`test_slice_rescue` covers "i4-wideK (2 K-slice-accum)" but no remainder that triggers this, which
+is why it went unnoticed — a regression test with a 2560 remainder would be worth adding.
+
+### Still unexplained
+
+Why a marginal H corrupts *this* K and not others. It is not the activation budget: `H*K` at 2560/7
+is 17920 against the 16384 the formula is built on, but 1280/13 (16640), 1536/11 (16896) and 4608/4
+(18432) are all over too and all stable as remainders.
 
 ## Still open
 
