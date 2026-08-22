@@ -401,7 +401,7 @@ Three consequences, all confirmed by the traces above:
 - it is **not int4-specific**. `ork_dyn_end` is the shared int8/fp16/int4 doorbell drain, so any
   multi-core chain that loses a non-final task silently returns partial output.
 
-### Proposed fix (not applied — shared drain, wants its own change)
+### FIX APPLIED (2026-08-22)
 
 The poll loop already maintains `edone[]` and the count `n`. Use the count rather than the index:
 
@@ -412,16 +412,56 @@ if (ndone >= h->S || orki_ork_term) break;      /* was: last >= h->S - 1 */
 if (ndone < h->S && !h->spin_end) { /* diag + auto-dump */ }
 ```
 
-This turns a silent wrong answer into a detected miss, which then takes the existing recover path.
-`ork_dyn_progress` itself can stay as-is — it is meaningful for the dump ("first op that did not
-land = progress+1"), it is just not a completion test. Highest blast radius in the tree
-(AGENTS names this function specifically), so it needs `make test` byte-identical across all
-precisions plus `mode_probe`, and the `i4-rem2560` case at H=7 should then fail LOUDLY instead of
-returning a wrong checksum.
+In the end the cleaner fix was in `ork_dyn_progress` itself, because **every** caller reads it as a
+frontier, not a maximum — `ork_dyn_dump` names the stuck op `prog+1`, `ork_dyn_remaining` computes
+`P-(p+1)`, the queue halts at `prog+1+HEADROOM`. So it should stop at the first hole:
+
+```c
+for (int i = 0; i < h->S; i++) { if (!ork_dyn_done_i(h, i)) break; hi = i; }   /* was: if (done) hi = i; */
+```
+
+Identical for a single-core chain (tasks retire in order); correct for multi-core, where they do not.
+
+**Result — better than "fail loudly": it repairs the corruption.** With the K=2560 H=7 bug
+deliberately reintroduced, `test_slice_rescue` now **PASSES 3/3** with
+`[MC-RECOVER] ... reset + resubmit` in the log, where before the fix it failed 3/3 non-
+deterministically. The recover machinery was never broken — it was **unreachable**, sitting behind
+the same faulty test. This is also why `MC-RECOVER=0` on corrupt runs misled this investigation
+twice: the missing recover was a *symptom* of the bug, not evidence against it.
+
+Validation (AGENTS shared-drain protocol): `make test` ALL PASSED at default, `ORK_SSM_KEEPWARM=0`
+and `ORK_MIXED_NOTHRASH=1` (env propagation confirmed first — 92 `[ork-trace]` lines); reset count
+**51, identical to the pre-change baseline of 51**; `check-registry` + `check-attest` clean.
+
+The int4 H=4 table entry stays — the two are complementary. The table keeps K=2560 out of the 2 s
+miss window; this makes a miss recoverable instead of silently wrong wherever one happens.
 
 Note the H=4 table fix is still right and still wanted: it keeps K=2560 out of the 2 s window
 entirely. The two are complementary — one avoids the stall, the other stops a stall from silently
 corrupting.
+
+## `mode_probe` hangs at baseline (separate, pre-existing)
+
+AGENTS' mode-transition protocol names `mode_probe` as a required gate, but it could not be used
+for the fix above: **it hangs on this board with or without the change.** Verified by reverting the
+fix first, specifically so a pre-existing fault would not be attributed to it — the baseline run
+stalls partway through the transition matrix (0 failures in what it prints), the wrapping
+`timeout 900` does not reap it, the process ends `<defunct>`, and dmesg shows:
+
+```
+file:card1 fault:rknpu_gem_fault mmap:drm_gem_mmap read_folio:0x0
+rknpu_gem_object_destroy+0x150/0x188
+rknpu_gem_free_object+0x34/0x4c
+```
+
+It also took the board down hard twice during this session (no ping, not just SSH — so a kernel-level
+hang, not the usual NPU wedge that leaves SSH alive), each needing a Rock 5B Plug power cycle and a
+governor re-pin. A `make test` immediately afterwards also died, but a clean run on a freshly booted
+board passed in 40 s, so that was residue from the GEM fault rather than a second cause.
+
+This means the mode-transition protocol currently has a broken instrument. Worth its own
+investigation; until then, changes to the drain have to lean on `make test` across the keep-warm
+knobs plus the reset-count diff.
 
 ## Still open
 
