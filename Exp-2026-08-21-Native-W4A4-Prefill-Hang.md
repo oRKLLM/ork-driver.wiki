@@ -67,10 +67,22 @@ to produce the single largest valid value.
 
 ## Measured envelope (N=1024, M=32)
 
-| K | 256 | 512 | 768 | 1024 | 1536 | 2048 | 2560 | 3072 | 3584 | 4096 | 5120 | 6144 | 8192 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| **H max** | 64 | 32 | 22 | 16 | 11 | 8 | 7 | **4** | **4** | 4 | **3** | 3 | 2 |
-| `ceil(16384/K)` | 64 | 32 | 22 | 16 | 11 | 8 | 7 | ~~6~~ | ~~5~~ | 4 | ~~4~~ | 3 | 2 |
+| K | 32 | 64 | 96 | 128 | 160 | 192 | 224 | 256 | 512 | 768 | 1024 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| **H max** | **128** | **128** | **128** | **128** | **64** | **64** | **64** | 64 | 32 | 22 | 16 |
+| `ceil(16384/K)` | ~~512~~ | ~~256~~ | ~~171~~ | 128 | ~~103~~ | ~~86~~ | ~~74~~ | 64 | 32 | 22 | 16 |
+
+| K | 1536 | 2048 | 2560 | 3072 | 3584 | 4096 | 5120 | 6144 | 8192 |
+|---|---|---|---|---|---|---|---|---|---|
+| **H max** | 11 | 8 | 7 | **4** | **4** | 4 | **3** | 3 | 2 |
+| `ceil(16384/K)` | 11 | 8 | 7 | ~~6~~ | ~~5~~ | 4 | ~~4~~ | 3 | 2 |
+
+**Below K=256 the envelope goes FLAT** — 128 for K≤128, 64 for 128<K<256 — with no relation to
+`16384/K`, which wants 512 at K=32. Boundaries pinned exactly: H=128 ok / 129 bad at K≤128;
+H=64 ok / 65 bad at K=160/192/224. So the naive rule is wrong at **both ends** of the range.
+The 64 clamp that previously covered K<256 was safe but **load-bearing, not decorative**: at K=160
+the `floor(12288/K)` fallback computes 76 where the true ceiling is 64, and only the clamp caught
+it. It also cost 2x throughput at K≤128, now recovered.
 
 **The table IS the rule.** An earlier revision of this page, with only eleven K measured, read the
 deviations as a contiguous band `2048<K<4096` and shipped `H = in_band ? 4 : ceil(16384/K)`.
@@ -90,7 +102,7 @@ needed (K=3072: 4 vs 5.33). That is an empirical safety factor, **not** a guaran
 **M-independent:** K=768 re-measured at M=64 gives the same 22 as at M=32, so the table transfers
 across M. (This also rules out M as the explanation for the 2026-08-20 table's disagreement.)
 
-**No closed form fits all thirteen points.** Candidates tried and killed by a specific point:
+**No closed form fits all twenty points.** Candidates tried and killed by a specific point:
 
 | model | killed by |
 |---|---|
@@ -99,6 +111,7 @@ across M. (This also rules out M as the explanation for the 2026-08-20 table's d
 | `16384/next_pow2(K)` | K=768 (predicts 16, measured 22); K=6144 (predicts 2, measured 3) |
 | band `2048<K<4096 -> 4`, else ceil | K=5120 (ships 4, measured 3 -> silent miscompute) |
 | bank containment `H*K/2 ≤ 8192` | K=1024 H=2 fits the budget but doorbell-misses |
+| `16384/next_pow2(K)` (retried on small K) | fits 96..256 exactly, still dies at 768/1536/2560/5120/6144 |
 
 The envelope is therefore encoded **as measurement**, in the same spirit as `orki_f16_mcap` — see
 [[Exp-2026-08-20-SDP-and-Int4-Envelopes]], where the fp16 envelope was likewise non-monotonic and had
@@ -118,12 +131,32 @@ deviation. Note this bit twice in one day: the eleven-point band rule that repla
 an interpolation across the unmeasured 2560 and 5120, and 5120 broke it. Each time the fix was to
 measure the gap, not to reason about it.
 
+## A SEQUENCE of miscomputing configs wedges the board (probe-methodology hazard)
+
+Measuring the small-K range cost two reboots, and the cause is worth recording because it very
+likely explains the historical "intermittent W4A4 wedge" reports.
+
+Running six consecutive over-ceiling configs (H=160/192/256 at K=32 and K=128) left **core 0 pinned
+at 100% with no process holding it** — an orphaned job in hardware, `GUARD BLOCKED`, recoverable
+only by `sudo reboot`. Every one of those six returned `rc=0` individually. The wedge is cumulative,
+not per-config.
+
+Proof it is the sequence and not the shape: K=224 H=64 M=256 appeared to wedge in that run, but
+re-run **in isolation on a freshly rebooted board it passes cleanly** (`rc=0`, NPU free) — and it is
+in fact exactly the ceiling there.
+
+So a scan MUST stop at the first checksum mismatch rather than marching through the bad region, and
+should re-check `npu_guard` between K. Both scans here were rewritten that way and completed without
+incident; the one that marched wedged twice. This is also why "wedge" reports from full-model runs
+were intermittent: a model that hits several over-ceiling matmuls in a forward accumulates the same
+state, while any single shape probed standalone looks fine.
+
 ## Still open
 
 - **Unmeasured K are a known risk**, and the miscompute mode is silent. Pin any new K with the
   agreeing-cluster method before trusting it — the `floor(12288/K)` fallback is an observed margin,
-  not a bound. Thirteen K are now measured (256..8192, every multiple of 256 that real models use in
-  that range); K>8192 and K<256 are unprobed.
+  not a bound. Twenty K are now measured (32..8192); **K>8192 is the only remaining gap**, and the
+  fallback refuses there anyway (`H<2` routes to the proven per-row doorbell).
 - **Why** the ceiling behaves this way is unexplained. It is not the CBUF data-bank budget (K=1024
   H=2 uses 1 KB of an 8 KB budget and still misses), so the small-H doorbell miss in particular has
   no model.
