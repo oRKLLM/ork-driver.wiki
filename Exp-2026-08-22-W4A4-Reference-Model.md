@@ -28,18 +28,32 @@ W4A4 is **0.59x** int8 on prefill. Decode is identical because this model's deco
 Canonical int8 cross-check the same day, Qwen3-1.7B-Q8_0 warm: **211.2 / 206.4 t/s prefill**,
 11.9 decode — i.e. the int8 path is healthy and unregressed by the session's driver changes.
 
-## Coherence
+## Quality — MEASURED (ork_ppl, written 2026-08-22)
 
-Qualitatively **coherent**, which is the surprise. Same prompt, 40 tokens:
+`ork_ppl` now exists (it was prescribed by AGENTS for months but had never been committed).
+qwen3.5-0.8B, 6 x 512-token windows, 3066 scored tokens, ubatch pinned at 512:
+
+| config | PPL |
+|---|---|
+| int8 (W8A8) | **19.4345** |
+| native W4A4 + Hadamard | **49.1659** |
+
+**2.53x worse than int8.** So Hadamard has NOT made per-channel W4A4 coherent — but it is also
+nowhere near the **~104** on record for per-channel W4A4, so that figure needed re-deriving and now
+has been. Combined with prefill (below), native W4A4 currently loses on **both** axes.
+
+A cautionary note on the earlier eyeball check: 40 generated tokens looked entirely coherent (see
+below) at PPL 49. Greedy continuation of a familiar README is simply not a sensitive quality probe —
+that is the gap `ork_ppl` closes, and the reason AGENTS insists on it.
+
+### The 40-token eyeball check that was NOT sensitive enough
 
 - int8: `…/blob/main/LICENSE) [![GitHub issues](https://img.shields.io/badge/…`
 - W4A4: `…/llama.cpp) > Production-grade KV-cache and weight quantization for llama.cpp, with
   cross-backend kernel support for Apple Silicon, NVIDIA CUDA, AMD`
 
-Both plausibly continue the README. This sits against the earlier record of per-channel W4A4 at
-**PPL ~104 (incoherent)** — worth re-deriving properly. **Not yet a PPL measurement:** AGENTS
-prescribes `ork_ppl` for quality, but that tool does not exist in either tree (see below), so this
-is an eyeball check on 40 tokens, not a number.
+Both plausibly continue the README — at PPL 49.17. Read that as a warning about smoke tests, not as
+evidence of quality.
 
 ## NF4 (LUT) + Hadamard is NOT a combination this hardware supports
 
@@ -59,15 +73,29 @@ needs raw symmetric int4, which is incoherent unrotated — hence Hadamard. Pack
 
 ## Doc drift found
 
-- **`ork_ppl` does not exist** in ork-driver or the fork, though AGENTS §6 prescribes it as *the*
-  perplexity tool ("use `ork_ppl`, NOT `llama-perplexity`"). Quality claims currently have no
-  instrument. Worth writing, especially to settle the W4A4 coherence question above.
+- ~~**`ork_ppl` does not exist**~~ **WRITTEN 2026-08-22** (`tools/re/ork_ppl.cpp`; the fork's
+  CMakeLists already listed it). AGENTS' usage line corrected — it is a cmake target next to
+  `ork_bench`, not `make ork_ppl`.
 - `mode_probe`'s int8 SDP rows scored the `c->task` poisoning as `ok(0,2500)` = "safe" for six weeks;
   see [Exp-2026-08-22 mode_probe Kernel Oops](Exp-2026-08-22-mode_probe-Kernel-Oops).
 
 ## Where W4A4 stands
 
-Runs, persists, reloads, coherent, 0.59x int8 prefill. The gap is not correctness any more — it is
-throughput. Next levers, in order of expected value: measure PPL for real (needs `ork_ppl`); profile
-where the 1.21 s of W4A4 prefill goes versus int8's 0.71 s; and check whether the per-row/rescue
-decomposition is dominating, since native W4A4 has no M-amortization by design.
+Runs, persists, reloads — but **0.59x int8 prefill AND 2.53x int8 PPL**. It loses on both axes, so
+per-channel native W4A4 is still not viable; what changed today is that it is now *measurable*
+instead of hanging the board.
+
+The promising direction is the one the hardware actually supports: **per-group scaling + Hadamard
+(= QuaRot)**. `ork_i4_mm_run_grouped` already takes per-(row,group) `aScale`/`bScale` with an fp32
+drain, and `weights.h` records that the per-(row,group) form "composes with Hadamard = QuaRot".
+Two things block it:
+1. the quantizer is a **stub** — `ork_i4_gptq` returns `-ENOSYS` (task #56, parked pending an
+   AutoGPTQ cross-check), so there is nothing producing good grouped int4 weights;
+2. cost is **K/G submits/core**, the 16x submit penalty on record.
+
+Note also why a per-group *scale* works on the 4-bit MAC while an NF4 *codebook* cannot: a scale is
+linear, so it factors out of the sum and is applied in the fp32 drain; a codebook is a non-linear
+lookup that must be resolved before the multiply, and once resolved the value is no longer 4-bit.
+The SDP LUT sits downstream of the MAC, so it cannot help — and a dummy pass-through matmul to reach
+it earlier does not either (the output is int8 in activation layout, needing a host repack, and is
+no longer 4 bits).
