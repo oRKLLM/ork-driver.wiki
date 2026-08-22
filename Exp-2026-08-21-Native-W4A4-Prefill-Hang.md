@@ -67,31 +67,40 @@ to produce the single largest valid value.
 
 ## Measured envelope (N=1024, M=32)
 
-| K | 256 | 512 | 768 | 1024 | 1536 | 2048 | 3072 | 3584 | 4096 | 6144 | 8192 |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| **H max** | 64 | 32 | 22 | 16 | 11 | 8 | **4** | **4** | 4 | 3 | 2 |
-| `ceil(16384/K)` | 64 | 32 | 22 | 16 | 11 | 8 | ~~6~~ | ~~5~~ | 4 | 3 | 2 |
+| K | 256 | 512 | 768 | 1024 | 1536 | 2048 | 2560 | 3072 | 3584 | 4096 | 5120 | 6144 | 8192 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| **H max** | 64 | 32 | 22 | 16 | 11 | 8 | 7 | **4** | **4** | 4 | **3** | 3 | 2 |
+| `ceil(16384/K)` | 64 | 32 | 22 | 16 | 11 | 8 | 7 | ~~6~~ | ~~5~~ | 4 | ~~4~~ | 3 | 2 |
 
-`ceil(16384/K)` is exact at **9 of 11**, overshooting only inside the open band `2048 < K < 4096`,
-where measurement pins H=4 (both 3072 and 3584, consistent with 4096 at the band edge). So:
+**The table IS the rule.** An earlier revision of this page, with only eleven K measured, read the
+deviations as a contiguous band `2048<K<4096` and shipped `H = in_band ? 4 : ceil(16384/K)`.
+Measuring the two gaps that rule was interpolating across killed it within the hour:
 
-```c
-H = (K > 2048 && K < 4096) ? 4 : ceil(16384/K);   /* capped at 64 = where measurement stops */
-```
+- **K=2560 → 7** (H=2..7 all agree, six-way). `ceil` is *right* here; the band rule forced 4 —
+  correct but 43% conservative.
+- **K=5120 → 3** (H=2,3 agree; H=4 differs). `ceil` gives 4, and the band rule shipped 4 →
+  a **silent miscompute**, outside the band entirely.
+
+So the deviations are not a band, and interpolation is unsafe in BOTH directions. The fractional
+part does not decide it either: **K=768 and K=3072 both have frac .33 and round opposite ways**
+(22 vs 4). The shipped implementation is now an exact 13-entry table, with unmeasured K falling back
+to `floor(12288/K)` — 0.75x the naive `16384/K`, 0.75 being the largest margin any measured point
+needed (K=3072: 4 vs 5.33). That is an empirical safety factor, **not** a guarantee.
 
 **M-independent:** K=768 re-measured at M=64 gives the same 22 as at M=32, so the table transfers
 across M. (This also rules out M as the explanation for the 2026-08-20 table's disagreement.)
 
-**No closed form fits all eleven points.** Candidates tried and killed by a specific point:
+**No closed form fits all thirteen points.** Candidates tried and killed by a specific point:
 
 | model | killed by |
 |---|---|
 | `floor(16384/K)` | K=768 (predicts 21, measured 22) |
 | `ceil(16384/K)` | K=3072 (6), K=3584 (5) |
 | `16384/next_pow2(K)` | K=768 (predicts 16, measured 22); K=6144 (predicts 2, measured 3) |
+| band `2048<K<4096 -> 4`, else ceil | K=5120 (ships 4, measured 3 -> silent miscompute) |
 | bank containment `H*K/2 ≤ 8192` | K=1024 H=2 fits the budget but doorbell-misses |
 
-The band is therefore encoded **as measurement**, in the same spirit as `orki_f16_mcap` — see
+The envelope is therefore encoded **as measurement**, in the same spirit as `orki_f16_mcap` — see
 [[Exp-2026-08-20-SDP-and-Int4-Envelopes]], where the fp16 envelope was likewise non-monotonic and had
 to be scanned rather than derived.
 
@@ -103,15 +112,18 @@ would have taken H=4 and worked; CEIL gives 5 and breaks it. K=3072 is *not* a r
 gives 5 there too and 5 also fails; the true value is 4, so that shape was already broken.
 
 The generalisable error: a rule was extended to the whole domain from six samples that happened to
-share a property (all either divide 16384 or sit outside the bad band). The 2026-08-20 lesson was
-"probe between the rungs"; the 2026-08-21 lesson is **"probe between the *samples*"** — the six K
-left a 2048→4096 gap wide enough to hide an entire band.
+share a property. The 2026-08-20 lesson was "probe between the rungs"; the 2026-08-21 lesson is
+**"probe between the *samples*"** — the six K left a 2048→4096 gap wide enough to hide the
+deviation. Note this bit twice in one day: the eleven-point band rule that replaced CEIL was itself
+an interpolation across the unmeasured 2560 and 5120, and 5120 broke it. Each time the fix was to
+measure the gap, not to reason about it.
 
 ## Still open
 
 - **Unmeasured K are a known risk**, and the miscompute mode is silent. Pin any new K with the
-  agreeing-cluster method before trusting it. The band edges are only bracketed by 3072/3584/4096;
-  K=2560 and K=5120 are unmeasured.
+  agreeing-cluster method before trusting it — the `floor(12288/K)` fallback is an observed margin,
+  not a bound. Thirteen K are now measured (256..8192, every multiple of 256 that real models use in
+  that range); K>8192 and K<256 are unprobed.
 - **Why** the ceiling behaves this way is unexplained. It is not the CBUF data-bank budget (K=1024
   H=2 uses 1 KB of an 8 KB budget and still misses), so the small-H doorbell miss in particular has
   no model.
