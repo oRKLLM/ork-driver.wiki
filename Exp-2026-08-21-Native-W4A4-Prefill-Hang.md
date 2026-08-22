@@ -67,15 +67,21 @@ to produce the single largest valid value.
 
 ## Measured envelope (N=1024, M=32)
 
-| K | 32 | 64 | 96 | 128 | 160 | 192 | 224 | 256 | 512 | 768 | 1024 |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| **H max** | **128** | **128** | **128** | **128** | **64** | **64** | **64** | 64 | 32 | 22 | 16 |
-| `ceil(16384/K)` | ~~512~~ | ~~256~~ | ~~171~~ | 128 | ~~103~~ | ~~86~~ | ~~74~~ | 64 | 32 | 22 | 16 |
+| K | 32 | 64 | 96 | 128 | 160 | 192 | 224 | 256 | 512 | 768 | 1024 | 1280 | 1536 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| **H max** | 128 | 128 | 128 | 128 | 64 | 64 | 64 | 64 | 32 | 22 | 16 | 13 | 11 |
 
-| K | 1536 | 2048 | 2560 | 3072 | 3584 | 4096 | 5120 | 6144 | 8192 |
-|---|---|---|---|---|---|---|---|---|---|
-| **H max** | 11 | 8 | 7 | **4** | 4 | **4** | **4** | 4 | **3** | 3 | 2 |
-| `ceil(16384/K)` | 11 | 8 | 7 | ~~6~~ | ~~5~~ | 4 | ~~4~~ | 3 | 2 |
+| K | 1792 | 2048 | 2304 | 2560 | 2816 | 3072 | 3584 | 4096 | 4608 | 5120 | 6144 | 8192 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| **H max** | 9 | 8 | 7 | **4** | 4 | 4 | 4 | 4 | 4 | 3 | 3 | 2 |
+
+Twenty-five points, and **no closed form fits them**. `ceil(16384/K)` — what shipped before this
+work — is wrong at eight of them, in both directions: it overshoots at 1792, 2560, 2816, 3072, 3584
+and 5120 (miscompute, hang, or the non-determinism below) and undershoots at 6144. `floor` is wrong
+at 768, 1280, 1536, 4608 and 6144. `16384/next_pow2(K)` fits 96..256 exactly and dies at 768 and
+6144. CBUF bank-containment cannot explain K=1024 H=2, which fits the budget with room to spare and
+still doorbell-misses. An unmeasured K falls back to `floor(12288/K)` — 0.75x the naive value, the
+largest margin any measured point needed — which is an empirical safety factor, not a bound.
 
 **Below K=256 the envelope goes FLAT** — 128 for K≤128, 64 for 128<K<256 — with no relation to
 `16384/K`, which wants 512 at K=32. Boundaries pinned exactly: H=128 ok / 129 bad at K≤128;
