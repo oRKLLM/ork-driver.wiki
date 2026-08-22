@@ -71,6 +71,38 @@ only ever feed W8A8. There is then no 4-bit MAC for a rotation to protect. Conve
 needs raw symmetric int4, which is incoherent unrotated — hence Hadamard. Pack formats differ too:
 `ORKPACK_DT_I4` (4) vs `ORKPACK_DT_I4_NATIVE` (5).
 
+## GPTQ wired (2026-08-22) — and why there is no PPL verdict yet
+
+`ork_i4_gptq` is implemented and validated (H=I reproduces RTN byte-for-byte; structured H gives
+0.60x RTN error), and `ORK_GPTQ` now gates a drop-in code/scale swap in the native-W4A4 pack. The
+path is confirmed live:
+
+```
+[ORK GPTQ] blk.0.ssm_out.weight K=2048 N=1024 M=4 damp=0.01 -> GPTQ codes (91.9 s)
+```
+
+**A PPL comparison was NOT run, because it would be misleading.** Two blockers, both measured:
+
+1. **The calibration Hessian is rank-starved.** `rank(H) <= M`, and `build_orkpack()` runs the
+   convert pass at **M=4** — deliberately, justified in-comment by "the pack is pure-CPU weight
+   tiling (M-independent)", which GPTQ invalidates. Rank-4 against K=1024..3584 means damping
+   swamps the null space and GPTQ **degenerates to RTN**. Comparing that to RTN would show no
+   difference and read as "GPTQ doesn't help" — a wrong conclusion from a broken setup.
+   `ORK_GPTQ_CALIB` (default 512 under ORK_GPTQ) raises it, but **one batch can never exceed rank
+   M**, so K=3584 stays deficient at any batch size the submit path tolerates.
+2. **Cost.** ~92 s per K=2048 weight, scaling as K^3 (~500 s at K=3584) — three O(K^3)
+   factorisations each. A full-model pack is multi-hour before measurement even starts.
+
+### The remaining architectural gap
+
+Real GPTQ accumulates H over **many** calibration batches, then quantizes. ork-driver quantizes
+**on first use**, which structurally cannot express that: by the time the weight is needed, only
+one batch has been seen. Closing it means a two-phase pack — a calibration sweep that accumulates
+H per weight, then a quantize pass — which is a genuine change to the pack path, not a knob.
+
+Until then `ORK_GPTQ` is honest infrastructure: correct, tested, off by default, and documented as
+not-yet-useful rather than quietly shipped as a win.
+
 ## Doc drift found
 
 - ~~**`ork_ppl` does not exist**~~ **WRITTEN 2026-08-22** (`tools/re/ork_ppl.cpp`; the fork's
