@@ -70,7 +70,19 @@ The >4 GiB sliding window keeps weights resident across several 32-bit IOMMU dom
 | `exp_i16` / `silu_i16` (LUT activation) | **multi-core** matmul (N≳64) | **SAFE** (rebuilds per-core `c->mtk`) |
 | `exp_i16` / `silu_i16` (LUT activation) | **single-core** matmul (small N, e.g. N=16) | **WEDGE** `errno=110` |
 
-- **Guard / fix (`src/npu.c` `ork_npu_probe_silu_std_i16`, branch `feat/ssm-npu`):** the LUT op now **saves `c->task`'s `regcfg_amount`/`enable_mask`/`regcmd_addr` on entry and restores them on every exit** — exactly the save/restore the `ewmul`/`add` ops already do. After the fix every transition above is **SAFE with no interposed reset**; `test_ssd_chunk_npu` mode 2 goes from a hard wedge to **PASS** (full-G1 rel-L2 5.8e-3, full-G2 5.9e-3). The minimal safe-sequencing rule for composing heterogeneous per-op NPU sequences is therefore just **"every op must leave the shared `c->task` as it found it"**; a fused single-submit chain is *not* required for correctness (it remains preferable for the submit-floor + LUT-ping-pong reasons above).
+- **The int8 twin was missed for 6 weeks — fixed 2026-08-22.** The save/restore below landed on the **i16**
+  LUT path only (`npu/i16/act.c`). `ork_i8_npu_probe_silu_std` (`npu/i8/probe_sdp.c`, behind every
+  `ork_i8_npu_silu/gelu/rsqrt/exp`) kept poisoning `c->task` and returning. Symptom on the int8 side was a
+  **2500 ms stall** rather than an obvious wedge — `mode_probe` scored it `ok(0,2500)` = "safe", so the
+  matrix never flagged it — but the stall reset-stormed and eventually **Oops'd the kernel** in
+  `rknpu_gem_object_destroy` ([Exp-2026-08-22](Exp-2026-08-22-mode_probe-Kernel-Oops)). Fixed by the same
+  save/restore (whole-struct, since the activation setup memsets the descriptor), on every exit including
+  the LUT-load wedge path. `GELU_I8 -> MM_F16` went **2500 ms -> 0.1 ms**, and the full `mode_probe` sweep
+  went from hanging-and-killing-the-board to **56 pairs in 48 s, 0 WEDGE**.
+  Measured proof it is not a mode-transition problem (fix ladder on the same pair):
+  `none = 2500 ms`, `invalidate = 5106 ms`, `reset = 5107 ms` — a HW `ACT_RESET` makes it WORSE, because
+  the cold re-warm is a 2-pass and each pass stalls. Do not reach for `XSPEC`/`setdt` here.
+- **Guard / fix (`ork_npu_probe_silu_std_i16`, and since 2026-08-22 `ork_i8_npu_probe_silu_std`):** the LUT op **saves `c->task`'s `regcfg_amount`/`enable_mask`/`regcmd_addr` on entry and restores them on every exit** — exactly the save/restore the `ewmul`/`add` ops already do. After the fix every transition above is **SAFE with no interposed reset**; `test_ssd_chunk_npu` mode 2 goes from a hard wedge to **PASS** (full-G1 rel-L2 5.8e-3, full-G2 5.9e-3). The minimal safe-sequencing rule for composing heterogeneous per-op NPU sequences is therefore just **"every op must leave the shared `c->task` as it found it"**; a fused single-submit chain is *not* required for correctness (it remains preferable for the submit-floor + LUT-ping-pong reasons above).
 - **Diagnostic knobs added alongside:** `ORK_MM_TIMEOUT` (matmul-path submit timeout, mirrors `ORK_EW_TIMEOUT`; default 60000 — set low so a wedge-search self-terminates in ~2 s); `ork_npu_mode_invalidate()` / `ork_npu_mode_reset()` (the interposed-fix hooks the probe used to prove `ACT_RESET` does **not** help). See [Exp-2026-07-12](Exp-2026-07-12-NPU-Mode-Transition-Task-Descriptor).
 
 ---

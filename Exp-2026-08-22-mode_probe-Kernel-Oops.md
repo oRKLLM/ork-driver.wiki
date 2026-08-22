@@ -1,6 +1,10 @@
 # Exp-2026-08-22 — `mode_probe` hangs the board: a kernel Oops in the rknpu GEM destroy path
 
-**Outcome: root-caused, and it is a KERNEL DRIVER bug, not an ork-driver correctness bug.**
+**RESOLVED 2026-08-22 — see "The fix" at the bottom. `mode_probe` is usable again (full sweep: 56 pairs,
+48 s, 0 WEDGE).** The kernel Oops is still a genuine `rknpu` driver defect, but ork-driver was *provoking*
+it, and that provocation is now removed.
+
+**Original outcome: root-caused, and it is a KERNEL DRIVER bug, not an ork-driver correctness bug.**
 `mode_probe` triggers an Oops inside `rknpu_gem_object_destroy` → `sg_free_table`, which taints the
 kernel; the box then dies on the next activity. Until this is addressed, **`mode_probe` cannot be
 used as the validation gate that AGENTS' mode-transition protocol calls for.**
@@ -120,3 +124,42 @@ sudo sh -c "echo '=== REPRO: <what> ===' > /dev/kmsg"        # marker to find it
 ```
 
 `dmesg > file` in a loop and `Storage=persistent` journalling both lost the crashed boot.
+
+
+## THE FIX (2026-08-22) — ork-driver stops provoking it
+
+The reset storm that precedes the Oops came from the `SDP -> single-core matmul` stall, and that stall was
+**ork-driver's own bug**: the int8 LUT path (`ork_i8_npu_probe_silu_std`) left the shared `c->task`
+descriptor poisoned at `regcfg_amount=69 / enable_mask=0x18`. The i16 twin had had the save/restore since
+Exp-2026-07-12; the int8 one never got it. See [[NPU-Quirks]].
+
+Measured proof it was never a mode-transition problem — the whole `XSPEC`/`setdt` ladder on `GELU_I8 -> MM_F16`:
+
+| fix | B (MM_F16) |
+|---|---|
+| none | 2500 ms |
+| invalidate | 5106 ms |
+| reset | **5107 ms** |
+
+A full HW `ACT_RESET` makes it *worse* (the cold re-warm is a 2-pass, each pass stalls). That is the
+signature of a poisoned software descriptor, exactly as the quirk says.
+
+After adding the save/restore:
+
+| | before | after |
+|---|---|---|
+| `GELU_I8 -> MM_F16` | 2500 ms | **0.1 ms** |
+| `SILU_I8 -> MM_F16` | 2500 ms | **0.1 ms** |
+| `mode_probe 8` | hung, board dead in ~15 s | **24 s, 15/15 safe** |
+| `mode_probe` (full) | hung indefinitely | **48 s, 56 pairs, 0 WEDGE** |
+
+`make test` passes at default and under both keep-warm knobs, with the reset count unchanged at 51.
+
+**What is still a kernel bug:** freeing a GEM object must not Oops regardless of what the NPU did
+beforehand. We no longer walk into it, but the driver defect is unfixed — so the [[NPU-Quirks]] rule
+(never free a buffer a dropped job still references; complete-the-job or let the watchdog reap it)
+still stands.
+
+**Why it hid so long:** on the int8 side the poisoned descriptor produced a *slow success*, not an error.
+`mode_probe` scored it `ok(0,2500)` and called it "safe", so the transition matrix never flagged it — the
+2500 ms in that cell WAS the bug, in plain sight, for six weeks.
