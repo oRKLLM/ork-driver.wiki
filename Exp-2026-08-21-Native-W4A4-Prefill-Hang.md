@@ -333,6 +333,96 @@ today, and no resubmit fires on these runs in any case. The int8/fp16 branch of 
 seeds sentinel cells rather than clean-filling — a real asymmetry, but it is on the shared int8/fp16
 drain (highest blast radius) with no demonstrated failure behind it, so it wants its own change.
 
+## ROOT CAUSE FOUND (2026-08-22) — `ork_dyn_progress` returns an index, not a count
+
+Profiling the host-side ~2 s settled both open questions at once, and the answer is a latent
+**silent-corruption bug in the shared doorbell drain**, not anything int4-specific.
+
+### Where the 2 s goes
+
+Phase timers inside `orki_i4_run_bchain_db` (K=2560, N=1024, M=32):
+
+| | workers | setup | **`ork_dyn_end`** | total |
+|---|---|---|---|---|
+| H=4 | 233 µs | 5 µs | **818 µs** | 1056 µs |
+| H=7 | 176 µs | 4 µs | **2 000 392 µs** | 2 000 572 µs |
+
+2 000 392 µs is exactly the `i4batch` miss window in `dyn_ctl.c`
+(`miss_to = h->i4batch ? 2000000.0 : 300000.0`). The submit is fine — the **completion poll** is what
+burns 2 s. It only does so on **repeat** submits, which is precisely the "needs a preceding submit"
+property both symptoms have. Seven submits in one process:
+
+| submit | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---|---|---|---|---|---|---|
+| H=7 | 678 µs | **2.00 s** | **2.00 s** | 782 µs | **2.00 s** | **2.00 s** | **2.00 s** |
+| H=4 | 669 | 620 | 748 | 743 | 734 | 735 | 738 µs |
+
+### The 2 s stall is *necessary* for the corruption
+
+K=18944 (slice tiles 8192/8192/2560), per-sub-tile `dyn_end` against the final checksum — every wrong
+run has the 2560 tile in the 2 s window, and no fast run is ever wrong:
+
+| run | 2560 tile | result |
+|---|---|---|
+| 1, 3, 6, 7, 8 | ~800 µs | OK |
+| 2 | 2.12 s | OK |
+| **4, 5** | **2.00 s** | **WRONG** |
+
+### The bug
+
+With `ORK_DYN_TRACE`, both corrupt runs print:
+
+```
+[dyn_end] S=3 mc=1 done=2/3 last=2 elapsed=2000258us INCOMPLETE(timeout/term)
+```
+
+`done=2/3` — one core never landed — yet `last=2`. Because:
+
+```c
+int ork_dyn_progress(ork_dyn_chain *h) { int hi = -1;
+    for (int i = 0; i < h->S; i++) if (ork_dyn_done_i(h, i)) hi = i;
+    return hi; }                       /* HIGHEST landed index, NOT a count */
+```
+
+and the caller treats it as completion:
+
+```c
+last = ork_dyn_progress(h);
+if (last >= h->S - 1 || orki_ork_term) break;   /* "all done" — only tests the LAST task */
+```
+
+So a **hole** at index 0 or 1 is invisible whenever the final task lands: the drain declares success
+and de-tiles a buffer one core short. That is the silent corruption.
+
+Three consequences, all confirmed by the traces above:
+- the **recover loop never fires** (it is in the `else` of that same test) — which is why
+  `MC-RECOVER` read 0 on every corrupt run and sent this investigation down a blind alley twice;
+- the **auto-dump never fires** either — `if (last < h->S - 1 && !h->spin_end)` has the same flaw;
+- it is **not int4-specific**. `ork_dyn_end` is the shared int8/fp16/int4 doorbell drain, so any
+  multi-core chain that loses a non-final task silently returns partial output.
+
+### Proposed fix (not applied — shared drain, wants its own change)
+
+The poll loop already maintains `edone[]` and the count `n`. Use the count rather than the index:
+
+```c
+int ndone = 0; for (int i = 0; i < h->S; i++) ndone += edone[i];
+if (ndone >= h->S || orki_ork_term) break;      /* was: last >= h->S - 1 */
+...
+if (ndone < h->S && !h->spin_end) { /* diag + auto-dump */ }
+```
+
+This turns a silent wrong answer into a detected miss, which then takes the existing recover path.
+`ork_dyn_progress` itself can stay as-is — it is meaningful for the dump ("first op that did not
+land = progress+1"), it is just not a completion test. Highest blast radius in the tree
+(AGENTS names this function specifically), so it needs `make test` byte-identical across all
+precisions plus `mode_probe`, and the `i4-rem2560` case at H=7 should then fail LOUDLY instead of
+returning a wrong checksum.
+
+Note the H=4 table fix is still right and still wanted: it keeps K=2560 out of the 2 s window
+entirely. The two are complementary — one avoids the stall, the other stops a stall from silently
+corrupting.
+
 ## Still open
 
 - **Unmeasured K are a known risk**, and the miscompute mode is silent. Pin any new K with the
