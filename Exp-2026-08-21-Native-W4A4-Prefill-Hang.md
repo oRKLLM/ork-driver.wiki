@@ -315,13 +315,23 @@ Adds ~2 s to `make test` (48 s total).
 
 ### Still unexplained
 
-Why the K=2560 sub-tile in particular is slow enough to trip the kernel timeout at H>4, when other
-remainders with the same or larger geometry are not. It is not the activation budget: `H*K` at 2560/7
-is 17920 against the 16384 the formula is built on, but 1280/13 (16640), 1536/11 (16896) and 4608/4
-(18432) are all over it too and all stable. Whatever makes that submit slow is the remaining question;
-the timeout-plus-non-idempotent-retry path above is now understood and is the part that turns slowness
-into silent corruption. Making the retry idempotent (zero the accumulator before a resubmit) would be
-a broader hardening than the table fix, and is worth considering separately.
+Two separate open questions, and they may not share an answer:
+
+1. **What corrupts the K=2560 sub-tile at H>4.** Everything in the table above is ruled out. It is
+   not the activation budget either: `H*K` at 2560/7 is 17920 against the 16384 the formula is built
+   on, but 1280/13 (16640), 1536/11 (16896) and 4608/4 (18432) are all over it too and all stable as
+   remainders. The remaining suspect is CBUF/warm state carried from the preceding submit — the slice
+   context differs from standalone in exactly that respect — but it is unproven.
+2. **Where the ~2 s per run goes.** The submit reports `done=3/3` in 496 µs and the wall time does not
+   track `ORK_MM_TIMEOUT`, so the stall is host-side — most likely the O(nout) sentinel seed / de-tile
+   in `orki_bch_db_cells`, whose cost depends on the (H, NG, Wb) cell pattern. Worth profiling: it is a
+   ~2000x host-side cliff that a geometry change can walk into silently.
+
+**Not** an open item: making the resubmit idempotent. The int4 branch of `orki_mc_recover_resubmit`
+already full-surface-fills the output with `ORK_DYN_SENT16` before resubmitting, so it is idempotent
+today, and no resubmit fires on these runs in any case. The int8/fp16 branch of the same function only
+seeds sentinel cells rather than clean-filling — a real asymmetry, but it is on the shared int8/fp16
+drain (highest blast radius) with no demonstrated failure behind it, so it wants its own change.
 
 ## Still open
 
