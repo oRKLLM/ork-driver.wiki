@@ -1,0 +1,120 @@
+# Exp-2026-08-21 — "Native W4A4 hangs at prefill" is an H-ceiling overshoot
+
+**Outcome:** fixed. The hang was the BCHAIN `H` (rows-per-weight-stream) tiling parameter exceeding a
+measured, K-dependent ceiling. Above that ceiling the NPU **accepts the submit and never starts it**.
+`orki_i4_hcap` (`src/npu/i4/chain.c`) now encodes the measured envelope. Full native-W4A4 prefill of
+qwen3.5-0.8B completes; `make test` ALL PASSED.
+
+## What the report was, and what it actually was
+
+Native W4A4 prefill had been logged as an intermittent NPU wedge since 2026-08-07
+(`I4_GROUPED_WEDGE_WIP.md`). It is none of those things:
+
+- **not a wedge** — it is a bounded `rc=-1` after ~15 s; the board stays healthy and the render node
+  is released. The `RKNPU: soft reset` burst in dmesg is the driver's OWN recover loop
+  (6 resets by design), not a fault. Same lesson as [[NPU-Quirks]] "gate wedge-detect on errno=110,
+  not on the dmesg string".
+- **not intermittent** — deterministic per `(K,H)`: 5/5 identical outcomes.
+- **not full-model-specific** — reproduces standalone in ~2 minutes with no model loaded.
+- **not the grouped path** — the 2026-08-07 analysis (M-chunk swarm of ~1806 micro-submits, missing
+  recover loop in `ork_dyn_grouped_end`) was about `mul_mat_i4`, which ggml-ork no longer dispatches
+  to. The surviving per-channel `mul_mat_i4_hadamard` fails for an unrelated reason.
+
+## Repro (contained — no model, no wedge risk)
+
+```sh
+make i4_hcap_probe
+sudo tools/util/npu_guard.sh -- env ORK_MM_TIMEOUT=2000 ./i4_hcap_probe 3072 1024 32
+# before the fix: rc=-1 after ~15 s
+```
+
+Signature, identical standalone and in-model:
+
+```
+[mc-recover] doorbell MISS -> ACT_RESET + resubmit | dom=0 S=3 nc=3 esz=2     (x6)
+[dyn_end] S=3 mc=1 done=0/3 last=-1 elapsed=3000103us INCOMPLETE(timeout/term)
+[MC-DIAG] nc=3 submit_rc=[0 0 0 ]
+[NPU-DUMP] ... hw_elapse=0 (0=>no work) | task int_status[0..3]=0x0 0x0 0x0 0x0
+```
+
+All three cores' submits return **0 (accepted)**; no output sentinel lands; `hw_elapse=0` and
+`int_status=0` say the hardware never began the job. In-model the first failing op was
+`blk.0.ffn_down`, **K=3584** — everything before it (K=1024, K=1024, K=2048) succeeded.
+
+## The measurement, and why earlier ones were wrong
+
+`H` only re-tiles `M`, so **every valid H must produce a BIT-IDENTICAL result**. Sweep H upward and
+take the largest value whose checksum still agrees with the cluster below it.
+
+Two earlier gradings both produced wrong tables:
+
+- **Grading on `rc`.** Above the ceiling the hardware picks one of two behaviours, and only one is
+  visible in `rc`:
+
+  | mode | signature | example |
+  |---|---|---|
+  | silent miscompute | `rc=0`, DIFFERENT checksum | K=2048 H≥9; K=1024 H=5..8 |
+  | doorbell miss | `rc=-1` after ~15 s | K=3072 H≥5; K=1024 H≤4 |
+
+  An rc-only scan reported K=2048 H=2..20 all "ok" when in fact H≥9 miscomputes. Checksums at
+  K=2048: H=2/4/6/8 → `a50a77267779908e`; H=9 → `9ae15d56…`, H=10 → `d812ef4b…`, H=12 → `956dfda9…`.
+- **Grading on timing.** Catches the self-heal (a timed-out submit retried ~800× slower) but is blind
+  to the silent miscompute. Necessary, not sufficient.
+
+Note the valid-H set is **sparse and not an interval**: at K=1024, only `{10,12,16}` are correct —
+H≤4 doorbell-miss, H=5..8 miscompute, H≥17 miscompute. H is not a tuning knob; the formula is meant
+to produce the single largest valid value.
+
+## Measured envelope (N=1024, M=32)
+
+| K | 256 | 512 | 768 | 1024 | 1536 | 2048 | 3072 | 3584 | 4096 | 6144 | 8192 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| **H max** | 64 | 32 | 22 | 16 | 11 | 8 | **4** | **4** | 4 | 3 | 2 |
+| `ceil(16384/K)` | 64 | 32 | 22 | 16 | 11 | 8 | ~~6~~ | ~~5~~ | 4 | 3 | 2 |
+
+`ceil(16384/K)` is exact at **9 of 11**, overshooting only inside the open band `2048 < K < 4096`,
+where measurement pins H=4 (both 3072 and 3584, consistent with 4096 at the band edge). So:
+
+```c
+H = (K > 2048 && K < 4096) ? 4 : ceil(16384/K);   /* capped at 64 = where measurement stops */
+```
+
+**M-independent:** K=768 re-measured at M=64 gives the same 22 as at M=32, so the table transfers
+across M. (This also rules out M as the explanation for the 2026-08-20 table's disagreement.)
+
+**No closed form fits all eleven points.** Candidates tried and killed by a specific point:
+
+| model | killed by |
+|---|---|
+| `floor(16384/K)` | K=768 (predicts 21, measured 22) |
+| `ceil(16384/K)` | K=3072 (6), K=3584 (5) |
+| `16384/next_pow2(K)` | K=768 (predicts 16, measured 22); K=6144 (predicts 2, measured 3) |
+| bank containment `H*K/2 ≤ 8192` | K=1024 H=2 fits the budget but doorbell-misses |
+
+The band is therefore encoded **as measurement**, in the same spirit as `orki_f16_mcap` — see
+[[Exp-2026-08-20-SDP-and-Int4-Envelopes]], where the fp16 envelope was likewise non-monotonic and had
+to be scanned rather than derived.
+
+## Partly a self-inflicted regression
+
+`bfefc64` ("H ceiling is CEIL(16384/K), not floor") pinned six K at integer resolution — 256, 512,
+768, 1536, 2048, 4096 — and **3072/3584 were not among them**. Under the previous floor rule K=3584
+would have taken H=4 and worked; CEIL gives 5 and breaks it. K=3072 is *not* a regression: floor
+gives 5 there too and 5 also fails; the true value is 4, so that shape was already broken.
+
+The generalisable error: a rule was extended to the whole domain from six samples that happened to
+share a property (all either divide 16384 or sit outside the bad band). The 2026-08-20 lesson was
+"probe between the rungs"; the 2026-08-21 lesson is **"probe between the *samples*"** — the six K
+left a 2048→4096 gap wide enough to hide an entire band.
+
+## Still open
+
+- **Unmeasured K are a known risk**, and the miscompute mode is silent. Pin any new K with the
+  agreeing-cluster method before trusting it. The band edges are only bracketed by 3072/3584/4096;
+  K=2560 and K=5120 are unmeasured.
+- **Why** the ceiling behaves this way is unexplained. It is not the CBUF data-bank budget (K=1024
+  H=2 uses 1 KB of an 8 KB budget and still misses), so the small-H doorbell miss in particular has
+  no model.
+- **`loaded 0 / packed 0` on the timed W4A4 run** — the i4-native pack is written (102 weights,
+  153.9 MiB) but not read back into `ctx->wcache`, so the timed pass re-packs. Separate, pre-existing
+  gap already flagged in `I4_GROUPED_WEDGE_WIP.md`; native W4A4 prefill remains slow and opt-in.
