@@ -229,40 +229,58 @@ then killed by a measurement rather than an argument:
 | poll completing before the NPU finished | a **2 ms dwell** after the poll changes nothing |
 | overrun past the `part` buffer | padding it by 256 rows changes nothing |
 
-### The mechanism: a kernel timeout whose retry is not idempotent
+### RETRACTED: "a kernel timeout whose retry is not idempotent"
 
-Correlating wall time and `dmesg` per run settles it. Correct runs take ~0.95 s and add **+1** soft
-reset (the normal per-run `ACT_RESET`); the corrupt ones take **5-7 s** and add **+2**:
+An earlier revision of this page claimed the mechanism was a kernel job timeout whose retry
+re-accumulated onto BCHAIN's int16 output. **That was wrong**, and it is worth recording how it went
+wrong because it is the same error this page warns about twice already.
 
-| run | cksum | wall | resets | |
-|---|---|---|---|---|
-| 1-3 | bf41bd | ~0.96 s | +1 | OK |
-| 4 | bf41bd | 5.2 s | +2 | OK |
-| 5 | bbc2ce | 7.2 s | +2 | **WRONG** |
-| 6 | ca29bc | 7.2 s | +2 | **WRONG** |
-| 7-8 | bf41bd | 5.2 s | +2 | OK |
+It came from a single 8-run sample in which the corrupt runs also showed `+2` dmesg soft resets and
+5-7 s wall times. The resets in fact arrived in a *block* (runs 4-8) with the corruption inside it,
+and runs 4, 7 and 8 were `+2` **and correct**. A second sample settles it: corrupt runs at the
+**baseline `+1`** reset, fast, with `submit-fail=0` and `MC-RECOVER=0`. A correlation in one sample,
+promoted to a mechanism.
 
-The extra reset is the **kernel** timing the submit out and retrying it — which is why our own
-`MC-RECOVER` counter stays 0 throughout, and why an extra dwell after our poll changed nothing. The
-retry is **not idempotent** for BCHAIN's int16 **accumulator** output: re-running on top of partially
-written data gives a wrong sum. A slow-but-correct run is one where the retry happened to land
-cleanly. So H>4 does not compute wrongly — it computes *slowly enough to get reset*, and the reset is
-what corrupts.
+Two further checks kill it outright:
+- **No retry is involved.** `orki_mc_recover_resubmit` never fires on the corrupt runs, and the
+  int4 branch of it *already* full-surface-fills the output with `ORK_DYN_SENT16` before resubmitting
+  — so even when it does fire it is already idempotent. (The int8/fp16 branch only seeds sentinel
+  cells; that asymmetry is real but is not this bug.)
+- **The submit is not slow or stuck.** With `ORK_DYN_TRACE`, H=7 standalone reports
+  `[dyn_end] S=3 mc=1 done=3/3 last=2 elapsed=496us all-done`. The ~1.6-2.3 s per run is **host-side**,
+  and it is not our submit timeout either — wall time is flat across `ORK_MM_TIMEOUT` 500/1000/2000/4000.
 
-That also means **H>4 was never a throughput win**, which inverts the trade I assumed when fixing it.
-Standalone K=2560, 20 timed iterations:
+### What is actually established
 
-| H | µs/run |
+**Mechanism: still unknown.** Ruled out, each by a measurement rather than an argument:
+
+| candidate | killed by |
 |---|---|
-| 4 | **998** |
-| 7 | 1 953 895 |
+| accumulate race | only the 2560 tile varies, upstream of the accumulate |
+| our recover loop re-accumulating | `MC-RECOVER=0` on corrupt runs; and it already clean-fills first |
+| kernel timeout + retry | corrupt runs show the baseline `+1` reset, and are fast |
+| the submit stalling | `dyn_end` reports `done=3/3` in 496 µs |
+| our submit timeout | wall flat across `ORK_MM_TIMEOUT` 500..4000 ms |
+| poll completing early | a 2 ms dwell after the poll changes nothing |
+| overrun past `part` | padding it by 256 rows changes nothing |
 
-~1960x slower. The nominal weight-reuse advantage of a bigger H is obliterated by the reset stalls.
-So there is **no portion of H>4 that remains usable** at this K: it is not a correctness/speed
-trade-off but strictly worse on both axes, and it is probabilistic, so no sub-range is "safe enough".
-The earlier standalone measurement missed this only because it timed a *single* run.
+Per-sub-tile checksums put it in the K=2560 BCHAIN call alone. Something about that geometry makes
+the NPU produce different results depending on what ran before it, and the remaining suspect is
+CBUF/warm state — unproven.
 
-The rate falls smoothly with H, the signature of a timing margin rather than a wrong constant:
+**What is solid, and what actually justifies the fix:** H>4 at K=2560 is not a correctness/speed
+trade-off, it is worse on both axes. Standalone, 20 timed iterations, repeated:
+
+| H | µs/run (rep 1) | (rep 2) |
+|---|---|---|
+| 4 | **989** | **1019** |
+| 7 | 2 130 573 | 2 342 202 |
+
+~2000x slower, with the stall on the host side. So there is **no portion of H>4 that remains usable**
+at this K, and lowering it to 4 costs nothing at all — which corrects the "costs standalone
+throughput" framing from when the fix landed.
+
+The rate falls smoothly with H, the signature of a margin rather than a wrong constant:
 
 | H at K=2560 | 7 | 6 | 5 | 4 | 3 | 2 |
 |---|---|---|---|---|---|---|
