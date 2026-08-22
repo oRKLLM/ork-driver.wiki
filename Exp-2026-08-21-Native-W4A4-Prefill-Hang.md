@@ -151,12 +151,70 @@ incident; the one that marched wedged twice. This is also why "wedge" reports fr
 were intermittent: a model that hits several over-ceiling matmuls in a forward accumulates the same
 state, while any single shape probed standalone looks fine.
 
+## K > 8192: there is no regime there (measured 2026-08-22)
+
+`pack.c` K-slices at 8192 (`w->sliced`, built whenever `Sn>1 || K>8192`), so a wide-K int4 shape
+never reaches BCHAIN with K>8192 — it arrives as ≤8192 sub-tiles, each hitting the table separately.
+Verified with `ORK_I4_DIAG`:
+
+| K | sub-tiles | all table K? | result |
+|---|---|---|---|
+| 9216 | {8192, 1024} | yes | rc=0 |
+| 10240 | {8192, 2048} | yes | rc=0 |
+| 12288 | {8192, 4096} | yes | rc=0 |
+| 16384 | {8192, 8192} | yes | rc=0 |
+| 18944 (7B `ffn_down`) | {8192, 8192, 2560} | yes | rc=0 but see below |
+
+So the ≤8192 table is the complete answer. The real residual risk is the **slice remainder**, which
+can be any K and lands on the fallback. Checked against five non-table K — the fallback held at all
+five, and **K=2816 has zero margin** (fallback 4, true ceiling 4; naive `ceil` would have shipped 5
+and failed):
+
+| K | true max | fallback `floor(12288/K)` | naive `ceil` |
+|---|---|---|---|
+| 1280 | 13 | 9 | 12 |
+| 1792 | 9 | 6 | 9 |
+| 2304 | 7 | 5 | 7 |
+| 2816 | 4 | **4** | ~~5~~ |
+| 4608 | 4 | 2 | ~~3~~ |
+
+All five are now table entries (measured beats conservative), and all five were separately confirmed
+stable **as a slice remainder** at `K=8192+rem`, 5/5 each — a distinct check from the standalone
+ceiling, for the reason in the next section.
+
+## OPEN BUG — a K=2560 slice remainder is non-deterministic
+
+Found while measuring the above; **pre-existing, not fixed.**
+
+`K=18944` — the real 7B `ffn_down` — returns a **different result on ~40% of runs**. So do `10752`
+(= 8192+2560) and `27136` (= 3×8192+2560), so it tracks the *remainder*, not the slice count.
+Ten runs at `105438e` and ten at the current table gave the same ~40% rate, so it is not a
+regression from the envelope work. The majority value is the correct one.
+
+What it is not:
+- **not the slice count** — 20480 (3 slices, rem 4096) and 24576 (3 slices, rem 8192) are 8/8 stable;
+- **not a partial-last-group effect** (`H ∤ M`) — K=18944 at M=28, where 7 *does* divide 28, is still
+  unstable, and K=9728 (rem 1536, H=11, which does not divide 32) is 6/6 stable;
+- **not H=7 in general** — K=10496 (rem 2304, also H=7) is 5/5 stable;
+- **not the H value being wrong** — H=7 is the verified standalone ceiling for K=2560 (six-way
+  agreeing cluster), and remainders 1024/1536/2048/4096/5120/8192 are all 8/8 stable.
+
+What pins it: forcing `ORK_I4_H=2` makes 10752 and 18944 **6/6 stable on the majority value**. So it
+is H=7 specifically, and only inside the slice int32 K-accumulate.
+
+Two ways to fix, not chosen here:
+1. **Root-cause the slice accumulate** — the right fix; the bug is there, not in the table.
+2. **Lower the K=2560 table entry** — a workaround that pessimises standalone K=2560, which is
+   provably correct at 7.
+
+Note `test_slice_rescue` covers "i4-wideK (2 K-slice-accum)" but no remainder that triggers this,
+which is why it went unnoticed.
+
 ## Still open
 
 - **Unmeasured K are a known risk**, and the miscompute mode is silent. Pin any new K with the
   agreeing-cluster method before trusting it — the `floor(12288/K)` fallback is an observed margin,
-  not a bound. Twenty K are now measured (32..8192); **K>8192 is the only remaining gap**, and the
-  fallback refuses there anyway (`H<2` routes to the proven per-row doorbell).
+  not a bound. Twenty-five K are measured (32..8192), which is the whole domain (see below).
 - **Why** the ceiling behaves this way is unexplained. It is not the CBUF data-bank budget (K=1024
   H=2 uses 1 KB of an 8 KB budget and still misses), so the small-H doorbell miss in particular has
   no model.
