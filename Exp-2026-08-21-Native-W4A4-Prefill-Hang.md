@@ -229,10 +229,40 @@ then killed by a measurement rather than an argument:
 | poll completing before the NPU finished | a **2 ms dwell** after the poll changes nothing |
 | overrun past the `part` buffer | padding it by 256 rows changes nothing |
 
-Inputs are fixed and nothing errors, yet the NPU writes different data **depending on what ran
-before it** — stale-CBUF-residue behaviour that only a marginal H exposes. That is precisely why
-standalone looks clean: there is no preceding submit. The rate falls smoothly with H, which is the
-signature of a marginal geometry rather than a wrong constant:
+### The mechanism: a kernel timeout whose retry is not idempotent
+
+Correlating wall time and `dmesg` per run settles it. Correct runs take ~0.95 s and add **+1** soft
+reset (the normal per-run `ACT_RESET`); the corrupt ones take **5-7 s** and add **+2**:
+
+| run | cksum | wall | resets | |
+|---|---|---|---|---|
+| 1-3 | bf41bd | ~0.96 s | +1 | OK |
+| 4 | bf41bd | 5.2 s | +2 | OK |
+| 5 | bbc2ce | 7.2 s | +2 | **WRONG** |
+| 6 | ca29bc | 7.2 s | +2 | **WRONG** |
+| 7-8 | bf41bd | 5.2 s | +2 | OK |
+
+The extra reset is the **kernel** timing the submit out and retrying it — which is why our own
+`MC-RECOVER` counter stays 0 throughout, and why an extra dwell after our poll changed nothing. The
+retry is **not idempotent** for BCHAIN's int16 **accumulator** output: re-running on top of partially
+written data gives a wrong sum. A slow-but-correct run is one where the retry happened to land
+cleanly. So H>4 does not compute wrongly — it computes *slowly enough to get reset*, and the reset is
+what corrupts.
+
+That also means **H>4 was never a throughput win**, which inverts the trade I assumed when fixing it.
+Standalone K=2560, 20 timed iterations:
+
+| H | µs/run |
+|---|---|
+| 4 | **998** |
+| 7 | 1 953 895 |
+
+~1960x slower. The nominal weight-reuse advantage of a bigger H is obliterated by the reset stalls.
+So there is **no portion of H>4 that remains usable** at this K: it is not a correctness/speed
+trade-off but strictly worse on both axes, and it is probabilistic, so no sub-range is "safe enough".
+The earlier standalone measurement missed this only because it timed a *single* run.
+
+The rate falls smoothly with H, the signature of a timing margin rather than a wrong constant:
 
 | H at K=2560 | 7 | 6 | 5 | 4 | 3 | 2 |
 |---|---|---|---|---|---|---|
@@ -252,14 +282,28 @@ agreeing run passes H=7 about half the time. All 25 entries are now confirmed st
 (6 runs each), including the seven never previously checked that way (256/512/768/1024/3072/3584/
 6144).
 
-`test_slice_rescue` covers "i4-wideK (2 K-slice-accum)" but no remainder that triggers this, which
-is why it went unnoticed — a regression test with a 2560 remainder would be worth adding.
+### Regression test
+
+`test_slice_rescue` covered "i4-wideK (2 K-slice-accum)" but no remainder that triggers this, which is
+why it went unnoticed. Added case **`i4-rem2560`**: K=18944 (2x8192+2560), N=1024, M=32, run **5 times
+with every run required bit-identical** to the first and equal to the golden.
+
+The repetition is the test. With the bug present a single golden compare passes about half the time,
+so a one-shot case would have been a coin flip; reintroducing H=7 fails the new case 3/3 with
+`run N differs from run 0: … NON-DETERMINISTIC FAIL`. N matters too — N=256 does not reproduce at
+all, N>=512 does — and so does the number of preceding slices (K=10752, one preceding tile, fails only
+~1 in 6). It is also implicitly a perf guard, since a reintroduction stalls for seconds per run.
+Adds ~2 s to `make test` (48 s total).
 
 ### Still unexplained
 
-Why a marginal H corrupts *this* K and not others. It is not the activation budget: `H*K` at 2560/7
+Why the K=2560 sub-tile in particular is slow enough to trip the kernel timeout at H>4, when other
+remainders with the same or larger geometry are not. It is not the activation budget: `H*K` at 2560/7
 is 17920 against the 16384 the formula is built on, but 1280/13 (16640), 1536/11 (16896) and 4608/4
-(18432) are all over too and all stable as remainders.
+(18432) are all over it too and all stable. Whatever makes that submit slow is the remaining question;
+the timeout-plus-non-idempotent-retry path above is now understood and is the part that turns slowness
+into silent corruption. Making the retry idempotent (zero the accumulator before a resubmit) would be
+a broader hardening than the table fix, and is worth considering separately.
 
 ## Still open
 
