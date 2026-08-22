@@ -81,7 +81,9 @@ nothing. The destroy comes from the transition's realloc.
 ## Attribution
 
 **Kernel (`rknpu` DRM driver).** Freeing a GEM object must not oops regardless of what the NPU did
-beforehand; a corrupted sg_table after a reset is a driver lifecycle defect. ork-driver's part is
+beforehand; a corrupted sg_table after a reset is a driver lifecycle defect. It is the **same root
+cause** as the 2026-08-05 quirk (a never-completed job still holding refs to its buffer's pages),
+surfacing in the *destroy* path rather than *sync* — see [[NPU-Quirks]]. ork-driver's part is
 only that it *provokes* it, by destroying GEM buffers immediately after a reset storm.
 
 This also explains a long-standing observation: "wedges" that leave SSH alive are NPU-level, but
@@ -93,9 +95,13 @@ lumped together.
 1. **Do not treat `mode_probe` as a required gate** until this is resolved — it is a board-killer,
    not a validator. Drain/mode changes currently have to lean on `make test` across the keep-warm
    knobs plus the `ORK_DEBUG_RESET` count diff. AGENTS' mode-transition protocol should say so.
-2. **Userspace mitigation worth trying:** quiesce before destroying GEM buffers after a reset —
-   `ork_npu_reap_stuck` already exists for reaping stuck jobs. If a realloc is deferred until the
-   device is idle, the Oops window closes even with the driver bug present.
+2. ~~**Userspace mitigation worth trying:** quiesce before destroying GEM buffers after a reset.~~
+   **TRIED AND DISPROVEN (2026-08-22).** A settle window before `MEM_DESTROY` was measured at 2 ms and
+   at 100 ms — identical Oops both times, same trace, and the 100 ms run took the board down. Reverted
+   rather than shipped. This is a **re-discovery**: [[NPU-Quirks]] already records (2026-08-05) that
+   *"`RKNPU_ACT_RESET` alone does NOT release them ... refs are released only when the job COMPLETES"* —
+   so no delay could ever have worked. The standing rule is complete-the-job (resubmit to landing) or
+   let the ~60 s watchdog reap it. Read NPU-Quirks before attempting a mitigation here.
 3. **Remove the upstream cause:** the reset storm comes from the mm-after-SDP transition burning the
    full timeout. That is the Phase-2 `XSPEC[XP_SDP].setdt` item (AGENTS §Mode-transition layer);
    note the earlier attempt recorded it as "SAFE but INSUFFICIENT", and this Oops is a second,

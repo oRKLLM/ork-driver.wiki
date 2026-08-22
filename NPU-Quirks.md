@@ -149,6 +149,47 @@ The >4 GiB sliding window keeps weights resident across several 32-bit IOMMU dom
   *before* you touch the NPU, and stream it off-box — a hard wedge loses anything still in a local buffer. See
   `COLSPLIT_MULTIPREC_WIP.md` "ROOT CAUSE FOUND via auto-dump (2026-08-05)".
 
+### Second signature of the same rule: GEM **destroy** (not sync) — `sg_free_table` Oops (2026-08-22)
+
+The 2026-08-05 crash surfaced in `rknpu_gem_sync_ioctl`. The identical root cause also lands in the
+**destroy** path, which is worth knowing because the trace looks unrelated:
+
+```
+Unable to handle kernel paging request at virtual address 0000002710000008
+Internal error: Oops [#1] SMP   Comm: mode_probe   pc: virt_to_folio  lr: kfree
+  virt_to_folio <- sg_kfree <- __sg_free_table <- sg_free_table
+  <- rknpu_gem_object_destroy <- rknpu_gem_free_object <- drm_gem_object_free
+  <- drm_gem_handle_delete <- rknpu_gem_destroy_ioctl <- drm_ioctl
+```
+
+Tell-tale: `x20 = 000009c400000007` — **0x9c4 = 2500 = the `ORK_MM_TIMEOUT` that run was started
+with**, packed against a 7. Scalar data where the sgl pointer belongs: the table was freed and its
+memory reused, then walked again at destroy.
+
+Trigger (`mode_probe`, needs a SEQUENCE — neither pair alone does it): `GELU_I8 -> MM_F16` completes
+but burns the full timeout and emits ~14 back-to-back `RKNPU: soft reset`; the **next** transition's
+buffer realloc then issues the GEM destroy into that state.
+
+**A post-reset SETTLE DELAY DOES NOT HELP — measured, don't retry it.** A settle window inserted
+before `MEM_DESTROY` was tried at **2 ms and at 100 ms**: identical Oops both times, same trace, and
+the 100 ms run took the board down. That is exactly what the rule above predicts — the refs are
+released when the job *completes* (or the ~60 s watchdog reaps it), not after any amount of wall
+time. The mitigation was reverted rather than shipped, because a delay that looks protective and
+isn't is worse than nothing.
+
+So the rule stands unchanged and applies to **destroy as well as sync**: complete the job on the
+original buffers, or let the watchdog reap it — never just wait, and never abandon.
+
+Note this raises the value of the `ork_dyn_progress` frontier fix (2026-08-22, `dyn_ctl.c`): before
+it, a hole at a non-final task read as success, so the recover loop *never fired* and the dropped job
+was silently abandoned — precisely the pattern this rule forbids. With recover reachable again, those
+jobs now complete on their original buffers and release their refs.
+
+Aftermath if you hit it: `Oops [#1]` only **taints** the kernel. The box can survive minutes and then
+die on the next activity — once on a purely read-only command — so the death gets mis-blamed on
+whatever ran next. Full write-up + kernel-log capture recipe:
+[Exp-2026-08-22 mode_probe Kernel Oops](Exp-2026-08-22-mode_probe-Kernel-Oops).
+
 ## fp16 3-core colsplit drop = a concurrent CROSS-BUFFER weight-fetch WILD → prevent with CONTIG, do NOT try to recover (2026-08-05)
 
 **This resolves the fp16-colsplit drop above. The fix is PREVENTION, not recovery — and the two failure classes must not be conflated:**
