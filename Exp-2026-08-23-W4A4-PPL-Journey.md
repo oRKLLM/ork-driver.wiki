@@ -279,6 +279,37 @@ faithfully or excluded.
 Useful by-product: **pure-CPU fp32 reference is 11.78** on this text/window — the true ceiling. int8 11.95,
 W4A4 15.90 (offline) / 17.23 (board).
 
+## 5g. DT_I8_ROT finished and measured — and the measurement cannot resolve it
+
+The rotated int8 tier is complete: dtype (v7), width through weight quant / activation quant / MAC
+selection / persist / load, and GPTQ finalize taught to skip 8-bit weights (it had been re-packing them at
+int4, which made the first attempt meaningless). Write correctness confirmed by arithmetic: a 2-layer
+promoted pack is +2,097,152 bytes = exactly 2 x (2 MiB int8 - 1 MiB int4), and the run reports
+`W4A4=98 i4a8=0 W8A8=2`.
+
+Board, same machine, hash-verified packs, 255-token screen:
+
+| | PPL |
+|---|---|
+| pure W4A4 | 17.2268 |
+| 2 layers ROTATED int8 | 17.9471 (+4.2%) |
+
+**Higher precision, worse perplexity — and per 5f that is expected noise, not a result.** Promoting two
+layers perturbs downstream activations, which flips quantisation decisions in the other 98 W4A4 layers.
+The three mixing experiments run so far land at +0.41% (rotated per-group), +2.8% (unrotated int8) and
++4.2% (rotated int8): all "worse", scattered, with **no ordering by precision**. That is a noise band.
+
+Same-config runs are exactly reproducible (v6pure and v7pure both 15.9011), so this is not run-to-run
+variance — it is a genuine chaotic response to ANY perturbation, and 255 tokens cannot resolve an effect
+smaller than it.
+
+**Methodological consequence:** selective per-layer precision cannot be evaluated by single-config
+perplexity at screen sample size. Either use the full text (24x the tokens) or, better, evaluate many
+promotion sets and compare distributions — a single A/B of one promotion set is measuring chaos.
+
+This also retro-explains every confusing mixing result in sections 5b-5e: they were all sampling the same
+noise band, which is why more precision kept coming out "worse" in no consistent order.
+
 ## 6. Open
 
 1. **Why does mixing degrade below both pure tiers?** Not disk, not truncation, not the offline path, not
