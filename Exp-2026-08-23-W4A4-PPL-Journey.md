@@ -201,7 +201,58 @@ a stale binary (mtime), a truncated pack (full disk), and a corrupted pack (unve
 looked like a real result and consumed hours. Inputs are now hashed before use; that check costs one
 command and would have prevented all of them.
 
-## 5e. The residual 8%: isolated to the NPU CHAIN path
+## 5f. RESOLVED — there is no bug: W4A4 is CHAOTICALLY SENSITIVE across machines
+
+Final answer to the board-vs-offline 8.3% (17.2268 vs 15.9011), reached by dumping every stage of one
+matmul on both machines, per ROW.
+
+**The decisive observation was that row 0 is not enough.** Both the dense and the chain matmul are
+bit-identical at row 0 — which is what made them look exonerated. Dumping later rows:
+
+| row | dense (blk.0.attn_qkv) | chain (blk.3.attn_output) |
+|---|---|---|
+| 0 | identical | identical |
+| 1 | **identical** | **DIFFER** |
+| 7, 200 | - | DIFFER |
+
+And at chain row 1 the difference is in the INPUTS, not the arithmetic:
+
+    ai        board 56ce0b32..   VM 921e87c4..
+    as[row]   board 0.0231712889 VM 0.0231734682     <- differ by ~1e-5
+
+**The mechanism, end to end:**
+
+1. ggml's CPU kernels differ slightly between an A76 build and an M5 build (feature-gated vec_dot
+   selection). Measured with ORK_OFF=1, pure fp32, no ork at all: board 11.7845 vs VM 11.7783 — **0.05%**.
+2. blk.0-2 are SSM layers; **blk.3 is the first full-attention block**, which is exactly where the first
+   divergence appears (op #21, blk.3.attn_output). That is where the CPU-side attention difference enters
+   the ork path.
+3. **4-bit quantisation amplifies it.** A 1e-5 shift in a row's `mx` flips values sitting near a
+   quantisation boundary, and with only 16 levels a flipped decision is a large relative change in that
+   element. The activation hash changes wholesale.
+4. It compounds with depth: 0.0086% at op #21 -> 7.0% at op #77 -> 8.3% in final PPL.
+
+Pure CPU shows only 0.05% because there is no quantiser to amplify anything.
+
+**NOTHING IS BROKEN.** Not the NPU MAC, the chain path, the loaders, the offline emulation, or the pack.
+Two correct implementations disagree because the format is chaotically sensitive to its inputs.
+
+### The rule this establishes
+
+- **Cross-machine ABSOLUTE PPL is meaningless for a 4-bit model** — not merely unreliable. Two correct
+  implementations will differ by several percent.
+- **Same-machine A/B is exactly valid**, and is what every quality conclusion in this log rests on.
+- **int8 is far less sensitive** (127 levels, boundary flips rare) — hence the 0.05% pure-CPU agreement.
+- Corollary: a W4A4 perplexity number is only meaningful with its machine, binary and pack stated. Two
+  W4A4 numbers from different hosts cannot be compared even when both are correct.
+
+### Superseded
+
+5c ("board runs RTN weights") — wrong, it was a corrupted pack transfer.
+5e ("isolated to the NPU chain path") — the chain path is where it SURFACES, but the chain arithmetic is
+correct; the inputs differ. Kept below for the elimination table, which is still accurate.
+
+## 5e. The elimination table (how 5f was reached)
 
 Board 17.2268 vs offline 15.9011 on a hash-verified identical pack, model and text. Elimination:
 
