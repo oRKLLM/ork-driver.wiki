@@ -328,7 +328,11 @@ noise band, which is why more precision kept coming out "worse" in no consistent
 4. **`ork_i4_mm_run_grouped` is ~13x off its own achievable dispatch cost**, and ~2.9 ms per int4 submit at
    M=128 is ~17x the documented 167 us floor — a tax on EVERY int4 matmul, unrelated to any of the above.
 
-## 5h. The rotated-i4a8 tier, and the pack-clobber bug that had to be fixed to measure it
+## 5h. RETRACTED — see 5L. The rotated-i4a8 tier, and the pack-clobber bug that had to be fixed to measure it
+
+> **RETRACTED 2026-08-23.** The tier table in this section measured three bugs, not the tiers. The
+> pack-clobber findings and the hash-provenance rule below remain valid; every PPL number in the table
+> does not. Corrected numbers in **5L**.
 
 ### The bug (a data-loss defect, not just a wrong number)
 
@@ -575,3 +579,72 @@ budget a reboot before trusting any measurement that follows.
 The stub gguf (section 5j) took the working set from 40.8 GiB to ~14.6 GiB and is correct and worth keeping —
 but it did **not** fix these runs, because the leak was the actual cause. Recording that explicitly so the
 stub is not remembered as the fix for bug 3.
+
+## 5L. The rotated tiers never loaded — 5h retracted, corrected numbers
+
+### Three stacked bugs, each silent, the first two masking the third
+
+**1. The loader could never match the writer.** `ork_w_dump` writes an int4 weight in the i4-NATIVE TILED
+layout — `sum(pgup(Kp*Nc/2))`, page-padded tiles, **no header, no scales**. The `DT_I4_ROT_A8` load path
+called `ork_i4a8_mm_load`, which wants the COMPACT container — `hdr + bscale[N] + Bi4[K*N/2]` — and gates on
+`if (n != hdr+sc+nib) return NULL`. Those sizes cannot coincide, so **every DT_I4_ROT_A8 weight ever written
+returned NULL**. Not a 27B problem: it had never worked, at any size.
+
+A pack MISS is a legitimate event (it is how a cold weight is built), so the fallback to inline packing is
+silent by construction. At 0.8B it produced a plausible wrong number. At 27B it inline-packed 80 weights at
+~27-89 MB each and exhausted IOVA.
+
+**2. The routing never read the pack's rotated bytes.** `want_i4n = (dt == ORKPACK_DT_I4_NATIVE)`, so
+`DT_I8_ROT` and `DT_I4_ROT_A8` both went to `mul_mat_i8` — which **re-quantises from the SOURCE tensor**. A
+rotated weight is only correct against rotated ACTIVATIONS, and only `mul_mat_i4_hadamard` applies them. So
+the promoted weights were running as *unrotated int8 re-quantised from source*, and the pack's rotated bytes
+were dead weight on disk. With a stub gguf that source is a file hole, which is how the 27B arm scored
+136986.
+
+**3. Activation width was not in the reuse key.** The hadamard path quantises activations to the tier's
+width (4 for W4A4, 8 for the rotated tiers) and a MIXED pack has both sharing one activation row at the same
+`(y, M, K)`; whichever weight ran first won. `last_abits` added.
+**UNVALIDATED — do not credit it with anything:** it changed nothing measurable on either rotated pack
+(identical to 4 decimals before and after). Kept on correctness grounds only.
+
+Fixes: `ork_i4a8_mm_load_tiled` (ork-driver `5a61bf0`) + routing/key (fork `a645cdc21`). Fixed in the
+**loader, not the writer**, so existing packs work with no rebuild. The un-tile walk is FACTORED into
+`orki_i4_untile_blob` and shared with `ork_i4_mm_load` — a tiler and un-tiler drifting apart is silent, and
+this bug is what that costs.
+
+### Corrected tier table (0.8B, VM offline, same machine, 256-token screen)
+
+| tier at k=28 (`attn_output` + `ffn_down`) | PPL | vs control |
+|---|---|---|
+| pure W4A4 (control) | 15.9011 | — |
+| **i4a8, unrotated** | **15.3087** | **-3.7%** |
+| rot-i4a8 | 15.7034 | -1.2% |
+| rot-int8 (`DT_I8_ROT`) | 21.1476 | **+33% — still broken** |
+
+**Rotation at i4a8 width HURTS** (15.7034 vs 15.3087) — the exact reverse of 5h's headline. That claim was
+an artifact of the promoted weights running unrotated-from-source.
+
+**`DT_I8_ROT` is a separate, still-open bug.** 21.1476 is worse than pure W4A4, which is impossible for a
+strictly-higher-precision tier. Its loader (`ork_i8_mm_load`) does match its blob format, so this is NOT the
+same format mismatch. Its old 15.3717 was equally invalid, so the tier currently has **no valid number**.
+
+### What is void, and what survives
+
+**Void — every mixed-tier number in this document before this section**, including the 5h table, the
+rot-int8 vs unrotated-int8 comparison, and the k=0/2/5/23/28/100 promotion sweep. They measured combinations
+of bugs 1-3.
+
+**Survives** — the pure arms (they never mix activation widths): pure W4A4, stock int8, CPU fp32, the
+activation/weight clip results (sections 1-3), the 27B pure-W4A4 result (10.6780), the windowed-GPTQ
+comparison (5i, all-W4A4 packs), and the stub gguf equivalence (5j).
+
+**The only mixed-tier win that survives is unrotated i4a8 at -3.7%.**
+
+### The lesson, which is the same one four times today
+
+A silent fallback that produces a *plausible* number is worse than a crash. Four distinct mechanisms
+manufactured believable wrong results in one session: a skipped rebuild (`rsync -a` mtimes), an
+unimplemented offline path, an overwritten pack, and now a pack-miss falling back to inline packing. Three
+are now loud (`ORK_NO_STUB` guard, offline-submit ENODEV, no-clobber abort). **This one still is not** — a
+read-mode miss on a weight the pack demonstrably contains should be an error, not a rebuild. That is the
+next hardening item.
