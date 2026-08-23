@@ -747,3 +747,59 @@ agree. It never compares against the DEVICE decoder, which is a third implementa
 scales are not codes. It caught the risk it was designed for (tile-layout arithmetic) and missed the
 completeness of the returned object. A round-trip test should assert the whole weight — codes, scales,
 shape — not just the part the author was worried about.
+
+## 5O. The external baseline, and why per-group scales are the ceiling
+
+Every comparison in this document up to here was ork-tier-vs-ork-tier, against a "pure W4A4" control. That
+can rank our own tiers but it cannot detect a systematically poor baseline — it is how you optimise into a
+local minimum. So: the same 0.8B, the same machine, the same 256-token screen, run CPU-only
+(`ORK_OFFLINE=rk3588 ORK_OFF=1` — `ORK_OFF` alone still initialises the backend, which fails on a device-less
+host and takes the context down with it).
+
+| | PPL | excess over bf16 |
+|---|---|---|
+| CPU bf16 | 11.7783 | — |
+| CPU Q8_0 | 11.8577 | +0.08 |
+| CPU Q4_K_M | 12.0266 | +0.25 |
+| **CPU Q4_0** | **12.9964** | **+1.22** |
+| ork rot-int8 (our best) | 14.8577 | +3.08 |
+| ork rot-i4a8 | 15.7034 | +3.93 |
+| ork pure W4A4 | 15.9011 | **+4.12** |
+| ork windowed GPTQ | 17.4465 | +5.67 |
+| ork i4a8 unrotated | 17.7138 | +5.94 |
+
+### Read it as EXCESS error, not as a ratio
+
+The raw ratio (W4A4 / Q4_K_M = 1.32x) understates the problem and the "10x" intuition overstates it. The
+honest measure is excess PPL over the fp baseline, which isolates what quantisation costs:
+
+**Our W4A4 introduces ~3.4x the quantisation error of ggml's PLAINEST 4-bit format** (+4.12 vs +1.22),
+and `Q4_0` is the fair structural comparison — `Q4_K_M` (+0.25, so ~16x) uses super-block hierarchies and
+keeps selected tensors higher, which is not the same fight.
+
+Note also that our best tier (**rot-int8**, +3.08) is not even pure 4-bit — it promotes 28 weights to int8
+— and still loses to plain `Q4_0` by 2.5x on excess error.
+
+### The cause is almost certainly SCALE GRANULARITY
+
+`Q4_0` carries one scale per **32 weights**. Our W4A4 carries one per **channel** — K = 1024..3584 weights.
+That is a **32-112x coarser** quantisation grid, which comfortably accounts for a 3.4x error multiple
+without needing any other explanation.
+
+Everything this session has pulled — activation clipping (-20.9%), weight clipping (-3.3%), GPTQ (-34% vs
+RTN), Hadamard rotation, tier promotion — has been optimising *within* a grid that is structurally ~32x too
+coarse. Those wins are real and they compound, but they cannot reach past the granularity ceiling. Clipping
+and rotation reshape the distribution presented to a quantiser; they do not add resolution to it.
+
+### So: per-group scales are the top priority
+
+They were deferred early in this session as "the expensive item", and the deferral was reasonable at the
+time because the only evidence was internal tier ranking. This is the first measurement that prices the
+*cost of not doing it*, and it is the largest single quality lever identified in the whole document.
+
+The obstacle is performance, not correctness: the shipped grouped path measured **13.2x** (M=1) and **283x**
+(M=128) over per-channel — note that the earlier "1.18x" figure was retracted, it timed a hand-built proxy
+chain rather than the shipped path. But a performance problem with known mitigations is a different class of
+problem from a quality ceiling that no amount of clipping, rotation or error-feedback can lift.
+
+Roadmap: **Tier 16**.
