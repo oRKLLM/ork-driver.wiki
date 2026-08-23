@@ -803,3 +803,65 @@ chain rather than the shipped path. But a performance problem with known mitigat
 problem from a quality ceiling that no amount of clipping, rotation or error-feedback can lift.
 
 Roadmap: **Tier 16**.
+
+## 5P. G=32 measured: granularity is worth 38%, and it is half the gap
+
+### The 2x2
+
+0.8B, VM offline, same machine, 256-token screen, all four cells built from the same source:
+
+| | per-channel | G=32 |
+|---|---|---|
+| **RTN** | 26.2782 (+14.50) | 16.6911 (+4.91) |
+| **GPTQ** | 15.9011 (+4.12) | **14.3428 (+2.56)** |
+
+(excess over CPU bf16 = 11.7783 in brackets; CPU `Q4_0` = 12.9964 = **+1.22**)
+
+**G=32 + GPTQ cuts quantisation error 38%** for **+24% disk** (191.3 vs 153.9 MiB) and 2 minutes to build.
+Largest single quality lever measured in this document.
+
+**GPTQ and granularity are complements that overlap heavily.** Each alone takes RTN's +14.50 down to ~+4.5
+(-37 to -40%); together to +2.56 (-45%). Both attack error *within a channel*, so the gains do not add.
+The load-bearing detail: **G=32 RTN (16.6911) is WORSE than per-channel GPTQ (15.9011)** — a fine grid does
+NOT make GPTQ redundant, which was the specific question that arm was built to answer. Keep both.
+
+### It is HALF the gap — 5O was over-attributed
+
+5O concluded "per-group scales are the ceiling". Measured, `Q4_0` is still **2.1x** better on excess error
+(+1.22 vs +2.56). Granularity is the largest lever, not the whole story, and the roadmap entry is corrected.
+
+### The other half is probably activation width — and the test is BLOCKED
+
+`Q4_0` is effectively **W4A8**: ggml quantises activations to Q8_0 (8-bit, per-block scales) for the dot
+product. Ours is W4A4. **Section 2 established that the weight and activation error halves are at parity
+and independent**, which predicts almost exactly the remaining 2x. That is PRIOR evidence, not a new
+measurement — and the distinction matters, because the direct test could not be run:
+
+`grouped scales + int8 activations` is **structurally unsupported**. The grouped branch hardcodes 4-bit
+activation quant (`s = mx/7.0f`, clamp `[-8,7]`; `ork_i4_scale_mse` is likewise a 4-bit search) and
+dispatches to `ork_i4_mm_run_grouped`, which is int4-weights-only. A `G=32 + rotated-i4a8` pack builds
+cleanly (191.3 MiB) and then refuses at run:
+
+```
+[ORK] blk.0.attn_qkv.weight: grouped W4A4 run REFUSED (K=1024 N=6144 G=32 M=64)
+```
+
+That refusal is correct — the code declines rather than emitting garbage. But it means the arm could never
+have measured W4A8 even had it run, and the container format compounds it: the compact i4a8 blob carries
+exactly `N` scales and **cannot express groups** at all, so only `DT_I4_ROT_A8` (tiled int4 + scales in the
+pack index) can even represent grouped-i4a8.
+
+**Prerequisite: a grouped INT8 run path** — per-group accumulation over int8-container weights with int8
+activations. Roadmap Tier 16 item 2, now the critical path.
+
+### Methodology note: a missing pack path still self-heals into a plausible number
+
+The first attempt at this experiment died on shell quoting (`unmatched "`), so **no G=32 packs were built** —
+and both arms then scored **26.2782**, identical, because a nonexistent `ORK_ORKPACK_PATH` makes the run
+build an inline RTN pack and score that. Two matching numbers that look like a result.
+
+The pack-miss guard (5M) does not cover this: it fires on a miss *within* a loaded pack, whereas here there
+was no pack at all, and self-healing an absent pack is deliberate behaviour. **Always confirm
+`SUCCESS: orkpack written` before scoring**, and prefer a script FILE piped to the host over nested
+`ssh … "sh -c \"…\""` quoting — this is the fifth silent-plausible-wrong-answer of the session and the
+second caused by shell mechanics rather than by code.
