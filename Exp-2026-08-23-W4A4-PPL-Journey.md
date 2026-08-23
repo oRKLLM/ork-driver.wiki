@@ -136,6 +136,35 @@ Note this divergence was seen much earlier, attributed to a stale binary, and di
 scored 17.2268. Same tier, same text. Either the pack build changed under the recent edits or the board
 path did.
 
+## 5c. RESOLVED: the board was running RTN weights, not the pack's GPTQ weights
+
+Byte-level dump of one matmul (`ORK_MM_DUMP`), same pack, same tokens, board vs offline:
+
+| stage | board | offline | |
+|---|---|---|---|
+| ai row0 | 88eac885.. | 88eac885.. | IDENTICAL |
+| as[0] | 0.363879263 | 0.363879263 | IDENTICAL |
+| weight | 4009b73c.. | 6424d7ad.. | **DIFFER** |
+| bscale | b5a77326.. | 6845bde2.. | **DIFFER** |
+
+Activations, their scale, rotation and clipping all agree exactly. The WEIGHTS differ — and the scales
+differ by a CONSTANT 1.28000 across every channel. **1.28 = 1/0.78125**, and 0.78125 is exactly the last
+value of the GPTQ weight-clip grid (1.0 - 0.03125*7).
+
+So the board's weights lack the GPTQ clip: it is silently re-quantising from SOURCE via the cold RTN path
+while reporting `loaded 102 from disk`. Higher error (0.168 vs 0.111) and far worse PPL (24.53 vs 15.90)
+follow directly.
+
+**Consequences.** Board-measured W4A4 numbers in this configuration were RTN, not GPTQ. The offline path
+was correct all along — the "offline diverges from the NPU" conclusion was backwards, and the VM screen is
+the one that was telling the truth. Any board W4A4 figure taken while this was live needs re-checking
+against whether its pack actually reached the matmul.
+
+**Method note.** Five hypotheses (MAC precision, tiler, un-tiler, zero-copy import, activation cache) were
+each eliminated by inference over several hours. One byte-level dump of the intermediates localised it in a
+single run. Hash the stages first next time; a constant ratio in a scale array names the culprit
+immediately, where a perplexity delta never can.
+
 ## 6. Open
 
 1. **Why does mixing degrade below both pure tiers?** Not disk, not truncation, not the offline path, not
