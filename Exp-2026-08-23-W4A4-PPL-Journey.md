@@ -491,3 +491,87 @@ aborts on a tensor that is all-zero AND absent from the pack — the signature o
 a mismatched) pack. **A stub is not a model on its own.** `ORK_NO_STUB=1` skips emission.
 
 Retiring the GGUF entirely is roadmap **Tier 15** (orkpack-native loader).
+
+## 5k. Qwen3.6-27B on the NPU — it works, and three bugs found getting there
+
+**The result.** Pure W4A4 (RTN pack, no GPTQ), stub gguf, clean board, W=64:
+**PPL = 10.6780, 400/400 weights loaded, 0 soft resets** — reproduced exactly across a reboot. The whole
+path holds at 34x the parameter count anything had been run at: offline pack build (400 weights, 11.6 GiB,
+**2 minutes**), multi-domain residence, board execution.
+
+Model shape matters for reading everything below — Qwen3.6-27B is a **hybrid**: 64 layers, but only **16 are
+full attention**; the other 48 are Gated Delta Net (`ssm_*`, and the loader reports "fused Gated Delta Net
+enabled"). So `attn_output` exists 16 times, `ffn_down` 64 times. `n_embd` 5120, `n_ff` 17408.
+
+### Bug 1 — DT_I4_ROT_A8 does not load at 27B shapes (OPEN)
+
+The `attn_output,ffn_down` promotion to rotated-i4a8 — the tier that WON at 0.8B (15.4138, section 5h) —
+loads **zero** of its 80 promoted weights at 27B:
+
+| | PPL | loaded |
+|---|---|---|
+| pure W4A4 (RTN) | 10.6780 | 400/400 |
+| rot-i4a8 `attn_output,ffn_down` | **136986.7166** | **320/400** |
+
+`400 - 320 = 80 = 16 attn_output + 64 ffn_down` — *exactly* the promoted set, no more and no less. Each one
+misses `ork_persist_load_i4native`, silently falls back to inline packing, and the model outputs garbage.
+
+**The failure is silent by construction**, which is the part worth fixing beyond the bug itself: a pack-miss
+is a legitimate event (that is how a cold weight gets built), so serving 80 weights from a *different tier
+than the pack specifies* produces a confident wrong answer rather than an error. A read-mode miss on a weight
+the pack demonstrably contains should be loud.
+
+The 0.8B rot-i4a8 result stands on its own; it simply does not carry to these shapes yet.
+
+### Bug 2 — Sn>1 / wide-K int4 shapes fall to the per-row doorbell (OPEN)
+
+BCHAIN requires `Sn==1`. At 27B:
+
+| shape | slices | route |
+|---|---|---|
+| K=5120 N=1024/6144, K=6144 N=5120 | Sn=1 | BCHAIN |
+| K=5120 N=10240/12288/17408 | Sn=2-3 | mc_i4 **per-row** |
+| K=17408 N=5120 (`ffn_down`) | Sk=2 | mc_i4 **per-row** |
+
+41,648 int4 submits for 64 tokens. At W=256 the per-row chain overruns preallocated scratch —
+`src/npu/core/sched.c:250` gives each core 64 KiB regcmd, 64 KiB task descriptors and a **256 KiB A-stage**,
+sized for the M=1 decode path. At K=5120 the A-stage holds ~51 rows/core, so ~86 rows/core refuses:
+`ork_i4_dyn_begin_mc` returns NULL -> `-4` -> `ORK_RC_WEDGE_PRONE` -> `graph_compute … -1`.
+
+**This is NOT a hardware limit** and should not be recorded as one. The silicon envelopes are per-TILE
+(`mg_max*64` int8, `orki_f16_mcap` fp16, bank-width `131072/K` int4) and tiling loops over them. Fix is to
+grow the scratch or chunk M instead of refusing. Until then a representative 27B prefill benchmark is not
+obtainable — the per-row path is not the intended one and its throughput should not be quoted.
+
+### Bug 3 — SIGTERM on an in-flight multi-domain run leaks the IOMMU (BOARD-OPS, important)
+
+Signature, and it is unmistakable once seen:
+
+```
+PRIME_FD_TO_HANDLE: Cannot allocate memory                     <- dma-buf import ENOMEM
+CREATE FAIL: errno=14(Bad address) dom=0 dom_iova=1085MB ceil=3900MB   <- "full" at 28% of ceiling
+CREATE FAIL: errno=14(Bad address) dom=1..11 dom_iova=36MB             <- every later domain, instantly
+```
+
+PRIME_FD OOM **plus** domain-full **while system RAM is free**. Preceded in `dmesg` by
+`WARNING … __iommu_dma_unmap` in `rknpu_gem_object_destroy -> iommu_dma_unmap_sg`.
+
+**Recovery is a reboot** (SSH stays alive; `sudo reboot`, then re-pin governors — DDR comes back as
+`dmc_ondemand`).
+
+**Cause: I terminated two in-flight 27B runs with SIGTERM.** AGENTS.md warns specifically against `kill -9`,
+and I read that as SIGTERM being safe. With ~12 GiB imported across 12 domains it is not: GEM teardown fails
+to unmap and **every subsequent run inherits the leak**.
+
+This cost hours and, worse, corrupted the diagnosis — the identical `W=64` command returned 10.6780 *before*
+the kills and failed every time *after*, so the same shape looked non-deterministic and the failures got
+misattributed first to an M ceiling and then to memory pressure. Both were wrong; the board never recovered.
+
+**Rule: let a multi-domain run finish or hit its `timeout`. Do not terminate it.** If one must be stopped,
+budget a reboot before trusting any measurement that follows.
+
+### What the dual-load fix did and did not do
+
+The stub gguf (section 5j) took the working set from 40.8 GiB to ~14.6 GiB and is correct and worth keeping —
+but it did **not** fix these runs, because the leak was the actual cause. Recording that explicitly so the
+stub is not remembered as the fix for bug 3.
