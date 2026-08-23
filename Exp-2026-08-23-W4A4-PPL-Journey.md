@@ -648,3 +648,56 @@ unimplemented offline path, an overwritten pack, and now a pack-miss falling bac
 are now loud (`ORK_NO_STUB` guard, offline-submit ENODEV, no-clobber abort). **This one still is not** — a
 read-mode miss on a weight the pack demonstrably contains should be an error, not a rebuild. That is the
 next hardening item.
+
+## 5M. The pack-miss guard, and what it caught within minutes
+
+### The guard
+
+A read-mode pack MISS on a weight the index **contains** is now fatal (`ork_pack_miss_check`, fork
+`28cafa703`). The inline-pack fallback is correct for a genuinely cold weight — which is exactly why it is
+so dangerous otherwise: the run continues, builds the weight at a *different tier than the pack specifies*,
+and reports a plausible number.
+
+Three outcomes, and the distinctions are the whole design:
+
+| index state | action |
+|---|---|
+| no entry | **silent** — a cold weight SHOULD pack inline |
+| entry, dtype newer than this build | **warn once, continue** — forward compat is deliberate |
+| entry, dtype THIS LOADER serves, shapes agree, load failed | **abort** |
+
+**Loader-scoped, not global.** Each call site declares which dtypes it serves. A `DT_I4` entry declining to
+load through the i4-native path is routing working, not a fault — a global check aborted a perfectly healthy
+i4a8 pack, which the negative control caught. Coverage: all five dtypes across four sites (i4-native dense,
+int8 dense, int4 expert, int8/i4a8 expert hot-slot). Not the GPTQ group path (a wcache miss, not a pack
+load) and not the hot-slot `int8_only` refusal (a deliberate policy decline to CPU).
+`ORK_ALLOW_PACK_MISS=1` downgrades to a warning.
+
+### It fired immediately, on results published earlier the same day
+
+`ork_i4a8_mm_load` and `ork_i8_mm_load` have **no offline branch** (`ork_i4_mm_load` does). So on a
+no-device run every `DT_I4`, `DT_I8` and `DT_I8_ROT` weight has been silently inline-packing — forever, not
+as a regression.
+
+| number | verdict |
+|---|---|
+| VM `k=28 i4a8` **15.3087** | **VOID** — DT_I4 has no offline loader |
+| VM `k=28 rot-int8` **21.1476** | **VOID** — DT_I8_ROT, same gap |
+| VM `rot-i4a8` **15.7034** | stands — `ork_i4a8_mm_load_tiled` has an offline branch |
+| Board `k=28 i4a8` **16.6500** vs pure **17.2268** (**-3.3%**) | stands — these loaders work with a device |
+
+So the 5L claim that "unrotated i4a8 at -3.7% is the only surviving mixed-tier win" was **itself** measuring
+a fallback. The board's **-3.3%** for the same tier is real and points the same way; that is the number to
+quote.
+
+It also retires a mystery: `DT_I8_ROT` at +33% was probably never a compute bug — those weights were not
+loading offline at all. **The tier is unmeasured, not broken.** And it explains why the `last_abits` fix
+changed nothing: it could not reach weights that never loaded.
+
+### Consequence for methodology
+
+**The offline screen is only valid for pure `DT_I4_NATIVE` packs** until the two offline branches exist.
+That is now enforced rather than remembered — an offline run of any other pack refuses instead of lying.
+
+**Next fix:** offline branches in `ork_i4a8_mm_load` and `ork_i8_mm_load`, mirroring `ork_i4_mm_load`'s.
+Then re-measure every mixed tier, on both paths.
