@@ -153,9 +153,14 @@ Two further readings:
 2. **Selective per-layer precision** — the 2.6x spread means a handful of layers own the damage;
    promoting just those to int8 targets the actual distribution instead of improving everything.
 3. **Full-rank calibration** — free now that the batch count derives itself; one repack.
-4. **Per-group scales (group=128)** — **DEMOTED by the diagnostic**. Already supported by
-   `ork_i4_gptq`, but it needs a pack-format change (`[N]` -> `[N x K/128]`), costs K/G submits/core
-   (further into the axis W4A4 is already losing), and can only ever address half the error.
+4. **Per-group scales (group=128)** — **DEFERRED, not dropped.** The diagnostic caps it: it addresses
+   only the W half, so at parity it cannot exceed ~35% even if perfect. It also needs a pack-format
+   change (`[N]` -> `[N x K/128]`) and costs K/G submits/core, pushing further into the axis W4A4 is
+   already losing. But that is a reason to *sequence it later and make it optional*, not to abandon it:
+   `ork_i4_gptq` already supports it, so the remaining work is format + gating. Ship it as a
+   **per-model option** (a pack-footer flag, so only models whose quality justifies the submit cost
+   pay for it) rather than a global default — the cost/benefit is model-dependent, which is exactly
+   what a per-model gate is for.
 5. **Calibration data** — the llama.cpp README is narrow-domain AND is the same text PPL is measured
    on, so 38.19 carries a mild optimistic bias. Standard practice is ~262k rows; we use 3584.
 
