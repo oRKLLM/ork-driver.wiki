@@ -769,6 +769,51 @@ is what the persist/streaming work has wanted since multi-domain landed.
 **Prereq/interaction.** Nothing blocks it. It should land after the `Sn>1` int4 M-ceiling work (Tier 14), since
 both are on the 27B bring-up path and that one gates whether large-M prefill runs at all.
 
+## <a name="tier-16"></a>Tier 16 — Per-group scales: the W4A4 quality ceiling ⬜ **TOP PRIORITY (quality)**
+
+**The measurement that sets the priority.** First absolute comparison against an external baseline —
+same 0.8B, same machine, same 256-token screen, CPU-only (`ORK_OFFLINE=rk3588 ORK_OFF=1`):
+
+| | PPL | excess over bf16 |
+|---|---|---|
+| CPU bf16 | 11.7783 | — |
+| CPU Q4_K_M | 12.0266 | +0.25 |
+| **CPU Q4_0** | **12.9964** | **+1.22** |
+| ork rot-int8 (best tier) | 14.8577 | +3.08 |
+| ork pure W4A4 | 15.9011 | **+4.12** |
+
+Read as **excess error over fp**, which is what isolates quantisation cost: **our W4A4 introduces ~3.4x the
+error of ggml's plainest 4-bit format**, and our best tier is not even pure 4-bit (it promotes 28 weights to
+int8) yet still loses to `Q4_0` by 2.5x. `Q4_K_M` (+0.25) is not the fair comparison — super-blocks plus
+higher-precision outlier tensors — but `Q4_0` is, and we lose to it decisively.
+
+**Cause: scale granularity.** `Q4_0` carries one scale per **32 weights**; W4A4 carries one per **channel**
+(K = 1024..3584). A **32-112x coarser** grid accounts for a 3.4x error multiple on its own.
+
+**Why this outranks everything else on the quality list.** Activation clipping (-20.9%), weight clipping
+(-3.3%), GPTQ (-34% vs RTN), Hadamard rotation and tier promotion all optimise *within* the grid. They
+reshape the distribution handed to the quantiser; they do not add resolution to it. No combination of them
+reaches `Q4_0`, let alone passes it. This is a ceiling, not a gradient.
+
+**The obstacle is performance, and it is a different class of problem.** The shipped grouped path measures
+**13.2x** (M=1) and **283x** (M=128) over per-channel. (The earlier "1.18x" is RETRACTED — it timed a
+hand-built proxy chain, not the shipped path.) That is bad, but it is a dispatch/layout problem with known
+mitigations, whereas the granularity gap cannot be clipped, rotated or error-fed away.
+
+**Work items, cheapest first:**
+1. **Price the quality win before optimising the cost.** Build one grouped pack (G=32, G=64, G=128) and
+   score it offline. If G=32 does not close most of the +4.12 → +1.22 gap, the whole tier is mis-diagnosed
+   and this stops here. One pack build + one screen each; hours, not days.
+2. **Find where the 283x goes.** `ork_i4_mm_run_grouped` is already flagged (Tier 4 note) as ~13x off its own
+   achievable dispatch cost, and ~2.9 ms per int4 submit at M=128 is ~17x the 167 µs floor. Those two may be
+   the same bug.
+3. **Group size vs cost curve.** G=128 is 4x fewer scales than G=32 and may capture most of the quality at a
+   fraction of the overhead — the scales are per-(channel, K-group), so the layout cost scales with K/G.
+4. Only then: the dispatch/layout work to make the winning G affordable.
+
+**Interaction.** Orthogonal to Tier 15 (orkpack-native loader) and to the `Sn>1` int4 M-ceiling (Tier 14),
+but it lands on the same `ork_i4_mm_run_grouped` path as item 2, so sequence 2 before 4.
+
 ## Progress log
 
 _(entries added as steps complete, newest first; each links to its experiment writeup)_
