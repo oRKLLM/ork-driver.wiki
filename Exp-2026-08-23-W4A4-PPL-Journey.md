@@ -110,6 +110,32 @@ in place — `--no-t` on sync, provenance printed per run, and a disk check befo
 
 ---
 
+## 5b. DT_I8_ROT: BUILT, NOT MEASURED (2026-08-23 late)
+
+The rotated int8 tier is implemented end to end — dtype, v7 bump, width plumbing through weight quant,
+activation quant, MAC selection, persist and load, and finalize taught to skip 8-bit weights (it was
+re-packing them at int4 unconditionally, which is why the first "rotated w8a8" number was meaningless).
+
+**Correctness of the WRITE is confirmed by arithmetic**: a 2-layer promoted pack is 163,446,928 bytes vs
+the pure 161,349,776 = **+2,097,152 = exactly 2 x (2 MiB int8 - 1 MiB int4)**, with 2 DT_I8_ROT entries and
+finalize reporting 100 quantized rather than 102.
+
+**But it has no trustworthy PPL**, for two separate reasons found while trying to measure it:
+
+1. `ork_i8_mm_load` has NO offline branch (only `ork_i4_mm_load` got one), so offline a DT_I8_ROT entry
+   cannot be read; the run silently falls back to cold-quantising from source, and at scoring time the
+   build-time promotion check does not apply — so it comes back as rotated INT4. The offline 18.0397 is
+   therefore not measuring this tier.
+2. **The board and the offline path disagree by 54% on the SAME pack** (v7 pure: 15.9011 offline vs
+   24.5288 board, same tokens, pack confirmed read with "loaded 102 from disk"). Until that is resolved no
+   cross-machine number means anything, and the offline path cannot be used to evaluate quality.
+
+Note this divergence was seen much earlier, attributed to a stale binary, and dismissed. It is real.
+
+**Also unresolved and now suspicious**: v7 pure scores 24.5288 on the board where the v6-era pure pack
+scored 17.2268. Same tier, same text. Either the pack build changed under the recent edits or the board
+path did.
+
 ## 6. Open
 
 1. **Why does mixing degrade below both pure tiers?** Not disk, not truncation, not the offline path, not
@@ -120,7 +146,10 @@ in place — `--no-t` on sync, provenance printed per run, and a disk check befo
    since the promoted layer is genuinely more accurate.
    **Next instrument:** an fp32 reference forward via `ggml_backend_sched_eval_callback` (fires for every
    node regardless of backend), so activations can be compared against truth rather than against each other.
-2. **Finish `DT_I8_ROT`** — teach GPTQ finalize the tier width.
+2. **`DT_I8_ROT` is built but unmeasurable** — needs an offline branch in `ork_i8_mm_load`, and needs the
+   board/offline divergence resolved first (see 5b).
+2b. **BOARD vs OFFLINE differ by 54% on one pack.** This is now the top blocker: it invalidates the fast
+   offline screen for quality work, which was the whole point of building it.
 3. **int8 via pack (13.23) vs int8 from source (12.03)** — a ~10% same-tier round-trip gap, unexplained.
 4. **`ork_i4_mm_run_grouped` is ~13x off its own achievable dispatch cost**, and ~2.9 ms per int4 submit at
    M=128 is ~17x the documented 167 us floor — a tax on EVERY int4 matmul, unrelated to any of the above.
