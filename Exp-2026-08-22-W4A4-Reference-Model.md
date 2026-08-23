@@ -119,18 +119,44 @@ Earlier, `ork_i4_gptq` itself got **10.7x** (92 s -> 8.6 s at K=2048) from the s
 a stride-K column walk in the inverse product, and a `chol_upper` that did two column walks and
 turned out to be deletable entirely (the upper factor is the transpose of the lower one).
 
-### Remaining headroom, ranked
+### W vs A error split — MEASURED (ORK_W4A4_DIAG), and it refuted the hypothesis
 
-1. **Activation quantization is untouched** — and in W4A4 it is usually the dominant error term. It
-   is still plain per-row `absmax/7`: after rotation the row is ~Gaussian, so absmax over K=3584
-   lands ~3.6 sigma and the step is ~0.51 sigma, spending most of the 4-bit range on tails. An
-   MSE-optimal clip should be a large, cheap win. **Diagnose first** — split the 38.19 into W-error
-   vs A-error offline before spending anywhere else.
-2. **Full-rank calibration** — free now that the count derives itself; one repack.
-3. **Per-group scales (group=128)** — the biggest single quality lever and already supported by
-   `ork_i4_gptq`, but needs a pack-format change (`[N]` -> `[N x K/128]`) and costs K/G submits/core,
-   i.e. it trades further into the axis W4A4 is already losing.
-4. **Calibration data** — the llama.cpp README is narrow-domain AND is the same text PPL is measured
+The prediction was activation-dominated. It is **parity**: mean **A/W = 0.97** over 14 weights
+(range 0.75-1.19).
+
+| weight | W-only | A-only | both | A/W |
+|---|---|---|---|---|
+| blk.0.attn_qkv  K=1024 N=6144 | 0.1576 | 0.1350 | 0.2066 | 0.86 |
+| blk.0.ffn_down  K=3584 N=1024 | 0.1351 | 0.1601 | 0.2029 | 1.19 |
+| blk.1.attn_gate K=1024 N=2048 | 0.0739 | 0.0717 | 0.1007 | 0.97 |
+| blk.2.ssm_out   K=2048 N=1024 | 0.1109 | 0.0866 | 0.1475 | 0.78 |
+
+The two terms are **independent** — they add in quadrature, confirmed tightly:
+`sqrt(0.1576^2 + 0.1350^2) = 0.2074` against a measured `0.2066`.
+
+**That is the strategically important part.** At parity, eliminating either half ENTIRELY buys only
+**35%** (W) or **24%** (A). Neither side alone brings W4A4 near int8, and improving one by X% moves
+the total by roughly half that. Measured with RTN weights, so it is conservative on A's share — with
+GPTQ's improved W the ratio rises to ~1.07.
+
+Two further readings:
+- **The absolute error is ~0.20 relative** on the matmul output, where int8 would be ~1-2%. PPL 38
+  vs 19 is what that arithmetic predicts, not a tuning shortfall. W4A4 here is fundamentally lossy.
+- **It varies 2.6x across layers** (0.097 to 0.257), which surfaces a lever that was not on the list.
+
+### Remaining headroom, re-ranked AFTER the diagnostic
+
+1. **Activation clipping** — still first, but for a different reason than assumed: not because A
+   dominates, but because it is the untouched half, worth as much as the weight side, and needs no
+   format change. Per-row `absmax/7` over a post-rotation ~Gaussian row lands ~3.6 sigma, so the step
+   is ~0.51 sigma and most of the 4-bit range is spent on tails. An MSE-optimal clip is cheap.
+2. **Selective per-layer precision** — the 2.6x spread means a handful of layers own the damage;
+   promoting just those to int8 targets the actual distribution instead of improving everything.
+3. **Full-rank calibration** — free now that the batch count derives itself; one repack.
+4. **Per-group scales (group=128)** — **DEMOTED by the diagnostic**. Already supported by
+   `ork_i4_gptq`, but it needs a pack-format change (`[N]` -> `[N x K/128]`), costs K/G submits/core
+   (further into the axis W4A4 is already losing), and can only ever address half the error.
+5. **Calibration data** — the llama.cpp README is narrow-domain AND is the same text PPL is measured
    on, so 38.19 carries a mild optimistic bias. Standard practice is ~262k rows; we use 3584.
 
 Not worth it: **act-order** is likely redundant with the Hadamard rotation (it exists to handle
