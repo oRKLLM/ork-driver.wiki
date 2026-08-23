@@ -201,6 +201,33 @@ a stale binary (mtime), a truncated pack (full disk), and a corrupted pack (unve
 looked like a real result and consumed hours. Inputs are now hashed before use; that check costs one
 command and would have prevented all of them.
 
+## 5e. The residual 8%: isolated to the NPU CHAIN path
+
+Board 17.2268 vs offline 15.9011 on a hash-verified identical pack, model and text. Elimination:
+
+| candidate | result |
+|---|---|
+| dense mul_mat_i4_hadamard (102 ops) | **bit-identical** — weight/ai/as/bscale/ci/d all hash-equal |
+| op ROUTING | **identical** — both claim MUL_MAT 1058/2161, both execute 102 hadamard + 48 chain |
+| non-matmul ops on NPU (SDP/RMSNorm/softmax) | **refuted** — both DECLINE all of them (0 claimed), they run on CPU either way |
+| ggml CPU kernels / microarchitecture | **refuted** — ORK_OFF=1 pure-CPU: board 11.7845 vs VM 11.7783, agree to 0.05% |
+| ork_ppl thread count | **refuted** — VM identical at 4 and 16 threads |
+
+What remains is the **48 CHAINED matmuls**, the only ork-executed path that was never instrumented (the
+150-op trace that finally covered them shows the first real divergence at op #21, blk.3.attn_output — the
+output projection of the first full-attention block — growing to 7.0% by op #77).
+
+On the board those run the NPU hardware chain; offline they run orki_cpu_chain_i4's exact int32 GEMM. So
+**the offline path's fidelity is PATH-DEPENDENT**: bit-exact for the dense MAC, optimistic for chained
+matmuls. That is the correct summary of what the offline screen can and cannot be trusted for.
+
+**Consequence for methodology:** offline A/B comparisons remain valid (both arms run the same paths on the
+same machine); offline-vs-board ABSOLUTE comparison is not, until the chain path is either emulated
+faithfully or excluded.
+
+Useful by-product: **pure-CPU fp32 reference is 11.78** on this text/window — the true ceiling. int8 11.95,
+W4A4 15.90 (offline) / 17.23 (board).
+
 ## 6. Open
 
 1. **Why does mixing degrade below both pure tiers?** Not disk, not truncation, not the offline path, not
