@@ -730,6 +730,45 @@ where they belong so this page stays driver-scoped:
 - ⬜ Board disk hygiene: `qwen3.6-35b-a3b-o4n1.orkpack` (~16 GB, contaminated/superseded) is deletable; the
   other 18 GB packs + f16/mixed/q4km GGUFs are retained deliberately.
 
+## <a name="tier-15"></a>Tier 15 — Load the model from the .orkpack, retire the source GGUF ⬜
+
+**Problem.** A packed run currently opens BOTH the source GGUF and the .orkpack, so every matmul weight is
+resident twice: once as source bytes, once as packed int4 in IOVA. At Qwen3.6-27B that is a 28.6 GiB GGUF
+plus a 12 GiB pack = **40.8 GiB working set on a 31 GiB board**.
+
+It does not fail as an OOM, which is what makes it expensive to diagnose. The GGUF is mmap'd, so pages
+churn instead: submits time out, the driver self-heals, and `dmesg` fills with `RKNPU: soft reset` at ~100 ms
+intervals. It reads as a driver fault. Measured 2026-08-23 while bringing up 27B — the same command
+succeeded once and failed once, and the difference was page-cache state, not anything in the request.
+
+**Shipped now (stage 1): the stub GGUF.** `ork_write_stub_gguf` emits `<pack>.gguf` beside the pack at build
+time. Header + KV + tensor-info are copied from the source **verbatim**, so every tensor keeps its exact data
+offset and llama.cpp loads it with no loader change; only the tensors the pack does not own are copied into
+the data section, and the rest are left as file **holes**. Apparent size is unchanged, blocks used are a
+fraction. Guard: `ork_stub_verify` aborts if a tensor reads as all zeros and the pack cannot serve it — the
+signature of a stub run without (or with a mismatched) pack. `ORK_NO_STUB=1` skips emission.
+
+This removes the duplication but keeps a GGUF in the picture, and the stub still carries the embeddings /
+norms / output head (~2.6 GiB at 27B) because llama.cpp requires every declared tensor to exist.
+
+**Stage 2 (this tier): an orkpack-native loader.** Make the pack the whole artifact.
+1. Extend the pack with a metadata section: the GGUF KV block (arch, hyperparams, tokenizer) plus the raw
+   non-packed tensors. The pack index already carries name/K/N/dtype for everything it owns, which is enough
+   to declare those tensors' shapes.
+2. Teach `llama_model_loader` (fork-side) to accept an `.orkpack` as a model source: build `gguf_context`-
+   equivalent metadata from the embedded KV, declare packed tensors from the pack index and bind them to the
+   ORK_Weights buffer type, and serve the rest from the raw section.
+3. Drop the stub path once this lands — keep `ork_write_stub_gguf` only as the escape hatch for running a
+   pack against stock llama.cpp.
+
+**Why it is worth a tier.** It is the difference between "27B fits" and "27B fits with 12 GiB of headroom
+wasted on a copy of the weights we already packed", and it removes an entire class of misdiagnosis: with one
+artifact there is no page-cache-dependent second copy to churn. It also makes a pack self-describing, which
+is what the persist/streaming work has wanted since multi-domain landed.
+
+**Prereq/interaction.** Nothing blocks it. It should land after the `Sn>1` int4 M-ceiling work (Tier 14), since
+both are on the 27B bring-up path and that one gates whether large-M prefill runs at all.
+
 ## Progress log
 
 _(entries added as steps complete, newest first; each links to its experiment writeup)_

@@ -327,3 +327,167 @@ noise band, which is why more precision kept coming out "worse" in no consistent
 3. **int8 via pack (13.23) vs int8 from source (12.03)** — a ~10% same-tier round-trip gap, unexplained.
 4. **`ork_i4_mm_run_grouped` is ~13x off its own achievable dispatch cost**, and ~2.9 ms per int4 submit at
    M=128 is ~17x the documented 167 us floor — a tax on EVERY int4 matmul, unrelated to any of the above.
+
+## 5h. The rotated-i4a8 tier, and the pack-clobber bug that had to be fixed to measure it
+
+### The bug (a data-loss defect, not just a wrong number)
+
+`ORKPACK_VERSION` was bumped to 8 for `DT_I4_ROT_A8`, and the "additive versions stay readable" relaxation
+was applied to the **staleness** gate only. Two other sites — the adopt gate and
+`ggml_backend_ork_orkpack_valid` — kept a strict `f.version == ORKPACK_VERSION`. The three gates then
+disagreed in the worst possible way:
+
+- staleness gate: pack is **fine** (so it is not marked for rebuild)
+- adopt gate: `version != 8`, so the index is loaded but the pack is **not adopted**
+- control falls through to the WRITE path, whose contract is "missing/stale pack self-heals"
+
+The pack was therefore **overwritten with freshly-computed RTN content**, and the run reported the RTN
+number as if it were the pack's. Two GPTQ packs (`v7pure`, `ra8k28`) were destroyed this way; both came
+back byte-identical to each other (same env, no promote list ⇒ same RTN output), which is what exposed it:
+two packs with different contents cannot legitimately produce a PPL match to six figures.
+
+Diagnostic that settled it in one command: `ls -la` + `sha256sum` on the board packs. The two failing arms
+were **root-owned and stamped with the run's timestamp**; the two arms that reproduced exactly were older
+and untouched. Provenance beat every code-reading hypothesis.
+
+**Two fixes, both landed:**
+1. `ork_pack_version_ok(v) = (v >= 6 && v <= ORKPACK_VERSION)` — one predicate, all three call sites.
+2. A **no-clobber guard**: reaching the writer with a pack that is well-formed and NOT stale is by
+   definition a loader-gate disagreement, so it now `abort()`s with a diagnostic instead of rebuilding
+   over the file. `ORK_ORKPACK_CLOBBER=1` is the deliberate override.
+
+Guard verified: post-run `sha256sum` of both packs is unchanged.
+
+**Rule this establishes:** *never* infer pack identity from the PPL. Hash the pack before and after every
+run. A silently-rebuilt pack is indistinguishable from a quality regression, and this is the second
+distinct mechanism this session that produced exactly that illusion (the first was `rsync -a` preserving
+mtimes so cmake skipped the rebuild).
+
+### The measurement
+
+Control re-run after restoring both packs from the VM, hash-verified: **17.2268, exact**. Board, same
+machine, 255-token screen, `k=28` = `attn_output` + `ffn_down` promoted:
+
+| tier at k=28 | disk | PPL | vs pure W4A4 |
+|---|---|---|---|
+| pure W4A4 (k=0) | 161 MB | 17.2268 | — |
+| i4a8 (unrotated) | 161 MB | 16.6500 | -3.3% |
+| **rotated i4a8 (`DT_I4_ROT_A8`)** | **161 MB** | **15.4138** | **-10.5%** |
+| rotated int8 (`DT_I8_ROT`) | 212 MB | 15.3717 | -10.8% |
+| unrotated int8 (`DT_I8`) | 312 MB | 14.5071 | -15.8% |
+
+**Rotated i4a8 is the memory-constrained answer.** It matches rotated int8 to +0.27% PPL while costing
+**24% less disk**, because the promoted weights stay int4 ON DISK and are inflated to int8 containers at
+load — only the activations and the MAC widen. Against plain i4a8 at *identical* 161 MB, rotation buys
+**-7.4%**, which is the same "rotation is not optional" result as section 3, now confirmed at the i4a8
+width rather than only at W4A4.
+
+Note this is a **10.5% separation**, well outside the ~±4% chaotic noise band established in 5g — unlike
+the 2-layer promotions, this one is resolvable at screen sample size. The ordering is also now
+*monotonic in effective precision* for the first time (W4A4 < i4a8 < rot-i4a8 ~ rot-int8 < int8), which is
+what 5g predicted would emerge once the effect exceeded the noise.
+
+Route tally caveat: `DT_I4_ROT_A8` weights are counted in the `W8A8` bucket by the pack-driven route
+counter (they take the int8 MAC), so `ra8k28` reports `W4A4=72 i4a8=0 W8A8=28`. The bucket is coarse; it
+is not evidence the weights were stored at int8.
+
+## 5i. Windowed GPTQ (it fits, it costs 9.7%, and it is still the right call at 27B)
+
+### Why windowing at all
+
+The Hessian is `K*K` doubles per weight and it is **not disk-backed** — unlike a weight, an evicted `H`
+cannot be paged back, only rebuilt by replaying the whole calibration corpus. Registering every weight in
+one pass costs `sum(K^2*8)` resident, which for Qwen3.6-27B (64 layers, `n_embd` 5120, `n_ff` 17408) is
+**~236 GiB** — the 64 `ffn_down` at K=17408 are 2.42 GiB each. The VM has 62 GiB. Single-pass GPTQ is not
+merely slow at this scale, it is impossible.
+
+So: calibrate a LAYER RANGE per pass — set window, replay corpus, finalize, repeat. Peak residency becomes
+the window's Hessians rather than the model's. `ORK_GPTQ_WINDOW=<layers>`, or derived from
+`ORK_GPTQ_MEM_GB` (default 24) against the largest registered K.
+
+**This is NOT the same as domain/page-cache windowing**, and the distinction is the whole design:
+
+| | domain window (weights) | GPTQ window (Hessians) |
+|---|---|---|
+| resident object | weight — re-readable from the pack | `H` — only from replaying the corpus |
+| eviction cost | a few MiB of DMA | one full calibration pass |
+| ordering | independent, freely pipelined | sequential (each window sees quantised upstream) |
+
+### Three implementation attempts, each silently producing a one-shot pack
+
+Every wrong version still exited 0 and still wrote a valid 102-weight pack. The only thing that exposed
+them was a same-machine A/B against a known baseline.
+
+1. **H allocated in the wcache-MISS branch.** That branch runs once per weight — the forward that first
+   packs it. By window 2 every weight is cached and never returns, so only window 1 could ever claim. Log:
+   `window [0,8) -> 102 quantized`, windows 2-3 found nothing.
+2. **Claim moved to the every-forward path, but "no window set" still meant "claim all".** The discovery
+   decode runs before any `set_window`, so it allocated all 102 Hessians before window 1 began. Same result.
+   Fix: THREE states — UNSET (discovery: register metadata, claim nothing), RANGE, and ALL (= `[0,n_layer)`,
+   no special case). The driver must therefore always set a window and always run its claim decode.
+3. **`gptq_rows()` read an arbitrary map entry.** Fine when every entry was claimed; with windowing the map
+   also holds unclaimed weights (samples 0 → the row loop runs the corpus dry) and retired ones (samples
+   from THEIR window → the loop exits instantly and later windows calibrate on the claim decode alone).
+   Plus `samples` was never reset per window.
+
+Working version: `window [0,8)/[8,16)/[16,24) -> 34 quantized each`, 7 calibration batches per window.
+
+### The measurement
+
+Same machine (VM, offline), 256-token screen, 0.8B:
+
+| | PPL |
+|---|---|
+| RTN, no GPTQ | 26.2782 |
+| 3 windows of 8 (sequential) | 17.4465 |
+| 3 windows of 8, `ORK_GPTQ_SEQ=0` | 17.4465 |
+| 1 window `[0,24)` — new loop | 15.9011 |
+| single-pass, old binary | 15.9011 |
+
+**One window through the new code reproduces the old single-pass number EXACTLY**, so the windowing
+machinery is clean and the +9.7% comes from splitting, not from the rewrite.
+
+**`ORK_GPTQ_SEQ=0` is a no-op — do not trust that row.** Releasing a `wcache_pin` only makes an entry
+*eligible* for eviction; nothing evicted, so the GPTQ'd weights stayed cached and both windowed arms were
+sequential. The knob needs to actively restore RTN codes between windows to mean anything. Until then the
+sequential-vs-one-shot question is **open**, and the 9.7% is unexplained.
+
+Leading hypothesis (untested): our calibration forward is W4A4, so activations are 4-bit too. Each window's
+`H` is then built on activations already degraded by upstream weight AND activation error, and it compounds.
+Textbook sequential GPTQ assumes clean activations through quantised weights. **Do not repeat the claim that
+sequential is "strictly better" — that is true of the textbook formulation and is currently contradicted here.**
+
+### The decision it gates
+
+Single-pass is unavailable at 27B, so the real comparison is **windowed vs RTN: 17.4465 vs 26.2782, a 34%
+improvement**. Windowed GPTQ ships for 27B. The 9.7% given up against an unattainable baseline is a
+follow-up, not a blocker.
+
+## 5j. The stub GGUF — a packed run was loading the model twice
+
+A packed run opens BOTH the source GGUF and the .orkpack, so every matmul weight is resident twice. At 27B
+that is 28.6 GB + 12 GB = **40.8 GiB against 31 GiB of board RAM**.
+
+It does not fail as an OOM. The GGUF is mmap'd, so pages churn: submits time out, the driver self-heals, and
+`dmesg` fills with `RKNPU: soft reset` every ~100 ms. **It reads as a driver fault.** The same 27B command
+succeeded once (PPL 10.6780) and failed once, and the difference was page-cache state. Several hours went
+into chasing it as a shape/M-ceiling bug before the working-set arithmetic made it obvious.
+
+`ork_write_stub_gguf` emits `<pack>.gguf` at pack-build time (or `ORK_MAKE_STUB=1` from an existing pack —
+the stub needs only the source model and the pack's tensor NAMES, so rebuilding 12 GiB for its sidecar is
+unnecessary). Header + KV + tensor-info are copied **verbatim**, so every tensor keeps its exact data offset
+and llama.cpp needs no change; only tensors the pack does not own are copied into the data section, and the
+rest are left as file HOLES.
+
+| | apparent | on disk |
+|---|---|---|
+| 0.8B | 1.45 GiB | **0.85 GiB** (233 kept, 102 holes) |
+| 27B | 26.63 GiB | **2.56 GiB** (451 kept, 400 holes = 24.07 GiB) |
+
+PPL through the stub is **identical** to the full GGUF (26.2782 both, 0.8B). 27B working set: 40.8 → ~14.6 GiB.
+
+Guard: the holes read as zeros, which is correct only while the pack covers them, so `ork_stub_verify`
+aborts on a tensor that is all-zero AND absent from the pack — the signature of a stub run without (or with
+a mismatched) pack. **A stub is not a model on its own.** `ORK_NO_STUB=1` skips emission.
+
+Retiring the GGUF entirely is roadmap **Tier 15** (orkpack-native loader).
