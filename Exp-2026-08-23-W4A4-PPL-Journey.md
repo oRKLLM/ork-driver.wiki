@@ -701,3 +701,49 @@ That is now enforced rather than remembered — an offline run of any other pack
 
 **Next fix:** offline branches in `ork_i4a8_mm_load` and `ork_i8_mm_load`, mirroring `ork_i4_mm_load`'s.
 Then re-measure every mixed tier, on both paths.
+
+## 5N. Offline loaders fixed — the corrected tier table, and a board/offline sign conflict
+
+`ork_i8_mm_load` and `ork_i4a8_mm_load` now have offline branches (ork-driver `51a302d`), so a no-device run
+finally scores the PACK rather than an inline re-quantisation. `examples/test_offline_load.c` asserts
+CPU-dump → offline-load → **memcmp of the codes**, exact or fail, across a single tile, a K-slice, an Sn>1
+wide-N slice and a non-pow2 K. In `make test`.
+
+### The table, with every tier actually loading
+
+0.8B, VM offline, same machine, k=28 = `attn_output` + `ffn_down`, 256-token screen:
+
+| tier | PPL | vs control |
+|---|---|---|
+| **rot-int8** (`DT_I8_ROT`) | **14.8577** | **-6.6%** |
+| rot-i4a8 (`DT_I4_ROT_A8`) | 15.7034 | -1.2% |
+| pure W4A4 (control) | 15.9011 | — |
+| i4a8 unrotated (`DT_I4`) | 17.7138 | +11.4% |
+
+**`DT_I8_ROT` was never broken.** 5L called it "+33%, still broken" and 5M suspected it was merely
+unmeasured; 5M was right. It is the best tier available. Rotation also helps at i4a8 width
+(15.7034 vs 17.7138, **-11.3%**), which restores 5h's *direction* while replacing all of its magnitudes.
+The ordering is now monotonic in both rotation and precision for the first time in this document — which is
+what working code should produce, and is itself weak evidence the paths are finally correct.
+
+### OPEN: the board and offline disagree on the SIGN of i4a8
+
+| path | i4a8 vs its own pure-W4A4 control |
+|---|---|
+| board | 16.6500 vs 17.2268 = **-3.3%** (better) |
+| offline | 17.7138 vs 15.9011 = **+11.4%** (worse) |
+
+Both are valid same-machine A/Bs, so 5f's cross-machine caveat does not explain this: **one path is wrong.**
+Prime suspect is the nibble→int8 inflate — the device uses `orki_i4_expand_chan_f32`, the offline branch
+sign-extends directly, and `test_offline_load` only proves the CPU *encoder* and the offline *decoder*
+agree. It never compares against the DEVICE decoder, which is a third implementation.
+
+**Next:** a bit-exactness probe of device-inflate vs offline-inflate on identical bytes, the way
+`test_i4_dump_cpu` pins the tiler against the NPU oracle. Until it passes, quote i4a8 from neither path.
+
+### Test-coverage lesson
+
+`test_offline_load` **passed while the missing `w->bscale` bug was live**, because it compares codes and
+scales are not codes. It caught the risk it was designed for (tile-layout arithmetic) and missed the
+completeness of the returned object. A round-trip test should assert the whole weight — codes, scales,
+shape — not just the part the author was worried about.
