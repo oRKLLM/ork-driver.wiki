@@ -165,6 +165,42 @@ each eliminated by inference over several hours. One byte-level dump of the inte
 single run. Hash the stages first next time; a constant ratio in a scale array names the culprit
 immediately, where a perplexity delta never can.
 
+## 5d. CORRECTION to 5c, and the real resolution
+
+**5c was wrong.** The board was NOT running RTN weights. The pack file on the board differed from the one
+on the VM — same size, different sha256 — because a transfer reported success and was never verified. The
+constant 1.28 scale ratio that looked like a smoking gun (1/0.78125 = the GPTQ clip grid) came from a
+corrupted file, not from a missing clip.
+
+After re-transferring WITH hash verification, every stage matches bit-for-bit:
+
+| stage | board | VM |
+|---|---|---|
+| weight | 6424d7ad.. | 6424d7ad.. |
+| ai row0 | 88eac885.. | 88eac885.. |
+| as[0] | 0.363879263 | 0.363879263 |
+| bscale | 6845bde2.. | 6845bde2.. |
+| **ci (MAC out)** | **96051058..** | **96051058..** |
+| d | f7832d8a.. | f7832d8a.. |
+| rel err | 0.11117 | 0.11117 |
+
+**The NPU int4 MAC and the offline CPU GEMM are BIT-EXACT with each other.** The offline path is a faithful
+emulation — the original claim was right; the retraction was caused by the corrupted file. And the board's
+recurring 17.2268 was always the correct number; 24.5288 was the bad pack.
+
+`ORK_ACT_TRACE` on both, same pack: all 102 matmuls agree, first divergence 2e-7 (fp noise between
+different CPU builds). model / pack / text sha256 all verified identical.
+
+**Residual: 17.2268 (board) vs 15.9011 (offline), NLL 2.846 vs 2.766.** With every matmul bit-identical,
+this must come from ops the trace does not cover — the board's backend can claim NON-matmul ops (norms,
+SDP, softmax) and run them on the NPU at reduced precision, where the offline context has no device and
+they fall back to fp32 CPU. Testable by comparing which ops each backend claims. NOT yet confirmed.
+
+**Process failure worth naming.** Four separate conclusions in this session came from unverified inputs:
+a stale binary (mtime), a truncated pack (full disk), and a corrupted pack (unverified transfer). Every one
+looked like a real result and consumed hours. Inputs are now hashed before use; that check costs one
+command and would have prevented all of them.
+
 ## 6. Open
 
 1. **Why does mixing degrade below both pure tiers?** Not disk, not truncation, not the offline path, not
