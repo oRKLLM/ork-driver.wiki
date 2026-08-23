@@ -1,0 +1,126 @@
+# Exp-2026-08-23 — W4A4 perplexity journey (LIVE DRAFT)
+
+**Status: IN PROGRESS.** Kept as a running log because this investigation produced more retracted numbers
+than final ones, and the retractions are the useful part — each one came from a measurement-harness defect
+that looked exactly like a real result.
+
+---
+
+## 1. What actually shipped (measured, board, full 6132-token runs)
+
+| lever | PPL | cost |
+|---|---|---|
+| W4A4 baseline (no clipping) | 22.817 | — |
+| + activation MSE clipping | 18.053 | **-20.9%**, zero bytes |
+| + weight MSE clipping | **17.332** | -3.3% more, zero bytes |
+| int8 reference (same text) | 12.350 | 2x memory |
+
+The two clips recover **45% of the int8->W4A4 NLL gap** and cost nothing in storage or compute.
+Independently reproduced later by bisect on a 255-token screen: 37.04 (pre-clip) -> 24.53 (post-clip),
+-33.8%. Direction and rough magnitude agree across two different samples and two binaries.
+
+**Rejected with numbers:**
+- fp32 GPTQ factorisations: +7.2% PPL for 1.5x pack speed. Gated OFF, measurement recorded in the gate.
+- per-group int4 scales: -1.26% PPL for +5.7% pack size. Poor trade for a memory-motivated format.
+
+---
+
+## 2. The W/A decomposition (the finding that directed everything else)
+
+`ORK_W4A4_DIAG` splits a weight's matmul error into its weight and activation halves. Measured on 14
+weights: **mean A/W = 0.97** (range 0.75-1.19) — parity, not the activation dominance predicted. The two
+are INDEPENDENT: they add in quadrature (predicted 0.2074 from the halves, measured 0.2066).
+
+Consequence: neither half alone gets near int8, and improving one by X% moves the total by ~half that.
+This is what killed per-group scales before they were built (weight-side only, capped at ~35%) and what
+promoted activation clipping to first place.
+
+**Later refinement:** the ranking that motivated "selective per-layer precision" came from this diagnostic
+measured against RTN weights. The pack's own `qerr` metric (diag(H)-weighted, against FINAL GPTQ weights)
+disagrees and shows the distribution is nearly FLAT — ranks 3-16 span 0.1980..0.1882, under 5%. Only two
+`attn_output` weights stand out. **Selective per-layer precision has a weak premise on this model.**
+
+---
+
+## 3. Rotation is not optional, and the tier set is incoherent
+
+Measured on the 255-token screen (all offline, same binary, paired):
+
+| config | PPL | note |
+|---|---|---|
+| pure W4A4 (all rotated) | 15.901 | |
+| mix a ROTATED higher-precision layer | 15.967 | **+0.41%** |
+| mix an UNROTATED int8 layer | 16.348 | **+2.8%** |
+| all int8 (all unrotated, consistent) | 12.029 | |
+
+All-rotated is fine. All-unrotated is fine. **Mixing is worse than either.** The unrotated variant added
+MORE precision and was 7x worse, so rotation — not precision — dominates. **Rotation accounts for ~85% of
+the mixing penalty.**
+
+Corroborated by the QuaRot literature, which inserts rotations in matched pairs across the residual stream
+— though NOTE the mechanism does not transfer directly: ork-driver's rotation was verified **local** (every
+activation site rotates a private copy, `memcpy` then FWHT; `src1` is never mutated), so there is no
+unmatched rotation to explain it. **The mixing regression is still unexplained.**
+
+Also measured: **rotated i4a8** (rotated int4 weights, int8 activations) has error equal to the WEIGHT-ONLY
+error — 0.1578 vs W-only 0.1576, three decimals, every weight. int8 activations remove the activation half
+entirely. Mean -28.6% vs W4A4 at zero storage cost.
+
+**i4a8 caveat (why it is not a free win):** it inflates int4->int8 into IOVA, and under multi-domain
+streaming that repeats per domain swap. Measured inflate throughput: **1.44 GB/s scalar, 21.8 GB/s NEON
+(15.2x, bit-exact)** — a 0.4 GiB int4 model inflates in **59 ms** with NEON vs 898 ms scalar. Against a
+512-token prefill (int8 2.84 s vs W4A4 4.79 s), int8+inflate = 2.90 s, still **1.65x faster than W4A4**
+even re-inflating the whole model every forward. Affordable IF the inflate loop is NEON.
+
+---
+
+## 4. Infrastructure built along the way
+
+- **orkpack v6**: the PACK decides each weight's route (DT_I4_NATIVE / DT_I4 / DT_I8), not a global env
+  knob. Entry gains `qerr` — the diag(H)-weighted relative error measured at GPTQ finalize — so re-tiering
+  is a pure function of the file (`ORK_PACK_RANK` prints it worst-first with the MiB each promotion costs).
+- **v7 (IN PROGRESS)**: `DT_I8_ROT`, a rotated int8 tier, so promotion no longer leaves the rotated regime.
+  **NOT WORKING YET** — GPTQ finalize re-packs unconditionally at int4 and ignores the width, so the pack
+  comes out byte-identical to pure int4 and any PPL from it is meaningless.
+- **Off-board pack builds**: 12.9 min -> 1.2 min (10.8x) on an M5 Max VM, validated equivalent (VM-built
+  pack 17.021 vs board-built 17.332, full run). Enabled by an offline no-device context in ork-driver.
+- **`ppl_screen.sh`**: two-tier PPL. ~40 s screen for iteration (tracked the full run to 0.16%), `--full`
+  as the release gate. Now prints binary build time + backend hash on every run.
+- **`ORK_MM_CHECK`** (one matmul vs an exact reference) and **`ORK_ACT_TRACE`** (residual-stream
+  fingerprint per matmul, to localise divergence).
+
+---
+
+## 5. Retracted numbers, and what caused each
+
+Recording these because every one looked like a real result at the time.
+
+| retracted | cause |
+|---|---|
+| "per-group costs 1.18x runtime" | measured a hand-built proxy chain, not the shipped grouped path (real: 13.2x, later fixed to 26.6x) |
+| "W4A4 regression 17.23 -> 24.53" | **`rsync -a` preserves mtimes** -> cmake skipped the rebuild -> measured a stale binary while believing the code had changed. Silent; the build prints success. |
+| "offline path diverges from NPU by 8%" | same stale binary |
+| "selective per-layer -0.86%" | same stale binary |
+| "int8 pack path is broken (26.28)" | **VM disk 99% full** -> truncated pack (612.9 MiB claimed, 295 MiB written). The build reported `rc=3` and I scored it anyway. |
+| "17.2268 is unattributable" | it was a v5 pack under v6 code: rejected as stale-format, repacked inline at M=1 |
+| "rotated w8a8 = 18.04" | finalize ignores the new width; the pack was all-int4 |
+
+**The pattern:** every wrong conclusion came from the measurement apparatus, not the model. Three fixes now
+in place — `--no-t` on sync, provenance printed per run, and a disk check before trusting a pack.
+
+---
+
+## 6. Open
+
+1. **Why does mixing degrade below both pure tiers?** Not disk, not truncation, not the offline path, not
+   the activation cache (type-guarded), not weight corruption (non-promoted weights bit-identical across
+   packs; promoted ones measurably better), not error bias (+0.095 vs -0.064), not rotation escaping the
+   matmul (verified local). `ORK_ACT_TRACE` localises the first divergence to the op immediately after the
+   first promoted weight, growing to 5.4% two layers later — but divergence from the pure run is NOT error,
+   since the promoted layer is genuinely more accurate.
+   **Next instrument:** an fp32 reference forward via `ggml_backend_sched_eval_callback` (fires for every
+   node regardless of backend), so activations can be compared against truth rather than against each other.
+2. **Finish `DT_I8_ROT`** — teach GPTQ finalize the tier width.
+3. **int8 via pack (13.23) vs int8 from source (12.03)** — a ~10% same-tier round-trip gap, unexplained.
+4. **`ork_i4_mm_run_grouped` is ~13x off its own achievable dispatch cost**, and ~2.9 ms per int4 submit at
+   M=128 is ~17x the documented 167 us floor — a tax on EVERY int4 matmul, unrelated to any of the above.
