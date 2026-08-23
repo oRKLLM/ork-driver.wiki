@@ -800,16 +800,52 @@ reaches `Q4_0`, let alone passes it. This is a ceiling, not a gradient.
 hand-built proxy chain, not the shipped path.) That is bad, but it is a dispatch/layout problem with known
 mitigations, whereas the granularity gap cannot be clipped, rotated or error-fed away.
 
-**Work items, cheapest first:**
-1. **Price the quality win before optimising the cost.** Build one grouped pack (G=32, G=64, G=128) and
-   score it offline. If G=32 does not close most of the +4.12 → +1.22 gap, the whole tier is mis-diagnosed
-   and this stops here. One pack build + one screen each; hours, not days.
-2. **Find where the 283x goes.** `ork_i4_mm_run_grouped` is already flagged (Tier 4 note) as ~13x off its own
-   achievable dispatch cost, and ~2.9 ms per int4 submit at M=128 is ~17x the 167 µs floor. Those two may be
-   the same bug.
-3. **Group size vs cost curve.** G=128 is 4x fewer scales than G=32 and may capture most of the quality at a
-   fraction of the overhead — the scales are per-(channel, K-group), so the layout cost scales with K/G.
-4. Only then: the dispatch/layout work to make the winning G affordable.
+### MEASURED (2026-08-23): item 1 done — granularity is worth 38%, and it is HALF the gap
+
+| config | PPL | excess over bf16 |
+|---|---|---|
+| CPU Q4_0 (target) | 12.9964 | +1.22 |
+| **G=32 GPTQ** | **14.3428** | **+2.56** |
+| per-channel GPTQ (prior control) | 15.9011 | +4.12 |
+| G=32 RTN | 16.6911 | +4.91 |
+| per-channel RTN | 26.2782 | +14.50 |
+
+**G=32 cuts quantisation error 38%** (+4.12 → +2.56, PPL -9.8%) for **+24% disk** (191 vs 154 MiB), 2 min to
+build. Confirmed as the largest single quality lever measured.
+
+**But it is roughly HALF the gap, not the whole ceiling** — `Q4_0` remains 2.1x better on excess error, so
+the original framing of this tier was over-attributed and is corrected here.
+
+**GPTQ and granularity are complements that overlap heavily.** Each alone takes 26.28 to ~16 (-37 to -40%);
+together to 14.34 (-45%). They attack the same error source, so they do not add linearly. Note **G=32 RTN
+(16.69) is WORSE than per-channel GPTQ (15.90)** — a fine grid does NOT make GPTQ redundant.
+
+### The other half is probably ACTIVATION WIDTH — and testing it is BLOCKED
+
+`Q4_0` is effectively **W4A8**: ggml quantises activations to Q8_0 (8-bit, per-block scales) for the dot
+product. Ours is W4A4. Section 2 of the PPL-journey log established that the weight and activation error
+halves are **at parity and independent**, which predicts almost exactly the 2x that remains. That is prior
+evidence, NOT a new measurement — the direct test could not be run:
+
+**`grouped scales + int8 activations` is structurally unsupported today.** The grouped branch hardcodes
+4-bit activation quant (`s = mx/7.0f`, clamp `[-8,7]`, or `ork_i4_scale_mse` which is a 4-bit search) and
+dispatches to `ork_i4_mm_run_grouped`, which is int4-weights-only. A G=32 + rotated-i4a8 pack builds fine
+and then refuses at run: `grouped W4A4 run REFUSED (K=1024 N=6144 G=32 M=64)`. The refusal is correct
+behaviour — it declines rather than emitting garbage.
+
+**Prerequisite for settling this: a grouped INT8 run path** — per-group accumulation with int8-container
+weights and int8 activations. Until it exists, the second half of the gap stays a hypothesis.
+
+**Work items, revised:**
+1. ~~Price the quality win.~~ **DONE** — 38%, above.
+2. **Grouped int8 run path** (new, and now the critical one): per-group accumulate with int8 weights +
+   int8 activations, so W4A8+G=32 can be measured against `Q4_0`'s +1.22. Decides whether the remaining
+   2x is activations or something unidentified.
+3. **Group size vs cost curve** (G=64, G=128). G=128 is 4x fewer scales and may hold most of the quality;
+   the scale array is per-(channel, K-group), so both disk and layout cost scale with K/G.
+4. **Find where the 283x goes.** `ork_i4_mm_run_grouped` is ~13x off its own achievable dispatch cost and
+   ~2.9 ms per int4 submit at M=128 is ~17x the 167 us floor. Possibly one bug. Sequence AFTER 2 so the
+   int8 path is optimised at the same time.
 
 **Interaction.** Orthogonal to Tier 15 (orkpack-native loader) and to the `Sn>1` int4 M-ceiling (Tier 14),
 but it lands on the same `ork_i4_mm_run_grouped` path as item 2, so sequence 2 before 4.
