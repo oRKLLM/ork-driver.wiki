@@ -71,37 +71,70 @@ only ever feed W8A8. There is then no 4-bit MAC for a rotation to protect. Conve
 needs raw symmetric int4, which is incoherent unrotated — hence Hadamard. Pack formats differ too:
 `ORKPACK_DT_I4` (4) vs `ORKPACK_DT_I4_NATIVE` (5).
 
-## GPTQ wired (2026-08-22) — and why there is no PPL verdict yet
+## GPTQ: two-phase calibration, and the verdict (2026-08-22)
 
-`ork_i4_gptq` is implemented and validated (H=I reproduces RTN byte-for-byte; structured H gives
-0.60x RTN error), and `ORK_GPTQ` now gates a drop-in code/scale swap in the native-W4A4 pack. The
-path is confirmed live:
+**GPTQ works.** qwen3.5-0.8B, ork_ppl, 6 x 512-token windows, 3066 scored tokens:
 
-```
-[ORK GPTQ] blk.0.ssm_out.weight K=2048 N=1024 M=4 damp=0.01 -> GPTQ codes (91.9 s)
-```
+| config | PPL | vs RTN |
+|---|---|---|
+| int8 (W8A8) | **19.43** | — |
+| W4A4 + Hadamard, RTN | 49.17 | — |
+| **W4A4 + Hadamard, GPTQ** | **38.19** | **-22.3%** |
 
-**A PPL comparison was NOT run, because it would be misleading.** Two blockers, both measured:
+Still 1.97x int8, so native W4A4 is not competitive yet — but the mechanism is proven end-to-end on
+a real model, which it never was before.
 
-1. **The calibration Hessian is rank-starved.** `rank(H) <= M`, and `build_orkpack()` runs the
-   convert pass at **M=4** — deliberately, justified in-comment by "the pack is pure-CPU weight
-   tiling (M-independent)", which GPTQ invalidates. Rank-4 against K=1024..3584 means damping
-   swamps the null space and GPTQ **degenerates to RTN**. Comparing that to RTN would show no
-   difference and read as "GPTQ doesn't help" — a wrong conclusion from a broken setup.
-   `ORK_GPTQ_CALIB` (default 512 under ORK_GPTQ) raises it, but **one batch can never exceed rank
-   M**, so K=3584 stays deficient at any batch size the submit path tolerates.
-2. **Cost.** ~92 s per K=2048 weight, scaling as K^3 (~500 s at K=3584) — three O(K^3)
-   factorisations each. A full-model pack is multi-hour before measurement even starts.
+### Two-phase was necessary, not an optimisation
 
-### The remaining architectural gap
+`rank(H) <= samples`, and ork-driver quantizes a weight on FIRST USE — one batch. The convert pass
+runs at M=4, so single-shot calibration gives a **rank-4** Hessian against K up to 3584: damping owns
+the null space, `H^-1 ~ I/lambda` there, the propagation row is zero, and GPTQ **silently degenerates
+to RTN**. A PPL comparison in that state would have shown ~nothing and read as "GPTQ doesn't help".
 
-Real GPTQ accumulates H over **many** calibration batches, then quantizes. ork-driver quantizes
-**on first use**, which structurally cannot express that: by the time the weight is needed, only
-one batch has been seen. Closing it means a two-phase pack — a calibration sweep that accumulates
-H per weight, then a quantize pass — which is a genuine change to the pack path, not a knob.
+So: phase 1 registers each weight and accumulates `H = (A*R)^T (A*R)` over every forward (RTN codes
+only so the passes have something to compute with; persist skipped); phase 2 re-reads, re-rotates,
+runs GPTQ against the accumulated H, re-packs and persists that.
 
-Until then `ORK_GPTQ` is honest infrastructure: correct, tested, off by default, and documented as
-not-yet-useful rather than quietly shipped as a win.
+### The batch count is DERIVED, not configured
+
+It was briefly `ORK_GPTQ_NBATCH`. That is a knob whose correct value is computable — and one that
+fails silently — so the backend now reports the largest registered K and the caller feeds windows
+until `rows >= K`. On this model that is 3584 rows, where the hand-picked value gave 2048, leaving
+the 24 `ffn_down` weights at **57% rank**. The knob was hiding a bug.
+
+### Pack cost: 45 min -> 17 min
+
+A 45-minute pack is not a tool anyone iterates with. Two fixes, both "the access pattern, not the
+algorithm" — the same defect class found three times in this quantizer:
+
+| phase | was | now | fix |
+|---|---|---|---|
+| 1 (Hessian) | ~16 min | ~4 min | rank-1-per-row streamed all of H per row (98 MiB x 512 = 50 GiB/weight/batch). Now rank-B blocked, block held transposed for unit-stride, lower triangle only |
+| 2 (quantize) | 29.1 min | 13.0 min | parallel across WEIGHTS in chunks of 4 (inner loops are short at small K so cores idled); pack+persist stay serial since the NPU pack is not thread-safe |
+
+**PPL is 38.1931 either way — identical to four decimals**, so the blocking is numerically
+equivalent, not merely close.
+
+Earlier, `ork_i4_gptq` itself got **10.7x** (92 s -> 8.6 s at K=2048) from the same class of fix:
+a stride-K column walk in the inverse product, and a `chol_upper` that did two column walks and
+turned out to be deletable entirely (the upper factor is the transpose of the lower one).
+
+### Remaining headroom, ranked
+
+1. **Activation quantization is untouched** — and in W4A4 it is usually the dominant error term. It
+   is still plain per-row `absmax/7`: after rotation the row is ~Gaussian, so absmax over K=3584
+   lands ~3.6 sigma and the step is ~0.51 sigma, spending most of the 4-bit range on tails. An
+   MSE-optimal clip should be a large, cheap win. **Diagnose first** — split the 38.19 into W-error
+   vs A-error offline before spending anywhere else.
+2. **Full-rank calibration** — free now that the count derives itself; one repack.
+3. **Per-group scales (group=128)** — the biggest single quality lever and already supported by
+   `ork_i4_gptq`, but needs a pack-format change (`[N]` -> `[N x K/128]`) and costs K/G submits/core,
+   i.e. it trades further into the axis W4A4 is already losing.
+4. **Calibration data** — the llama.cpp README is narrow-domain AND is the same text PPL is measured
+   on, so 38.19 carries a mild optimistic bias. Standard practice is ~262k rows; we use 3584.
+
+Not worth it: **act-order** is likely redundant with the Hadamard rotation (it exists to handle
+outlier-dominated importance, which rotation flattens); **damp** is second-order.
 
 ## Doc drift found
 
