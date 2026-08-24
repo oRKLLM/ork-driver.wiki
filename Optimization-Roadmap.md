@@ -904,11 +904,25 @@ containers at load (~3 GiB on 27B), plus a `Bf` threshold of 4096 against the lo
 domain overflowed in the first place. Now a single driver-side authority, `ork_w_resident_bytes`
 (ork-driver `587efff`, consumer `95255a418`); mixed 27B plans 16 domains, was 12.
 
+**PRIME SUSPECT (2026-08-24): our own SRAM kernel.** The board runs `6.1.115-vendor-rk35xx-sram` —
+`CONFIG_ROCKCHIP_RKNPU_SRAM=y` plus a source patch, both ours. That config makes the driver map the 956 KB
+on-chip SRAM into the IOMMU domain, which with MULTIPLE domains must be moved per switch — landing in
+`rknpu_iommu_domain_get_and_switch`, exactly the function that times out. It also explains what nothing else
+did: single-domain models never leak, and multi-domain fails on the SWITCH rather than the allocation. So
+the "kernel-side, not ours" framing above may be wrong. See
+[Exp-2026-08-23 §5S](Exp-2026-08-23-W4A4-PPL-Journey).
+
 **Work items:**
+0. **BISECT against the stock kernel** — `/boot/RESTORE_STOCK_KERNEL.sh`, two symlink flips, idempotent,
+   microSD rescue documented. Leak gone on stock => it is ours. Leak persists => genuine vendor behaviour.
+   This is now item ZERO: it decides whether anything below is even the right investigation.
+0b. **Read `drivers/rknpu`.** Every conclusion so far was inferred from stack traces and dmesg; the vendor
+   source is public and the .239 VM has the toolchain. Turns "the switch times out" into why.
+0c. **Recover what our kernel patch changed.** `.prepatch-bak` exists with no record of the diff — a source
+   modification to the driver under test, undocumented, is a hidden variable in every board measurement.
 1. **Measure the per-run leak rate properly.** Three attempts failed — a wrapping `dmesg` ring used as a
    cumulative counter, a single-domain control for a multi-domain bug, and a self-inflicted hang. Protocol:
-   `dmesg -C` before each run, count after; arms = successful vs failed, single- vs multi-domain. Everything
-   below is unprioritisable without this.
+   `dmesg -C` before each run, count after; arms = successful vs failed, single- vs multi-domain.
 2. **Reduce switch pressure at teardown.** If the timeout is contention-driven, freeing weights grouped by
    domain (rather than in wcache order) collapses ~N_weights switches to ~N_domains. Cheap to try, and it
    does not fight the kernel — it just asks for fewer switches.
