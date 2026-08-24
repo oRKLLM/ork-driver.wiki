@@ -1,0 +1,12 @@
+diff --git a/drivers/rknpu/rknpu_job.c b/drivers/rknpu/rknpu_job.c
+index 57d67d81f7d5..30c75362db0f 100644
+--- a/drivers/rknpu/rknpu_job.c
++++ b/drivers/rknpu/rknpu_job.c
+@@ -718,6 +718,7 @@ static void rknpu_job_timeout_clean(struct rknpu_device *rknpu_dev,
+ 				spin_unlock_irqrestore(&rknpu_dev->irq_lock,
+ 						       flags);
+ 
++				rknpu_iommu_domain_put(rknpu_dev); /* #patch: reap the domain ref this timed-out job leaked (job_done/job_abort put; timeout_clean forgot) -> fixes multi-domain switch wedge */
+ 				do {
+ 					schedule_work(&job->cleanup_work);
+ 

@@ -1,0 +1,2 @@
+1cd878b3ac49 arm64: dts: rockchip: yy3588: drop non-existent SPI NOR flash
+1cd878b3ac49a64e4f1a6b318fb55c9e6cd686cb

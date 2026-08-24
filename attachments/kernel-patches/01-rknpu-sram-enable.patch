@@ -1,0 +1,40 @@
+diff --git a/arch/arm64/boot/dts/rockchip/rk3588s.dtsi b/arch/arm64/boot/dts/rockchip/rk3588s.dtsi
+index 677afe4c5abf..db7af7e9d56f 100644
+--- a/arch/arm64/boot/dts/rockchip/rk3588s.dtsi
++++ b/arch/arm64/boot/dts/rockchip/rk3588s.dtsi
+@@ -3510,6 +3510,7 @@ pvtm@4 {
+ 
+ 	rknpu: npu@fdab0000 {
+ 		compatible = "rockchip,rk3588-rknpu";
++		rockchip,sram = <&rkvdec0_sram>;
+ 		reg = <0x0 0xfdab0000 0x0 0x10000>,
+ 		      <0x0 0xfdac0000 0x0 0x10000>,
+ 		      <0x0 0xfdad0000 0x0 0x10000>;
+@@ -4280,7 +4281,6 @@ rkvdec0: rkvdec-core@fdc38000 {
+ 		rockchip,core-mask = <0x00010001>;
+ 		rockchip,task-capacity = <16>;
+ 		rockchip,taskqueue-node = <9>;
+-		rockchip,sram = <&rkvdec0_sram>;
+ 		/* rcb_iova: start and size 1M@4095M */
+ 		rockchip,rcb-iova = <0xFFF00000 0x100000>;
+ 		rockchip,rcb-info = <136 24576>, <137 49152>, <141 90112>, <140 49152>,
+@@ -4334,7 +4334,6 @@ rkvdec1: rkvdec-core@fdc48000 {
+ 		rockchip,core-mask = <0x00020002>;
+ 		rockchip,task-capacity = <16>;
+ 		rockchip,taskqueue-node = <9>;
+-		rockchip,sram = <&rkvdec1_sram>;
+ 		/* rcb_iova: start and size 1M@4094M */
+ 		rockchip,rcb-iova = <0xFFE00000 0x100000>;
+ 		rockchip,rcb-info = <136 24576>, <137 49152>, <141 90112>, <140 49152>,
+@@ -6941,10 +6940,7 @@ syssram: sram@ff001000 {
+ 		ranges = <0x0 0x0 0xff001000 0xef000>;
+ 		/* start address and size should be 4k algin */
+ 		rkvdec0_sram: rkvdec-sram@0 {
+-			reg = <0x0 0x78000>;
+-		};
+-		rkvdec1_sram: rkvdec-sram@78000 {
+-			reg = <0x78000 0x77000>;
++			reg = <0x0 0xef000>;
+ 		};
+ 	};
+ 
