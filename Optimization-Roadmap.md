@@ -880,6 +880,49 @@ separate investigation from the tier above and should not gate it.
 **Interaction.** Orthogonal to Tier 15 (orkpack-native loader) and to the `Sn>1` int4 M-ceiling (Tier 14),
 but it lands on the same `ork_i4_mm_run_grouped` path as item 2, so sequence 2 before 4.
 
+## <a name="tier-17"></a>Tier 17 — Multi-domain teardown leaks IOVA until reboot ⬜ **BLOCKER for >4 GiB models**
+
+**Symptom.** A >4 GiB model can be measured ONCE per boot. Fresh board: 27B loads 400/400 and scores. After
+a few runs the same command dies at ~40 weights with `RKNPU: failed to allocate IOVA: -12`, on a board with
+12 GiB free. Only a reboot restores it. Single-domain models never show it.
+
+**Mechanism (kernel evidence, [Exp-2026-08-23 §5R](Exp-2026-08-23-W4A4-PPL-Journey)):**
+`rknpu_gem_object_destroy` calls `rknpu_iommu_domain_get_and_switch` — the driver picks the object's domain
+on destroy. Under multi-domain teardown churn that switch TIMES OUT
+(`switch iommu domain time out, id: 1`); the unmap then runs against the wrong domain, trips
+`WARN_ON(unmapped != size)` in `__iommu_dma_unmap`, and **that IOVA is never reclaimed** — it outlives the
+process and accumulates until reboot.
+
+**The unmap-after-failed-switch is KERNEL-side.** Userspace can reduce switch pressure; it cannot make that
+unmap correct. Confirmed the hard way: activating the domain caller-side before destroy (on the wrong
+theory that MEM_DESTROY does not) DEADLOCKS — two switches race, the process enters uninterruptible `D`
+state, and `timeout` cannot kill it. Reverted; do not re-apply.
+
+**Already fixed (the half that was ours).** The domain sizer under-counted mixed-precision packs — one
+global `qbits` instead of per-entry dtype, missing the 2x on int4-on-disk weights that inflate to int8
+containers at load (~3 GiB on 27B), plus a `Bf` threshold of 4096 against the loaders' 10752. That is why a
+domain overflowed in the first place. Now a single driver-side authority, `ork_w_resident_bytes`
+(ork-driver `587efff`, consumer `95255a418`); mixed 27B plans 16 domains, was 12.
+
+**Work items:**
+1. **Measure the per-run leak rate properly.** Three attempts failed — a wrapping `dmesg` ring used as a
+   cumulative counter, a single-domain control for a multi-domain bug, and a self-inflicted hang. Protocol:
+   `dmesg -C` before each run, count after; arms = successful vs failed, single- vs multi-domain. Everything
+   below is unprioritisable without this.
+2. **Reduce switch pressure at teardown.** If the timeout is contention-driven, freeing weights grouped by
+   domain (rather than in wcache order) collapses ~N_weights switches to ~N_domains. Cheap to try, and it
+   does not fight the kernel — it just asks for fewer switches.
+3. **Quiesce before teardown.** The switch times out because the NPU is busy; an explicit drain/reap before
+   the free sweep may let every switch succeed. `ork_dom_flush_if_dirty` already exists for the submit path.
+4. **Fewer domains.** The sizer fix INCREASED the count (12 -> 16) for correctness, which raises switch
+   pressure. Larger group sizes and fewer promoted weights cut residency and therefore domains — interacts
+   directly with [Tier 16](#tier-16), where G=256 W4A8 gives ~8x fewer buffers at equal quality.
+5. **Non-reboot reclaim (recovery, not fix).** `/sys/bus/platform/drivers/RKNPU/{bind,unbind}` with device
+   `fdab0000.npu` should tear down and rebuild the device's IOMMU domains in seconds. Untested — it needs an
+   operator decision, since a failed rebind costs the reboot we were avoiding.
+6. **Upstream it.** `drivers/accel/rocket` is the mainline open driver for this silicon; an unmap that
+   proceeds after its own domain switch failed is worth reporting either way.
+
 ## Progress log
 
 _(entries added as steps complete, newest first; each links to its experiment writeup)_
