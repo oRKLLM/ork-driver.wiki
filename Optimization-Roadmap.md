@@ -788,6 +788,38 @@ Requirements:
 4. Fail loudly if a weight is still loaded lazily after the eager pass (it means the pass missed a tensor the
    graph actually uses) — the same "loud on pack-miss" discipline as `ork_pack_miss_check`.
 
+**DESIGN CORRECTION (2026-08-24, user): residence must be an OP-LESS operation, and PLACEMENT belongs in
+the pack.** The first implementation attempt used a warmup decode to trigger residency as a side effect of
+computation. That is backwards, and the attempt failed three times in instructive ways — a graph walk found
+1 of ~400 weights (ggml hands the backend one SPLIT at a time, 641 of them), a `set_tensor` hook fired ZERO
+times (ORK_Weights holds only the ~11 MiB compute buffer; the weights live in CPU buffers, so ork never
+receives a per-tensor load event), and a 1-token warmup materialized nothing at all (M==1 is deliberately
+declined to the CPU). Each failure is a symptom of the same thing: residency is not a first-class operation.
+
+The right shape:
+
+```
+ork_pack_open(path)    -> index: name, K, N, dtype, AND placement
+ork_pack_reside(pack)  -> import/map every entry into its assigned domain.
+                          No graph, no ops, no submits.
+```
+
+1. **The pack carries placement** — per-entry domain id, tiling, group size — decided ONCE at pack time,
+   where the whole model is visible, instead of re-derived at runtime by a byte-balanced fill whose result
+   depends on visit order.
+2. **An op-less reside entry point** maps everything and returns. Its return IS the readiness event: no
+   callback plumbing, no warmup proxy, nothing to keep in sync.
+
+This subsumes several open problems rather than adding a feature:
+- **Non-deterministic domain layout** (the 46 vs 4 t/s coin-flip on 9B W4A8) — layout becomes a property of
+  the artifact, reproducible run to run.
+- **The n_domains > kernel-max bug** (2026-08-24: a 22.66 GiB footprint asked for 24 domains against the
+  driver's 16, filled 0..15, then EINVAL'd off the end) — a pack-time planner validates against
+  `RKNPU_MAX_IOMMU_DOMAIN_NUM` once and fails at BUILD time, not mid-inference at layer 48.
+- **The `Bf` auto-shed** (keep 22.66 GiB Bb-only vs 40 GiB with-Bf) — also a placement decision currently
+  made at runtime from a RAM-budget guess.
+- **Lazy loading**, which disappears by construction.
+
 **Why it is worth doing before more optimization work.** Every throughput number on a >4 GiB model is
 currently suspect, and the bigger the model the worse the distortion — which is exactly the regime the whole
 multi-domain effort exists to serve. It also removes the page-cache dependence that makes the same command
