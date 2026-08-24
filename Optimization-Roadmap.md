@@ -820,6 +820,31 @@ This subsumes several open problems rather than adding a feature:
   made at runtime from a RAM-budget guess.
 - **Lazy loading**, which disappears by construction.
 
+**GGUF compatibility (user, 2026-08-24): two roads, not one loader serving both.** A plain `.gguf` keeps
+working through **stock `llama_model_loader`**, simply without ork's optimizations — lazy, unaccelerated, or
+whatever today's path does. The orkpack-native loader is the *optimized* road and owes the GGUF path no
+byte-compatibility. This removes the hardest constraint from stage 2: the pack does not have to reconstruct
+a `gguf_context` faithfully enough for the stock loader, it only has to describe itself well enough for ork.
+
+**LANDED (2026-08-24): deterministic placement.** The planner is in (`ggml-ork` 7d002965f). Placement is
+computed once at pack open over the complete index, in canonical (layer, name) order, instead of
+incrementally in graph-visit order. Measured on Qwen3.6-27B — PPL bit-identical in all three tiers and the
+layout identical across repeated runs:
+
+| tier | domains | worst domain | PPL |
+|---|---|---|---|
+| W4A4 RTN | 11 | 1.06 GiB | 10.6780 |
+| W4A8 ra8 | 13 | 1.18 GiB | 10.4421 |
+| W4A8 G=512 | 13 | 1.77 GiB | 9.7485 (was filling 16) |
+
+**LANDED: residence is queryable and excluded from timings.** `ggml_backend_ork_residence` answers what is
+resident (from the wcache — an early version with hand-placed counters reported "0 weights" on a run with
+400, because it instrumented only the int8 resolve), and `ork_ppl` warms full-width before starting its
+clock. A 1-token warmup is useless here: M==1 is declined to the CPU and materializes nothing.
+
+**STILL OPEN:** the op-less `ork_pack_reside()` entry point, and stage 2's self-describing pack. Residence
+today is still triggered by running a real forward pass; the warmup makes that *measurable*, not *absent*.
+
 **Why it is worth doing before more optimization work.** Every throughput number on a >4 GiB model is
 currently suspect, and the bigger the model the worse the distortion — which is exactly the regime the whole
 multi-domain effort exists to serve. It also removes the page-cache dependence that makes the same command
