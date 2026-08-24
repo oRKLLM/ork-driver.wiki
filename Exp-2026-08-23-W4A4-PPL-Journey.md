@@ -865,3 +865,73 @@ was no pack at all, and self-healing an absent pack is deliberate behaviour. **A
 `SUCCESS: orkpack written` before scoring**, and prefer a script FILE piped to the host over nested
 `ssh … "sh -c \"…\""` quoting — this is the fifth silent-plausible-wrong-answer of the session and the
 second caused by shell mechanics rather than by code.
+
+## 5Q. Like-for-like at last: the quantiser is within 7% of Q4_0
+
+### The measurement that should have come first
+
+Four hypotheses were tested against the W4A4-vs-`Q4_0` gap before anyone measured the two quantisers on the
+same footing. Two of the four "findings" were my own measurement errors. `tools/re/ork_qerr.cpp` now does it
+directly — same tensors, same activations, fp64 reference, both schemes end to end.
+
+**Weight reconstruction** (relative Frobenius, mean over 6 real tensors):
+
+| scheme | error | vs Q4_0 |
+|---|---|---|
+| ggml Q4_0 | 0.08956 | — |
+| ours per-channel | 0.17824 | 1.99x |
+| ours G=32 | 0.10160 | 1.13x |
+| ours G=32 + rotation | 0.09678 | 1.08x |
+
+**Matmul level** — same activations (spiked Gaussian, 1% outliers x10; a clean Gaussian would flatter the
+unrotated schemes, since outliers are what rotation exists for), fp64 reference:
+
+| scheme | error | vs Q4_0 |
+|---|---|---|
+| **ggml Q4_0 (W4 x A8)** | **0.09144** | — |
+| ours per-channel W4A4 | 0.58207 | **6.4x** |
+| ours G=32 W4A4 | 0.20032 | 2.2x |
+| ours G=32 rotated W4A4 | 0.14252 | 1.56x |
+| **ours G=32 rotated W4A8** | **0.09809** | **1.07x** |
+
+### What it establishes
+
+**The chain is coherent and every lever appears in the right order and magnitude.** Per-channel W4A4 starts
+at 6.4x `Q4_0`; grouping takes it to 2.2x, rotation to 1.56x, int8 activations to **1.07x**. Rotation still
+helping at G=32 is independently confirmed here, matching the PPL result that refuted the antagonism idea.
+
+**Activation width is the dominant remaining lever for W4A4** — 0.14252 -> 0.09809, a 31% cut, larger than
+anything else outstanding. That vindicates the i4a8 / W4A8 direction despite its small PPL gain.
+
+**The 3.4x "chasm" of 5O was mostly per-channel granularity plus 4-bit activations.** Fix both and the
+numerical deficit is 7%.
+
+### RETRACTED from 5N/earlier this section
+
+Comparing our **matmul** error (0.027, real activations) against `Q4_0`'s **weight** error (0.0887) and
+concluding ours was better was **invalid** — different quantities. The dot product averages independent
+per-element errors, so both shrink; measured properly `Q4_0`'s matmul error is 0.09144, not the ~0.01 that
+was speculated. Any claim resting on that comparison is void.
+
+Note also the absolute values here do NOT match the real-activation `ORK_MM_CHECK` numbers (0.027 for
+W4A8): the synthetic distribution differs. Only the within-table ordering is meaningful.
+
+### The NEW open question, and it is a better one
+
+Our best config is **1.07x** `Q4_0` at the matmul level but **1.84x** on excess perplexity. A 7% numerical
+gap does not obviously produce an 84% quality gap. Candidate confounds, none yet tested:
+- `Q4_0` quantises `token_embd`; our run leaves it bf16 — we hold an advantage there and still lose.
+- `llama-quantize` keeps `output.weight` at higher precision for Q4_0 mixes.
+- Perplexity responds superlinearly to error, and is driven by worst-case tokens rather than mean error —
+  the mean matmul error may simply be the wrong statistic.
+- Per-matmul error does not compound with depth (measured flat, 0.008-0.041 across 24 layers, near-zero
+  bias), so accumulation is ruled out.
+
+**A tail statistic, not a mean, is the next thing to measure**: the worst-case per-token or per-channel
+error, since that is what perplexity punishes.
+
+### Tooling added
+
+- `tools/re/ork_qerr.cpp` — weight and matmul reconstruction error, ours vs ggml, any GGUF. No NPU.
+- `ORK_MM_CHECK` now fires on the **grouped** path too; it returned before the check, so it silently printed
+  nothing for every grouped pack and looked like a probe with no findings.
