@@ -1008,7 +1008,7 @@ _(entries added as steps complete, newest first; each links to its experiment wr
 - 2026-06-13 — **Tier 1a done:** [CPU-affinity pinning](Exp-2026-06-13-CPU-Affinity-Pinning) (ork-driver `34b539e`). Root cause = workers on little cores; `mc_prof` 3-core prefill scaling 1.11×→1.92×, int4 prefill 3.66→5.73.
 - 2026-06-13 — roadmap created from the [RKNN apples-to-apples](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN) findings.
 
-## <a name="tier-18"></a>Tier 18 — Core-partition the precision modes (2/1 split) to eliminate transition resets ⬜ **UNPROVEN — needs one experiment**
+## <a name="tier-18"></a>Tier 18 — Core-partition the precision modes (2/1 split) to eliminate transition resets ⬜ **UNPROVEN — and lower priority than the 12x throughput gap below**
 
 **The idea (user, 2026-08-24).** A mixed-tier model ping-pongs the NPU between the int4 and int8 chain
 pipelines and pays a device-wide `ACT_RESET` at every handoff. Instead of alternating *in time* on the same
@@ -1044,12 +1044,32 @@ workers already do.)
 
 ### What is NOT established — read this before costing the work
 
-**The prize may be far smaller than "160 x 105 ms = 16.8 s".** Removing *all* 160 resets
-(`ORK_XSPEC_NORESET=1`) moved the scored wall clock by only **4.9 s** (156.9 -> 152.0 s), not ~16.8 s. The
-likely explanation is that much of the 105 ms is the NPU *draining* inside the reset ioctl — time that is
-paid elsewhere when the reset is removed, not saved. Until that is decomposed, treat 16.8 s as
-time-spent-inside-the-ioctl, **not** recoverable headroom. (That 4.9 s is also confounded: the arms differed
-in `ORK_DEBUG_RESET` stderr volume, and same-config run-to-run spread is ~9.5 s / 6%.)
+**The prize is REAL and ~9.4%, measured n=3 interleaved** (an earlier single-sample reading suggested only
+4.9 s and is retracted — it was variance):
+
+| arm | scored (s), 3 runs | mean | vs baseline |
+|---|---|---|---|
+| baseline | 169.4, 154.2, 159.9 | 161.2 | — |
+| `ORK_XSPEC_NOCLEAR=1` | 159.1, 164.6, 165.8 | 163.2 | +2.0 s — indistinguishable |
+| `ORK_XSPEC_NORESET=1` | 143.1, 146.6, 148.7 | **146.1** | **-15.1 s** |
+
+All three no-reset runs fall below all three baselines, and 15.1 s closely matches the 16.8 s measured
+*inside* the reset ioctls — so the reset time is recoverable, not drain that gets paid elsewhere. Same-config
+spread is ~15 s, which is why n=1 comparisons on this workload are worthless; use >=3 interleaved.
+
+**Domain swapping is NOT a cost here and must not be blamed for it.** Telemetry (`ORK_DOM_PROFILE=1`) on the
+27B G=512 run: **12 real switches for the whole run, all first-touch (one-time `bcreate`), 26.7 ms total,
+ZERO steady-state swaps** — 0.012% of a 220.9 s run. The layer-aligned domain layout means each domain is
+entered once and never revisited. The "multi-domain is swap-bound" finding from the 9B W4A8 era does not
+apply to this workload; do not reach for it as an explanation without re-measuring.
+
+**The real throughput mystery is unexplained.** The NPU path scores 63 tokens in 220.9 s (G=512) or ~161 s
+(mixed-tier) where the CPU does it in **18.0 s** — a ~12x slowdown — and it is NOT resets (G=512 pays only
+2) and NOT domain swaps (12, one-time). A plausible contributor is that the grouped path multiplies submits:
+`ork_i8_mm_run_grouped` builds `Sn x SG` views with `SG = K/G`, so K=17408 at G=512 is 34 group-submits per
+matmul x 64 `ffn_down` layers — but even ~2200 extra submits at the 167 us floor is only ~0.4 s, so that
+does not close the gap either. This is the open question, and it dwarfs Tier 18: a 9.4% reset saving is
+irrelevant next to a 12x gap. Profile it (`ORK_PROFILE=1`, per-section) before optimizing anything here.
 
 **`percore_mode_probe` does not yet answer the question.** It alternates an int8 chain and an int4 chain
 across two cores with the reset suppressed, and validates `A=B=1 => C==K`. Its **positive control** — same
