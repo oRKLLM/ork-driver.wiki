@@ -935,3 +935,80 @@ error, since that is what perplexity punishes.
 - `tools/re/ork_qerr.cpp` — weight and matmul reconstruction error, ours vs ggml, any GGUF. No NPU.
 - `ORK_MM_CHECK` now fires on the **grouped** path too; it returned before the check, so it silently printed
   nothing for every grouped pack and looked like a probe with no findings.
+
+## 5R. The multi-domain IOVA leak: mechanism found, fix only half ours
+
+27B could not be measured twice in a row. A freshly booted board loaded 400/400 weights and
+scored; after a few runs the same command died at ~40 weights, and only a reboot restored it. Three
+separate things turned out to be tangled together here, and two of the three "findings" along the way were
+measurement errors of mine.
+
+### What is PROVEN (kernel evidence)
+
+1. `rknpu_gem_object_destroy` calls `rknpu_iommu_domain_get_and_switch` — **the driver selects the object's
+   domain on destroy itself** (from `/proc/<pid>/stack` of a hung process).
+2. That switch TIMES OUT: `RKNPU: switch iommu domain time out, failed to switch iommu domain, id: 1`.
+3. `WARN_ON(unmapped != size)` fires in `__iommu_dma_unmap` ← `iommu_dma_unmap_sg` ←
+   `rknpu_gem_object_destroy` — the unmap frees fewer bytes than asked.
+4. Later allocations fail `RKNPU: failed to allocate IOVA: -12` in `rknpu_gem_get_pages`, on a board with
+   **12 GiB free** and ork's own counter reporting the domain at 1085 MB of a 3900 MB ceiling.
+5. Single-domain models (0.8B) never show it. Only multi-domain (27B) does.
+
+**Mechanism:** multi-domain teardown needs a domain switch per object; under that churn a switch times out;
+the unmap then runs against the wrong domain; the IOVA is never reclaimed; it outlives the process and
+accumulates until reboot. Consistent with every observation, including why the 0.8B is immune.
+
+**The unmap-after-failed-switch is KERNEL-side.** Userspace can reduce switch pressure. It cannot make that
+unmap correct.
+
+### OUR bug, and it is fully fixed: the domain sizer under-counted mixed packs
+
+Separate root cause, and the reason 27B overflows a domain at all. The sizer computed resident size from
+`ctx->qbits` — ONE GLOBAL PRECISION — so in a mixed pack every entry was counted at `K*N/2`, including
+`DT_I4` and `DT_I4_ROT_A8`, which are int4 ON DISK but **inflate to int8 containers at load**. On the 27B
+ra8 pack that is 80 weights under-counted by ~3 GiB: domains planned for 11.6 GiB of an actual ~14.6 GiB.
+
+Second under-count in the same loop: `Bf` gated at `K<=4096` where the loaders build it for `K<=10752`,
+missing a full-K companion on every weight in between — and a 27B is full of K=5120.
+
+Fixed by making the driver the single authority (`ork_w_resident_bytes`, ork-driver `587efff`; consumer
+`95255a418`): tile geometry, page padding and the Bf decision live in ONE place, parameterised by RESIDENT
+width. The pack-dtype → width mapping stays with the consumer, which is correct — pack format is its
+vocabulary, allocation is the driver's. Mixed 27B now plans **16 domains, was 12**.
+
+**The general lesson: two models of the same allocation in two repos, with no gate to catch drift, WILL
+drift.** They had drifted twice simultaneously and neither was visible as a code smell.
+
+### The fix that HUNG THE MACHINE — do not re-apply
+
+Believing `MEM_DESTROY` unmapped from whatever domain was active, `ork_mm_free` was changed to activate the
+weight's own domain first. It is wrong (fact 1 above: the kernel already does this) and it **deadlocks**:
+two switches race, the process enters uninterruptible `D` state, and `timeout` cannot kill it — observed
+45 minutes against a 25-minute timeout, requiring a hard reboot. Reverted, with the reasoning left in
+`ork_mm_free`.
+
+It did earn fact 2, which is what identifies the mechanism at all.
+
+### THREE measurement errors, all mine, all worth remembering
+
+- **`dmesg | grep -c` is not a cumulative counter.** The ring buffer wraps, and verbose runs scroll old
+  entries out — the count went 35 → 32 → 30 *while leaking*. This invalidated the "+5 per failed run" rate
+  and the "cap fixed it → 0" result. **Clear the ring (`dmesg -C`) before each run and count after.**
+- **The control was the wrong model.** "Clean exits leak nothing" was measured on the 0.8B, which is
+  single-domain and therefore structurally incapable of showing a multi-domain teardown leak.
+- **IOVA capacity was blamed twice** for what the driver's own counter (1085 MB of 3900) plainly showed it
+  was not. 12 domains x ~4 GiB is ~48 GiB against a 12 GB pack; address space was never the constraint.
+
+A fourth near-miss: `ulimit -n` = 1024 with every dma-buf import costing an fd looked like a clean
+explanation. It is a real ceiling worth raising (done, at init — grouped weights want `K/G` buffers per
+weight, ~45,000 descriptors at G=32) but it was NOT this bug: failures start at `bcreate#42`.
+
+### Status
+
+| | |
+|---|---|
+| sizer under-count (ours) | **FIXED** (`587efff`, `95255a418`) |
+| retry multiplying the leak | capped, but its evidence came from the wrapping counter — **plausible, unproven** |
+| RLIMIT_NOFILE ceiling | raised at init; real, but not this bug |
+| the leak itself | **OPEN — kernel-side**; needs reduced switch pressure or a driver fix |
+| per-run leak rate | **STILL UNMEASURED** after three failed attempts |
