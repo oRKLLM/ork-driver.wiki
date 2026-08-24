@@ -904,7 +904,19 @@ containers at load (~3 GiB on 27B), plus a `Bf` threshold of 4096 against the lo
 domain overflowed in the first place. Now a single driver-side authority, `ork_w_resident_bytes`
 (ork-driver `587efff`, consumer `95255a418`); mixed 27B plans 16 domains, was 12.
 
-**PRIME SUSPECT (2026-08-24): our own SRAM kernel.** The board runs `6.1.115-vendor-rk35xx-sram` —
+**RESOLVED TO A CAUSE (2026-08-24): stock vendor-driver behaviour, ~30 mappings per multi-domain RUN.**
+Measured with a 15-second reproducer (0.8B pack + `ORK_DOMAINS_FORCE`, [§5U](Exp-2026-08-23-W4A4-PPL-Journey)):
+1 domain leaks 0; 2/3/6 domains leak exactly 30; a 102-weight 155 MiB pack leaks the same 30 as a
+400-weight 11.3 GiB one. **It scales with neither domains nor weights** — it is a fixed set of objects,
+almost certainly the per-domain SCRATCH (regcmd/task/Af/Cc + per-core mrc/mtk/maf/mcc, ~16 per domain).
+A three-way kernel bisect ([§5V](Exp-2026-08-23-W4A4-PPL-Journey)) shows **stock, SRAM-only and SRAM+patch
+all leak exactly 30** — our kernel changes are EXONERATED.
+
+Consequences: the leak is per-PROCESS, not per-workload, so it scales with how many multi-domain runs you
+start rather than how much work each does — an argument for a long-lived daemon owning the NPU. And it is
+worth reporting against `drivers/accel/rocket` now that the reproducer is 15 seconds.
+
+~~PRIME SUSPECT (2026-08-24): our own SRAM kernel.~~ **REFUTED by the bisect — kept for the record.** The board runs `6.1.115-vendor-rk35xx-sram` —
 `CONFIG_ROCKCHIP_RKNPU_SRAM=y` plus a source patch, both ours. That config makes the driver map the 956 KB
 on-chip SRAM into the IOMMU domain, which with MULTIPLE domains must be moved per switch — landing in
 `rknpu_iommu_domain_get_and_switch`, exactly the function that times out. It also explains what nothing else
@@ -913,7 +925,8 @@ the "kernel-side, not ours" framing above may be wrong. See
 [Exp-2026-08-23 §5S](Exp-2026-08-23-W4A4-PPL-Journey).
 
 **Work items:**
-0. **BISECT against the stock kernel** — `/boot/RESTORE_STOCK_KERNEL.sh`, two symlink flips, idempotent,
+0. ~~**BISECT against the stock kernel**~~ **DONE — all three kernels leak identically; ours are exonerated.**
+0z. **BISECT against the stock kernel** — `/boot/RESTORE_STOCK_KERNEL.sh`, two symlink flips, idempotent,
    microSD rescue documented. Leak gone on stock => it is ours. Leak persists => genuine vendor behaviour.
    This is now item ZERO: it decides whether anything below is even the right investigation.
 0b. **Read `drivers/rknpu`.** Every conclusion so far was inferred from stack traces and dmesg; the vendor
