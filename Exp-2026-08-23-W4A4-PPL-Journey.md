@@ -1130,3 +1130,57 @@ Why an unmap on a *successful* teardown frees fewer bytes than it mapped. Candid
 5R's "the destroy-path switch timing out is what corrupts the unmap" is **withdrawn**. The mechanism is
 unknown; what is established is that successful multi-domain teardown leaks, at a measured 30 mappings per
 27B run, without any switch timeout.
+
+## 5U. The leak is FIXED-SIZE and per-run — not per-weight, not per-domain
+
+`ORK_DOMAINS_FORCE` (a debug clamp-up added for exactly this) makes a 155 MiB 0.8B pack span N domains, so
+the question costs **15 seconds per arm** instead of a 20-minute 27B run. Clean board, `dmesg -C` per run:
+
+| forced domains | actual | unmapWARN | destroyFAIL | switchTO | PPL |
+|---|---|---|---|---|---|
+| 1 | 1 | **0** | 0 | 0 | 36.3973 |
+| 2 | 2 | **30** | 0 | 0 | 36.3973 |
+| 3 | 3 | **30** | 0 | 0 | 36.3973 |
+| 6 | 6 | **30** | 0 | 0 | 36.3973 |
+| 12 | 12 | **35** | 0 | 0 | 36.3973 |
+
+### Three things this settles
+
+**Single-domain is immune** — 0 WARNs, confirming the structural asymmetry 5R inferred but never measured.
+
+**It does NOT scale with domain count.** 2 domains and 6 domains both leak 30. So it is not "one leak per
+switch" or "one per domain".
+
+**It does NOT scale with weights.** This pack has **102 weights / 155 MiB** and leaks the SAME 30 as the 27B
+with **400 weights / 11.3 GiB** (§5T). The leak is a fixed set of objects, and model size is irrelevant.
+
+**Correctness is unaffected** — PPL is identical across every arm. The leak is silent in output, which is
+why it went unnoticed until the board started refusing allocations.
+
+### What is fixed-size and ~30 per multi-domain run
+
+Almost certainly the **per-domain SCRATCH**, not the weights. Each domain lazily allocates its own
+`ork_dom_scratch` — `regcmd`, `task`, `Af`, `Cc` plus per-core `mrc[]`, `mtk[]`, `maf[]`, `mcc[]` — which at
+3 cores is ~16 buffers per domain; two domains ≈ 32. That fits 30 far better than any weight-derived count,
+and it explains the flatness: a small model only ever TOUCHES two or three domains regardless of how many
+are forced, so only those ever allocate scratch. (The 12-domain arm nudging to 35 is consistent with one
+more domain being touched.)
+
+This also redirects the fix. Freeing WEIGHTS per-domain — what was attempted and reverted in `ork_mm_free`
+— aimed at the wrong objects. The scratch teardown is where a buffer belonging to domain N is freed while
+domain M is active.
+
+### Methodological note
+
+Every 27B run spent studying this bug was wasted effort: the reproducer is a 15-second run on a 155 MiB
+model. The instinct to reproduce on the model that *exhibited* the bug (27B) rather than the smallest model
+that *contains* the mechanism (multi-domain, any size) cost hours, several reboots, one destroyed 17 GiB
+artifact and one hard wedge. **Find the minimal reproducer before instrumenting the expensive one.**
+
+### Next
+
+1. Confirm the count equals the per-domain scratch allocation count — instrument `orki_bcreate`/`orki_bdestroy`
+   to log which buffers fail to unmap. Direct, and now cheap.
+2. Free each domain's scratch with that domain ACTIVE at teardown (the correct version of the reverted
+   `ork_mm_free` change, applied to scratch rather than weights).
+3. The three-kernel bisect is now a 15-second-per-arm experiment rather than an hour.
