@@ -79,13 +79,69 @@ the domain is freed early, and a later unmap hits a stale domain, producing exac
 to fix (`switch iommu domain time out`) is also the symptom still being observed, so it is either
 incomplete or overcorrecting.
 
+## Change 3 — RKNPU records no IOMMU domain for dma-buf imports (`drivers/rknpu/rknpu_gem.c`)
+
+**This is the multi-domain IOVA leak.** Diff:
+[`03-rknpu-import-domain-id.patch`](attachments/kernel-patches/03-rknpu-import-domain-id.patch).
+Deployed 2026-08-24; backup of the pre-patch image is `/boot/vmlinuz-6.1.115-vendor-rk35xx-sram.pre03-bak`.
+
+```c
+ 	rknpu_obj->dma_addr = sg_dma_address(sgt->sgl);
++	/* #patch: the sg above was mapped against the CURRENTLY attached domain.
++	 * Record it, or destroy unmaps from domain 0 and strands this IOVA. */
++	rknpu_obj->iommu_domain_id = rknpu_dev->iommu_domain_id;
+```
+
+Three driver facts combine into the bug:
+
+1. `rknpu_gem_prime_import_sg_table()` never sets `iommu_domain_id`, and `rknpu_gem_init()` uses
+   `kzalloc` — so every imported object is filed under **domain 0**.
+2. Its sg table was mapped by `dma_buf_map_attachment()` during `PRIME_FD_TO_HANDLE`, against whichever
+   domain happened to be **attached at that moment**.
+3. `rknpu_gem_create_ioctl()` does `rknpu_gem_object_find(args->handle)` and **returns early on a hit**.
+   `args->iommu_domain_id` is therefore **silently ignored for imports** — userspace passes the domain and
+   the kernel drops it. There is no uABI way to make it stick.
+
+`rknpu_gem_object_destroy()` then faithfully switches to the *recorded* id (0) and unmaps from the wrong
+page table:
+
+```
+drm_release -> drm_gem_release -> idr_for_each -> rknpu_gem_object_destroy
+  -> drm_prime_gem_destroy -> dma_buf_unmap_attachment -> __iommu_dma_unmap
+WARNING: drivers/iommu/dma-iommu.c:691 __iommu_dma_unmap+0xb8/0x13c
+```
+
+The unmap silently does nothing and the IOVA in the real domain is stranded for the life of the boot.
+Compare the freshly-allocated path, `rknpu_gem_object_create()`: it switches to the domain **first** and
+*then* stamps `iommu_domain_id`. Correct. Only the import path has the gap.
+
+**Why it looked like a multi-domain-only bug:** a single-domain process has the attached domain at 0,
+matching the recorded 0, so the unmap hits the right table. The handles leak identically — they just
+cost nothing.
+
+### Measured, 0.8B, `ORK_DOMAINS_FORCE`, same binary either side
+
+| | before (patch 01+02) | after (patch 03) |
+|---|---|---|
+| `WARN_ON` per multi-domain run | **30**, invariant across dtype / domain count / weight count | **0** |
+| consecutive multi-domain runs before failure | **2** (3rd: `MEM_CREATE EFAULT` at 176 MB of 3900) | **5+**, no degradation |
+| int8, 250 imports under non-zero domains | 30 | **0** |
+| PPL | 36.3973 int4 / 17.5502 int8 | identical |
+
+Userspace prediction check before patching: 26 imports performed under a non-zero domain vs 30 observed
+WARNs — "requested domain" is only a proxy for "domain attached at PRIME_FD time", which is what actually
+decides where the mapping lands.
+
+Worth reporting upstream against both the vendor driver and `drivers/accel/rocket`.
+
 ## The three kernels on the board — a ready-made bisect
 
 | image | SRAM | job.c patch | date |
 |---|---|---|---|
 | `vmlinuz-6.1.115-vendor-rk35xx` | ✗ | ✗ | stock |
 | `vmlinuz-6.1.115-vendor-rk35xx-sram.prepatch-bak` | ✓ | ✗ | Jul 8 |
-| `vmlinuz-6.1.115-vendor-rk35xx-sram` (**running**) | ✓ | ✓ | Aug 11 |
+| `vmlinuz-6.1.115-vendor-rk35xx-sram.pre03-bak` | ✓ | ✓ | Aug 11 |
+| `vmlinuz-6.1.115-vendor-rk35xx-sram` (**running**, +change 3) | ✓ | ✓ | Aug 24 |
 
 `cmp` confirms the Aug 11 image differs from the Jul 8 backup, so `.prepatch-bak` is a genuine
 **SRAM-without-the-patch** kernel. Booting all three against the same 27B run isolates which change (if

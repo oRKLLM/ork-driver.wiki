@@ -1,0 +1,51 @@
+Record the IOMMU domain a dma-buf import was actually mapped in.
+
+rknpu_gem_prime_import_sg_table() leaves rknpu_obj->iommu_domain_id at its
+kzalloc'd 0, and rknpu_gem_create_ioctl() returns early when the handle already
+exists -- so MEM_CREATE's args->iommu_domain_id is silently ignored for every
+imported buffer and the object is filed under domain 0.
+
+The sg table, however, was mapped by dma_buf_map_attachment() during
+PRIME_FD_TO_HANDLE, against whichever domain was attached at that moment.
+rknpu_gem_object_destroy() then switches to the recorded id (0) and unmaps from
+the wrong page table:
+
+  drm_release -> drm_gem_release -> rknpu_gem_object_destroy
+    -> drm_prime_gem_destroy -> dma_buf_unmap_attachment -> __iommu_dma_unmap
+  WARNING: drivers/iommu/dma-iommu.c:691 __iommu_dma_unmap+0xb8/0x13c
+
+The unmap silently does nothing, the IOVA in the real domain is never reclaimed,
+and after two multi-domain runs MEM_CREATE starts returning EFAULT with the
+per-domain accounting showing only ~176 MB of a 4 GiB window in use.
+
+Single-domain use is unaffected (attached domain is 0, matching the recorded 0),
+which is why this only ever manifested as a multi-domain bug.
+
+Fix: record the domain that is actually attached when the import is mapped, so
+destroy unmaps from the same page table. Mirrors rknpu_gem_object_create(),
+which switches first and then stamps iommu_domain_id.
+
+--- a/drivers/rknpu/rknpu_gem.c
++++ b/drivers/rknpu/rknpu_gem.c
+@@
+ rknpu_gem_prime_import_sg_table(struct drm_device *dev,
+ 				struct dma_buf_attachment *attach,
+ 				struct sg_table *sgt)
+ {
+ 	struct rknpu_gem_object *rknpu_obj = NULL;
++	struct rknpu_device *rknpu_dev = dev->dev_private;
+ 	int npages = 0;
+ 	int ret = -EINVAL;
+ 
+ 	rknpu_obj = rknpu_gem_init(dev, attach->dmabuf->size);
+ 	if (IS_ERR(rknpu_obj)) {
+ 		ret = PTR_ERR(rknpu_obj);
+ 		return ERR_PTR(ret);
+ 	}
+ 
+ 	rknpu_obj->dma_addr = sg_dma_address(sgt->sgl);
++	/* #patch: the sg above was mapped against the CURRENTLY attached domain.
++	 * Record it, or destroy unmaps from domain 0 and strands this IOVA. */
++	rknpu_obj->iommu_domain_id = rknpu_dev->iommu_domain_id;
+ 
+ 	npages = rknpu_obj->size >> PAGE_SHIFT;

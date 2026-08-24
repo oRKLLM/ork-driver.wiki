@@ -880,7 +880,33 @@ separate investigation from the tier above and should not gate it.
 **Interaction.** Orthogonal to Tier 15 (orkpack-native loader) and to the `Sn>1` int4 M-ceiling (Tier 14),
 but it lands on the same `ork_i4_mm_run_grouped` path as item 2, so sequence 2 before 4.
 
-## <a name="tier-17"></a>Tier 17 — Multi-domain teardown leaks IOVA until reboot ⬜ **BLOCKER for >4 GiB models**
+## <a name="tier-17"></a>Tier 17 — Multi-domain teardown leaks IOVA until reboot ✅ **FIXED 2026-08-24 (kernel patch 03)**
+
+**ROOT CAUSE: the vendor driver never records an IOMMU domain for dma-buf imports.**
+`rknpu_gem_prime_import_sg_table()` leaves `iommu_domain_id` at its `kzalloc`'d 0, and
+`rknpu_gem_create_ioctl()` returns early on an existing handle — so `MEM_CREATE`'s `iommu_domain_id` is
+**silently ignored for every import**. The sg was mapped during `PRIME_FD_TO_HANDLE` against whatever
+domain was attached then; destroy switches to the recorded 0 and unmaps from the wrong page table. Full
+write-up + diff: [Kernel Modifications, Change 3](Kernel-Modifications#change-3--rknpu-records-no-iommu-domain-for-dma-buf-imports-driversrknpurknpu_gemc).
+
+Single-domain is unaffected only because attached == recorded == 0. Nothing in userspace can fix it: the
+uABI offers no way to make the domain stick.
+
+| | before | after patch 03 |
+|---|---|---|
+| `WARN_ON` per multi-domain run | 30 | **0** |
+| consecutive multi-domain runs before failure | **2** | **5+**, no degradation |
+| PPL (0.8B int4 / int8) | 36.3973 / 17.5502 | identical |
+
+**Everything below this line predates the driver read and is kept for the record; two of its conclusions
+are WRONG.** The "switch timeout causes the bad unmap" mechanism is refuted — our own runs show
+`switchTO=0` with 30 WARNs. The "fixed set of per-domain SCRATCH buffers" identification is also wrong —
+the failing frames are `drm_prime_gem_destroy`, i.e. IMPORTS, and int8 (250 non-zero-domain imports) leaks
+identically to int4 (26). What survived: the bisect exonerating our kernels, and the 15-second reproducer.
+
+<details><summary>Superseded investigation (2026-08-23/24)</summary>
+
+
 
 **Symptom.** A >4 GiB model can be measured ONCE per boot. Fresh board: 27B loads 400/400 and scores. After
 a few runs the same command dies at ~40 weights with `RKNPU: failed to allocate IOVA: -12`, on a board with
@@ -949,6 +975,8 @@ the "kernel-side, not ours" framing above may be wrong. See
    operator decision, since a failed rebind costs the reboot we were avoiding.
 6. **Upstream it.** `drivers/accel/rocket` is the mainline open driver for this silicon; an unmap that
    proceeds after its own domain switch failed is worth reporting either way.
+
+</details>
 
 ## Progress log
 
