@@ -1067,3 +1067,66 @@ into "here is the timeout, here is what it waits on, here is why SRAM changes it
 **Lesson:** when a driver-level bug resists four rounds of userspace hypotheses, check whether the driver is
 the one you think it is. This board has been running a modified kernel for the entire investigation, and
 that fact was in a memory note, not in the debugging.
+
+## 5T. The first clean leak measurement — and it refutes 5R's mechanism
+
+After three failed attempts (a wrapping `dmesg` ring used as a cumulative counter, a single-domain control
+for a multi-domain bug, and a self-inflicted hang), one arm of the kernel bisect produced the number:
+
+```
+27B W4A4, clean boot, kernel 6.1.115-vendor-rk35xx-sram (#2 Aug 11)
+run1: PPL = 10.6780   loaded=400/400   unmapWARN=30   iovaFAIL=0   switchTO=0
+```
+
+Protocol that made it trustworthy: **`dmesg -C` immediately before the run**, count after. Per-run, not
+cumulative, so a wrapping ring cannot corrupt it.
+
+### What it says
+
+**A fully SUCCESSFUL run leaks 30 mappings.** All 400 weights loaded, perplexity was correct, nothing
+failed — and 30 unmaps still returned `unmapped != size`. The leak is not a failure path. It is the normal
+teardown of a multi-domain model.
+
+**And it happens with ZERO domain-switch timeouts** (`switchTO=0`).
+
+### That refutes the mechanism proposed in 5R
+
+5R argued: teardown churn → a domain switch TIMES OUT → the unmap then runs against the wrong domain →
+`WARN_ON(unmapped != size)`. That chain requires a switch timeout. Here there are **30 WARNs and 0
+timeouts**, so the timeout cannot be the cause.
+
+The likely relationship is the reverse of what 5R assumed: **the switch timeouts observed on degraded boards
+are a CONSEQUENCE of accumulated leakage, not its cause.** Leaked IOVA accumulates, later switches have
+more to do or hit an exhausted allocator, and eventually they time out. First the leak, then the timeout.
+
+That also explains a fact 5R had to hand-wave: the very first run on a freshly booted board leaks, even
+though nothing has yet gone wrong.
+
+### What is still unexplained
+
+Why an unmap on a *successful* teardown frees fewer bytes than it mapped. Candidates, none tested:
+
+- **A size/alignment mismatch between map and unmap** — the map rounds up (`iova_align`) and the unmap is
+  handed a different size, so a fixed number of objects always under-unmap. The count being a round-ish 30
+  against 400 weights hints at a specific *class* of buffer rather than a random failure.
+- **Our own `rknpu_job.c` patch** (see [Kernel-Modifications](Kernel-Modifications)) — an added
+  `rknpu_iommu_domain_put` on job timeout. A double-put would underflow the refcount and free a domain
+  early, so a later unmap addresses a domain that no longer holds the mapping. This is testable: the
+  `.prepatch-bak` kernel on `/boot` is SRAM-without-the-patch.
+- **The SRAM enabler** — the NPU's 956 KB SRAM is mapped into the domain and may unmap differently.
+
+### Next measurements, cheapest first
+
+1. **Is 30 constant?** Same run twice on one boot. Constant ⇒ a fixed class of buffers. Growing ⇒ scales
+   with something.
+2. **Does it scale with domains or with weights?** `ORK_DOMAINS_FORCE` on a 155 MiB 0.8B pack (seconds per
+   run) across 1/3/6 domains separates the two, and makes the whole question cheap to iterate.
+3. **int4 vs int8 at equal domain count** — if int8 does not leak, the trigger is dtype-specific (the int4
+   per-row doorbell produces job timeouts; a clean int8 run does not), which would implicate our patch.
+4. **The three-kernel bisect** — stock / SRAM-only / SRAM+patch, all three already built on `/boot`.
+
+### Correction to the record
+
+5R's "the destroy-path switch timing out is what corrupts the unmap" is **withdrawn**. The mechanism is
+unknown; what is established is that successful multi-domain teardown leaks, at a measured 30 mappings per
+27B run, without any switch timeout.
