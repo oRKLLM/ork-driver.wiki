@@ -769,7 +769,7 @@ is what the persist/streaming work has wanted since multi-domain landed.
 **Prereq/interaction.** Nothing blocks it. It should land after the `Sn>1` int4 M-ceiling work (Tier 14), since
 both are on the 27B bring-up path and that one gates whether large-M prefill runs at all.
 
-## <a name="tier-16"></a>Tier 16 — Per-group scales: the W4A4 quality ceiling ⬜ **TOP PRIORITY (quality)**
+## <a name="tier-16"></a>Tier 16 — W4A4 quality: grouped scales + int8 activations ⬜ **TOP PRIORITY (quality)**
 
 **The measurement that sets the priority.** First absolute comparison against an external baseline —
 same 0.8B, same machine, same 256-token screen, CPU-only (`ORK_OFFLINE=rk3588 ORK_OFF=1`):
@@ -836,16 +836,46 @@ behaviour — it declines rather than emitting garbage.
 **Prerequisite for settling this: a grouped INT8 run path** — per-group accumulation with int8-container
 weights and int8 activations. Until it exists, the second half of the gap stays a hypothesis.
 
-**Work items, revised:**
-1. ~~Price the quality win.~~ **DONE** — 38%, above.
-2. **Grouped int8 run path** (new, and now the critical one): per-group accumulate with int8 weights +
-   int8 activations, so W4A8+G=32 can be measured against `Q4_0`'s +1.22. Decides whether the remaining
-   2x is activations or something unidentified.
-3. **Group size vs cost curve** (G=64, G=128). G=128 is 4x fewer scales and may hold most of the quality;
-   the scale array is per-(channel, K-group), so both disk and layout cost scale with K/G.
-4. **Find where the 283x goes.** `ork_i4_mm_run_grouped` is ~13x off its own achievable dispatch cost and
-   ~2.9 ms per int4 submit at M=128 is ~17x the 167 us floor. Possibly one bug. Sequence AFTER 2 so the
-   int8 path is optimised at the same time.
+### The quantiser is SOLVED to within 7% — measured like-for-like (2026-08-23)
+
+`tools/re/ork_qerr.cpp`, same tensors and activations, fp64 reference, **matmul level**:
+
+| scheme | error | vs Q4_0 |
+|---|---|---|
+| ggml Q4_0 (W4 x A8) | 0.09144 | — |
+| ours per-channel W4A4 | 0.58207 | **6.4x** |
+| ours G=32 W4A4 | 0.20032 | 2.2x |
+| ours G=32 rotated W4A4 | 0.14252 | 1.56x |
+| **ours G=32 rotated W4A8** | **0.09809** | **1.07x** |
+
+Grouping, rotation and int8 activations together close 6.4x down to **1.07x**. The tier's original framing
+("per-group scales are the ceiling") was wrong in two ways: granularity is ~half the weight-side story, and
+**activation width is the single largest remaining lever** (0.14252 -> 0.09809, -31%).
+
+**So the target config is `G=32 + rotated + int8 activations`, and shipping it is now a RUN-PATH problem,
+not a quality problem.**
+
+**Work items, revised again:**
+1. ~~Price the quality win.~~ **DONE** — 38% of PPL excess, 41% of weight error.
+2. ~~Grouped int8 run path (offline).~~ **DONE** — `ork_i8_mm_run_grouped` + `orki_cpu_gemm_grouped`
+   (shared with the int4 twin so they cannot drift). Offline exact; **on-device refuses.**
+3. **ON-DEVICE grouped int8** — now the shipping blocker. Per-group accumulation needs K-sliced int8
+   submits with an fp32 combine, which the int8 doorbell does not do. Until this lands, the
+   quality-competitive config runs offline only.
+4. **Group size vs cost curve** (G=64, G=128). G=128 is 4x fewer scales and may hold most of the quality;
+   the scale array is per-(channel, K-group), so disk and layout cost scale with K/G.
+5. **Find where the 283x goes.** `ork_i4_mm_run_grouped` is ~13x off its own achievable dispatch cost and
+   ~2.9 ms per int4 submit at M=128 is ~17x the 167 us floor. Possibly one bug. Sequence with item 3 so
+   both grouped paths are optimised together.
+
+### Split out: why 1.07x numerics gives 1.84x excess PPL
+
+Our best config is 1.07x `Q4_0` at the matmul level but 1.84x on excess perplexity. Depth compounding is
+RULED OUT (matmul error flat at 0.008-0.041 across 24 layers, near-zero bias). Untested confounds: `Q4_0`
+quantises `token_embd` while our run leaves it bf16 (an advantage we hold and still lose with);
+`llama-quantize` keeps `output.weight` higher; and perplexity is driven by worst-case tokens, so the MEAN
+matmul error may simply be the wrong statistic. **Next: measure a tail statistic, not a mean.** This is a
+separate investigation from the tier above and should not gate it.
 
 **Interaction.** Orthogonal to Tier 15 (orkpack-native loader) and to the `Sn>1` int4 M-ceiling (Tier 14),
 but it lands on the same `ork_i4_mm_run_grouped` path as item 2, so sequence 2 before 4.
