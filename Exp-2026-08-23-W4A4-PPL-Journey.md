@@ -1012,3 +1012,58 @@ weight, ~45,000 descriptors at G=32) but it was NOT this bug: failures start at 
 | RLIMIT_NOFILE ceiling | raised at init; real, but not this bug |
 | the leak itself | **OPEN — kernel-side**; needs reduced switch pressure or a driver fix |
 | per-run leak rate | **STILL UNMEASURED** after three failed attempts |
+
+## 5S. The IOVA leak may be OURS: the board runs a custom SRAM kernel
+
+Section 5R concluded the leak was "kernel-side, not ours". That framing is now in doubt, and the reason is
+something 5R never considered: **the board is not running a stock kernel.**
+
+```
+uname -r                    6.1.115-vendor-rk35xx-sram     <- our build
+CONFIG_ROCKCHIP_RKNPU_SRAM=y                               <- our config change
+/boot/vmlinuz-...-sram.prepatch-bak                        <- and a SOURCE patch (Aug 11 rebuild over a Jul 8 image)
+/boot/RESTORE_STOCK_KERNEL.sh                              <- reversible: two symlink flips
+```
+
+### Why this is a strong candidate, not just a possibility
+
+`CONFIG_ROCKCHIP_RKNPU_SRAM` makes the driver manage the 956 KB on-chip SRAM region and map it into the
+IOMMU domain. With MULTIPLE domains that mapping must be established or moved per domain — which lands
+squarely in `rknpu_iommu_domain_get_and_switch`, **the exact function that times out** (5R fact 2) and the
+exact function a caller-side switch deadlocked against.
+
+It also explains the two things 5R could not:
+
+- **Single-domain models never leak.** No switching, so no per-switch SRAM remap.
+- **Only multi-domain 27B degrades**, and it degrades on the SWITCH, not on the allocation.
+
+A stock driver that only ever mapped DRAM would have nothing to move on a domain switch.
+
+### The bisect (queued)
+
+Restoring stock is two symlink flips and is idempotent, with a documented microSD rescue path — so the test
+is cheap and reversible:
+
+| outcome | meaning |
+|---|---|
+| leak DISAPPEARS on stock | it is OUR SRAM work; 5R and Tier 17's "kernel-side" framing are wrong and must be corrected |
+| leak PERSISTS on stock | genuine vendor-driver behaviour under multi-domain; fix is upstream or a workaround |
+
+Either way it converts Tier 17's item 1 from an unmeasured hypothesis into a fact. The `-sram` run in flight
+is the control arm, so it costs one extra reboot, not a separate experiment.
+
+### Two loose ends this exposed
+
+**We patched the kernel and did not write down what the patch was.** `.prepatch-bak` (Jul 8) sits beside the
+current image (Aug 11) at the same byte size; a `cmp` will say whether the rebuild changed anything at all
+or was just a rebuild. Either way, **a source modification to the driver under test, with no record, is a
+liability** — it is a hidden variable in every board measurement in this document.
+
+**We never read the driver source.** Every conclusion about `rknpu_gem_object_destroy` and
+`rknpu_iommu_domain_get_and_switch` in 5R was inferred from stack traces and dmesg, when the vendor source
+is public and the .239 VM has the toolchain. Pulling `drivers/rknpu` (queued) turns "the switch times out"
+into "here is the timeout, here is what it waits on, here is why SRAM changes it".
+
+**Lesson:** when a driver-level bug resists four rounds of userspace hypotheses, check whether the driver is
+the one you think it is. This board has been running a modified kernel for the entire investigation, and
+that fact was in a memory note, not in the debugging.
