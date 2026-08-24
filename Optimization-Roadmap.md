@@ -730,7 +730,7 @@ where they belong so this page stays driver-scoped:
 - ⬜ Board disk hygiene: `qwen3.6-35b-a3b-o4n1.orkpack` (~16 GB, contaminated/superseded) is deletable; the
   other 18 GB packs + f16/mixed/q4km GGUFs are retained deliberately.
 
-## <a name="tier-15"></a>Tier 15 — Load the model from the .orkpack, retire the source GGUF ⬜
+## <a name="tier-15"></a>Tier 15 — Load the model from the .orkpack, retire the source GGUF ⬜ **stage 3 (eager residence + ready event) IN PROGRESS**
 
 **Problem.** A packed run currently opens BOTH the source GGUF and the .orkpack, so every matmul weight is
 resident twice: once as source bytes, once as packed int4 in IOVA. At Qwen3.6-27B that is a 28.6 GiB GGUF
@@ -766,8 +766,37 @@ wasted on a copy of the weights we already packed", and it removes an entire cla
 artifact there is no page-cache-dependent second copy to churn. It also makes a pack self-describing, which
 is what the persist/streaming work has wanted since multi-domain landed.
 
+**Stage 3 (added 2026-08-24): EAGER residence + a readiness event.** Stage 2 makes the pack the whole
+artifact; it does not change *when* weights materialize. They are still loaded lazily on first matmul, which
+means the load lands inside whatever the consumer is timing.
+
+This is not a theoretical tidiness point — it has corrupted measurements repeatedly, and on 2026-08-24 it
+produced a headline number that was simply wrong. Profiling the 27B G=512 run (gdb poor-man's sampler; the
+board has no `perf`) put **30 of 30 stack samples inside `ork_i4a8_mm_load_tiled`**, hot frame
+`orki_i4_untile_blob` — i.e. the entire "scored" window was weight load, un-tile and int4->int8 inflate, not
+compute. The run was reported as "220 s to score 63 tokens, 12x slower than CPU"; the CPU control mmaps a
+GGUF already in its native format and pays no such cost, so the comparison measured loading, not throughput.
+
+Requirements:
+1. **Load every weight the model will use at model-load time**, not on first matmul — walk the pack index
+   and materialize into domains up front.
+2. **Emit a readiness signal** the consumer can wait on: weights resident, count, bytes, domain layout, and
+   the load duration. A log line at minimum; an API/callback so `ork_bench` / `ork_ppl` can start their clock
+   *after* residence.
+3. **Report load and steady-state separately** everywhere. A single-window perplexity run must not fold a
+   one-time 400-weight inflate into its scored time.
+4. Fail loudly if a weight is still loaded lazily after the eager pass (it means the pass missed a tensor the
+   graph actually uses) — the same "loud on pack-miss" discipline as `ork_pack_miss_check`.
+
+**Why it is worth doing before more optimization work.** Every throughput number on a >4 GiB model is
+currently suspect, and the bigger the model the worse the distortion — which is exactly the regime the whole
+multi-domain effort exists to serve. It also removes the page-cache dependence that makes the same command
+succeed once and fail once.
+
 **Prereq/interaction.** Nothing blocks it. It should land after the `Sn>1` int4 M-ceiling work (Tier 14), since
-both are on the 27B bring-up path and that one gates whether large-M prefill runs at all.
+both are on the 27B bring-up path and that one gates whether large-M prefill runs at all. Stage 3 is
+independent of stage 2 and can land first — it needs no pack-format or `llama_model_loader` change, which is
+why it is the sensible starting point.
 
 ## <a name="tier-16"></a>Tier 16 — W4A4 quality: grouped scales + int8 activations ⬜ **TOP PRIORITY (quality)**
 
