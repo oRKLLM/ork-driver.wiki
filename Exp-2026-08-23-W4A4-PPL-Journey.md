@@ -1184,3 +1184,55 @@ artifact and one hard wedge. **Find the minimal reproducer before instrumenting 
 2. Free each domain's scratch with that domain ACTIVE at teardown (the correct version of the reverted
    `ork_mm_free` change, applied to scratch rather than weights).
 3. The three-kernel bisect is now a 15-second-per-arm experiment rather than an hour.
+
+## 5V. Three-way kernel bisect: our patches are EXONERATED — it is stock driver behaviour
+
+With the 15-second reproducer (§5U), the bisect that would have cost an hour per arm costs a minute.
+0.8B pack, `ORK_DOMAINS_FORCE=3`, two runs per kernel, `dmesg -C` before each:
+
+| kernel | SRAM | `rknpu_job.c` patch | build stamp | unmapWARN |
+|---|---|---|---|---|
+| A `...-sram` (current) | ✓ | ✓ | #2 Aug 11 | **30, 30** |
+| B `...-sram.prepatch-bak` | ✓ | ✗ | #1 Jul 8 | **30, 30** |
+| C `...-vendor-rk35xx` (stock) | ✗ | ✗ | #1 Jul 5 | **30, 30** |
+
+Identical on all three, deterministic across all six runs. `destroyFAIL=0`, `switchTO=0`, PPL unchanged.
+
+### What it settles
+
+**Neither of our kernel changes causes the leak.** The SRAM enabler is exonerated. The `rknpu_job.c`
+domain-refcount `put` is exonerated — including the double-put theory, which was plausible enough to be
+worth testing and is simply wrong.
+
+**§5S is REFUTED.** "The IOVA leak may be ours: the board runs a custom SRAM kernel" was a good hypothesis —
+it explained the single-vs-multi-domain asymmetry and pointed at exactly the right function — but it is not
+what is happening. The custom kernel remains a real hidden variable worth documenting (see
+[Kernel-Modifications](Kernel-Modifications)); it is just not this bug.
+
+**The leak is stock vendor `rknpu` behaviour**: a fixed ~30 IOVA mappings per multi-domain run that the
+driver never reclaims, present on an unmodified 6.1.115-vendor-rk35xx.
+
+### Where that leaves it
+
+The fix is not ours to make in the driver, but two things follow:
+
+1. **Userspace can avoid triggering it.** The leak is per-RUN and fixed-size, so it is proportional to how
+   many multi-domain *processes* are started, not to how much work each does. Long-lived processes leak
+   far less than repeated short ones — which is an argument for the orkd daemon owning the NPU rather than
+   each run re-establishing domains.
+2. **It is worth reporting upstream.** `drivers/accel/rocket` is the mainline driver for this silicon; a
+   teardown that drops ~30 mappings per multi-domain session is worth raising either way, and this is now
+   a 15-second reproducer anyone can run.
+
+### The hypothesis record for this bug
+
+Five mechanisms proposed, four refuted by measurement, and the survivor was found by making the experiment
+cheap rather than by reasoning harder:
+
+| # | hypothesis | verdict |
+|---|---|---|
+| 1 | IOVA address-space exhaustion | refuted — 1085 MB of a 3900 MB ceiling |
+| 2 | `RLIMIT_NOFILE` (1024) on dma-buf imports | refuted — fails at ~42 buffers; real ceiling, different bug |
+| 3 | destroy-path domain switch times out (§5R) | refuted — 30 WARNs with `switchTO=0` (§5T) |
+| 4 | our SRAM kernel / `rknpu_job.c` patch (§5S) | **refuted — this section** |
+| 5 | fixed per-domain SCRATCH teardown (§5U) | **standing** — fits fixed-size, multi-domain-only, size-independent |
