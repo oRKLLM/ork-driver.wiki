@@ -1236,3 +1236,86 @@ cheap rather than by reasoning harder:
 | 3 | destroy-path domain switch times out (§5R) | refuted — 30 WARNs with `switchTO=0` (§5T) |
 | 4 | our SRAM kernel / `rknpu_job.c` patch (§5S) | **refuted — this section** |
 | 5 | fixed per-domain SCRATCH teardown (§5U) | **standing** — fits fixed-size, multi-domain-only, size-independent |
+
+## 5W. Root cause at last: the driver never records a domain for dma-buf imports
+
+The stack trace nobody had read settles it. Every `WARN_ON(unmapped != size)` comes from the kernel's own
+handle reap at fd close, on an **imported** object:
+
+```
+drm_release -> drm_file_free -> drm_gem_release -> idr_for_each
+  -> rknpu_gem_object_destroy -> drm_prime_gem_destroy -> dma_buf_unmap_attachment
+  -> __iommu_dma_unmap        WARNING: drivers/iommu/dma-iommu.c:691
+```
+
+Three driver facts combine:
+
+1. `rknpu_gem_prime_import_sg_table()` never sets `iommu_domain_id`; `rknpu_gem_init()` uses `kzalloc`, so
+   every import is filed under **domain 0**.
+2. Its sg was mapped by `dma_buf_map_attachment()` during `PRIME_FD_TO_HANDLE`, against whichever domain
+   was **attached at that moment**.
+3. `rknpu_gem_create_ioctl()` does `rknpu_gem_object_find(handle)` and **returns early on a hit** —
+   `args->iommu_domain_id` is **silently ignored for imports**. Userspace passes the domain; the kernel
+   drops it, and the uABI offers no way to make it stick.
+
+`rknpu_gem_object_destroy()` then switches to the recorded 0 and unmaps from the wrong page table. The
+freshly-allocated path (`rknpu_gem_object_create()`) switches **first** and *then* stamps — correct. Only
+import has the gap. Single-domain is immune because attached == recorded == 0, which is exactly why this
+never looked like anything but a multi-domain bug.
+
+Fix: one line at import (kernel patch 03, [Kernel Modifications](Kernel-Modifications)). **30 WARNs → 0**,
+and the board no longer dies on the third consecutive multi-domain run. PPL bit-identical.
+
+**Three of this investigation's conclusions were wrong**, and each survived because it was never tested
+against the thing it claimed:
+- *"the switch times out, so the unmap runs against the wrong domain"* (5R) — our own runs record
+  `switchTO=0` alongside 30 WARNs.
+- *"the leak is the per-domain SCRATCH"* (5U) — the frames are `drm_prime_gem_destroy`, i.e. imports; and
+  int8 parks 32 scratch buffers to int4's 16 while both leak exactly 30.
+- *"it fails on the int4 path"* — int8 leaks identically (250 imports under non-zero domains).
+
+Also learned: **the board survived only two multi-domain runs per boot** before `MEM_CREATE` returned
+EFAULT at ~176 MB of 3900. Several earlier readings in this document were degraded third-runs misread as
+results. Any pre-2026-08-24 multi-domain measurement taken as the 3rd+ run of a boot is suspect.
+
+## 5X. Qwen3.6-27B W4A8 G=512 on device — per-group scales are worth 8.7%
+
+With the leak fixed, the 27B grouped pack finally runs. All three re-measured on the same build and kernel,
+`W=64`, clean boot + dropped caches per run, `qwen36-27b-q8.gguf` + stub-free full GGUF:
+
+| tier | PPL | vs RTN | domains | soft resets |
+|---|---|---|---|---|
+| W4A4 RTN, per-channel | 10.6780 | — | 12 | 1 |
+| W4A8 rotated, per-channel | 10.4421 | −2.2% | 16 | 176 |
+| **W4A8 G=512** | **9.7485** | **−8.7%** | 16 | 7 |
+
+400/400 weights loaded in every case, 0 CREATE failures, 0 unmap WARNs. The two controls reproduce their
+pre-patch values **exactly** (10.6780 / 10.4421), which is what makes the comparison trustworthy — the
+kernel patch changes IOVA reclaim, not arithmetic.
+
+Per-group scales carry to 27B and are the larger lever: **8.7%**, against 2.2% for moving activations to
+8 bits at per-channel granularity. This matches the 0.8B ordering (G=512 best at 13.2678).
+
+The 176 soft resets on the per-channel rotated run are unexplained and worth a look; it produced the right
+number regardless.
+
+### The bug that blocked it: we asked for more domains than the driver has
+
+The first attempt aborted at `blk.48.attn_qkv.weight` — and the abort was the pack-miss hardening working
+(before it, this silently repacked at the wrong tier and reported a confident 136986). The real cause was
+underneath:
+
+```
+CREATE FAIL: errno=22(Invalid argument) size=4096KB dom=16 dom_iova=4MB ceil=3900MB
+[ork] domain 16 full — advancing residence to domain 17
+RKNPU fdab0000.npu: RKNPU: invalid iommu domain id: 16, reuse domain id: 15
+```
+
+`EINVAL` on a domain holding 4 MB of 3900 is not exhaustion. `RKNPU_MAX_IOMMU_DOMAIN_NUM` is **16** — ids
+0..15. The auto-sizer clamped to **63**, the orkd `owned_dom` bitmask ceiling (a different limit), and sized
+domains at 1 GiB each on the premise that "many light domains are fine, count limit >> 8". 22.66 GiB asked
+for 24 domains; 0..15 filled, then each allocation past 15 returned EINVAL, which `ork_domain_advance` reads
+as "domain full" and answers by advancing to the *next* invalid id — leaking on every attempt.
+
+Clamping the count also fixes the fill, since `n_domains` feeds `domain_fill_cap`: 22.66 GiB over 16 domains
+targets ~1.48 GiB each, well under the ~2.9 GiB edge the headroom clamp protects. Fork `eef04ebc4`.
