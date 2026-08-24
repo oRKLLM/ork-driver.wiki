@@ -1007,3 +1007,76 @@ _(entries added as steps complete, newest first; each links to its experiment wr
 - 2026-06-13 — **Tier 1b RESOLVED:** [thread count & big-core scheduling](Exp-2026-06-13-Thread-Count-Big-Cores). Integration prefill was CPU-thread-contention + little-core drag, NOT the NPU matmul (the budget-3/`Bf` lead was a stale-binary artifact). **`-t 4` → pp512 155, tg128 12.84 — decode beats librkllmrt (11.71).** Remaining prefill gap = ork single-core large-M kernel (1c).
 - 2026-06-13 — **Tier 1a done:** [CPU-affinity pinning](Exp-2026-06-13-CPU-Affinity-Pinning) (ork-driver `34b539e`). Root cause = workers on little cores; `mc_prof` 3-core prefill scaling 1.11×→1.92×, int4 prefill 3.66→5.73.
 - 2026-06-13 — roadmap created from the [RKNN apples-to-apples](Exp-2026-06-13-Matmul-Apples-to-Apples-RKNN) findings.
+
+## <a name="tier-18"></a>Tier 18 — Core-partition the precision modes (2/1 split) to eliminate transition resets ⬜ **UNPROVEN — needs one experiment**
+
+**The idea (user, 2026-08-24).** A mixed-tier model ping-pongs the NPU between the int4 and int8 chain
+pipelines and pays a device-wide `ACT_RESET` at every handoff. Instead of alternating *in time* on the same
+cores, partition *in space*: run int4 on two cores and int8 on the third. Each core then stays in one mode
+for the whole forward, the transition never happens, and all three cores stay busy. When only one precision
+is live, fall back to the 3-core variant — the split is only needed while both are in flight.
+
+**Why it is plausible.** RK3588 is three independent NVDLA-derived cores, each with its own CNA/DPU/PPU and
+CBUF, each executing its own regcmd — and precision (`0x4010` `PROC_PRECISION`) is programmed *by the
+regcmd*. The software, however, models precision as a single global scalar:
+
+```c
+int warmed, last_dt;                          /* GLOBAL */
+int mwarm[ORK_MAXCORE], mccsz[ORK_MAXCORE];   /* per-core */
+```
+
+Only *warmth* is per-core. If the hardware hazard is per-core too, `last_dt` is a conservative
+simplification and the reset is unnecessary for core-separated work.
+
+The mechanism to do it already exists: the stream path runs one worker thread per core, each submitting on
+its own core with no barrier (~3x). Cross-core concurrency is not the blocker. (Note `core_mask` is a
+property of the SUBMIT, not of a task, so the two precisions need two submits — which is what the stream
+workers already do.)
+
+### What is established
+
+| | |
+|---|---|
+| `ACT_RESET` cost | **105 ms** measured (`ORK_DEBUG_RESET`), not the "~105us" in `chain_xition_probe`'s header |
+| 27B mixed-tier pack (`q27_ra8`) | 160 resets/forward: 80x `XP_CHAIN_NT` (I4_CHAIN->I8_CHAIN) + 80x `XP_I4CHAIN` (I8_CHAIN->I4_CHAIN) = one round trip per promoted weight |
+| Which half is load-bearing | the **RESET**. `ORK_XSPEC_NOCLEAR=1` -> PPL 10.4421 (unchanged); `ORK_XSPEC_NORESET=1` -> PPL 3442988.92 (garbage) |
+| Is it per-core? | **UNKNOWN** — see below |
+
+### What is NOT established — read this before costing the work
+
+**The prize may be far smaller than "160 x 105 ms = 16.8 s".** Removing *all* 160 resets
+(`ORK_XSPEC_NORESET=1`) moved the scored wall clock by only **4.9 s** (156.9 -> 152.0 s), not ~16.8 s. The
+likely explanation is that much of the 105 ms is the NPU *draining* inside the reset ioctl — time that is
+paid elsewhere when the reset is removed, not saved. Until that is decomposed, treat 16.8 s as
+time-spent-inside-the-ioctl, **not** recoverable headroom. (That 4.9 s is also confounded: the arms differed
+in `ORK_DEBUG_RESET` stderr volume, and same-config run-to-run spread is ~9.5 s / 6%.)
+
+**`percore_mode_probe` does not yet answer the question.** It alternates an int8 chain and an int4 chain
+across two cores with the reset suppressed, and validates `A=B=1 => C==K`. Its **positive control** — same
+core, everything suppressed, expect corruption — comes back **COHERENT** at K=512/1024, M=1, plain packs,
+single domain. So the probe is not exercising the hazard and its split-core phase proves nothing; it reports
+`INCONCLUSIVE` by design rather than letting a green run be misread as a per-core result.
+
+Closing that gap means matching the 27B configuration more closely: large K (5120/17408), M=64,
+`DT_I4_ROT_A8` rotated/grouped packs, multi-domain with `dom_activate` between weights. It is possible the
+hazard is shape- or rotation-dependent rather than a property of the mode pair at all — which would be worth
+knowing on its own, since it would make the current reset over-broad rather than fundamental.
+
+### Cost side, if it does prove per-core
+
+A static 2/1 split costs **-33% int4 throughput** to save transitions on a minority of weights. At 27B the
+int4 share dominates, so a static split could lose even at zero transitions; it needs to be **dynamic** (all
+3 cores whenever only one precision is live).
+
+And the alternative is already better on both axes: the **uniform G=512 pack** runs the same model with
+**2 resets instead of 160** *and* scores better (PPL 9.7485 vs 10.4421). Core partitioning only pays off
+where mixed tiers are specifically wanted — e.g. promoting a sensitive subset to a higher precision that a
+uniform pack cannot express.
+
+**Work items:**
+1. Extend `percore_mode_probe` until its positive control reproduces the corruption (large K, M=64,
+   rotated/grouped pack, multi-domain). Nothing downstream is meaningful until it does.
+2. Decompose the 105 ms: how much is drain that gets paid anyway? Time the submit-to-submit gap with and
+   without the reset, not just the ioctl.
+3. Only if 1 says per-core AND 2 says the time is recoverable: make `last_dt` per-core and route int4/int8
+   chains to disjoint cores, dynamically.
