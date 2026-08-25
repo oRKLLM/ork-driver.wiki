@@ -111,11 +111,32 @@ The >4 GiB sliding window keeps weights resident across several 32-bit IOMMU dom
   region as the vendor lays it out) + `0101:0x0014` next-amount `=(n+3)/2` + ping-pong off. See
   [regcmd ISA Reference](regcmd-ISA-Reference) / `FWD_SOFTMAX_RE_WIP.md`.
 
-## Domain switch races an in-flight nonblock job → the round wedges MID-WRITE, permanently (2026-08-25)
+## int4 doorbell "miss" = the job is accepted and NEVER DISPATCHES (task counter stuck at 0) (2026-08-25)
 
-**Symptom.** On a multi-domain int4 (W4A4) prefill, 1–4 doorbell rounds per run never complete. The NPU
-writes a **contiguous PREFIX** of the output surface — always ending on a 64-element boundary, always
-running to the last element — and then stops forever. Recovery (`orki_mc_recover_resubmit`: `ACT_RESET` +
+**ROOT CAUSE (hardware-confirmed).** A custom kernel watchdog (patch 05) samples the PC completed-task
+counter per core at 1 kHz while a job is outstanding. On every stall, all three cores report:
+
+```
+core 0 NO TASK PROGRESS for 64 samples (64000 us), task counter stuck at 0x0, job age 114993 us
+core 1 ... task counter stuck at 0x0, job age 115023 us
+core 2 ... task counter stuck at 0x0, job age 115019 us
+```
+
+**The counter is 0 — the hardware never executes a single task.** The submit returns `rc=0` and the job
+simply never dispatches. This confirms, from a hardware counter rather than by inference, the
+long-standing "accepted but never dispatched (`submit_rc=0`, `hw_elapse=0`)" note in `OPS_REGISTRY.md`.
+
+*Control (essential — a register that always read 0 would look identical):* lower the threshold to 8 ms,
+where a HEALTHY ~30 ms job would report if the counter never advanced. Measured **3 reports across ~900
+core-jobs**, matching the observed stalls — not the hundreds a dead register would give. The counter does
+advance on healthy work.
+
+**Symptom, and why it misleads.** On a multi-domain int4 (W4A4) prefill, 1–4 doorbell rounds per run never
+complete, and the output surface shows a **contiguous PREFIX** written — always ending on a 64-element
+boundary, always running to the last element. **This is NOT a partial write.** Cores are assigned
+CONTIGUOUS op ranges (`lo = i*S/nc, hi = (i+1)*S/nc`), so a core that never runs leaves ITS contiguous
+slice at the sentinel, producing exactly that signature. Nothing was written and then stopped; one or more
+CORES never ran. (An earlier revision of this page read it as a mid-write stall — corrected here.) Recovery (`orki_mc_recover_resubmit`: `ACT_RESET` +
 re-anchor + resubmit) always produces the CORRECT answer, so **numerics never show it**: PPL was bit-identical
 (10.6780) across every run at every setting. It is purely a throughput defect, measured at
 `time = 23.01 s + 3.61 s × misses` (R² 0.967) — ~23% of prefill on the 27B.
@@ -132,8 +153,9 @@ stalled op's SHAPE showed 12 of 12 misses were one of exactly two shapes — zer
 That average is over a **bimodal** population: almost every op never fails, two wide shapes fail repeatedly.
 Per *submit* the real rate is ~1/500 — 8× worse than 1/4000. **Quote the shape, not a rate.**
 
-**Root cause (confirmed, ~7σ).** A nonblock doorbell op is "done" when its output cell lands, which is
-**before the kernel retires the job**; switching the IOMMU domain then races the still-in-flight job.
+**A major CONTRIBUTOR (confirmed, ~7σ): the domain-switch retirement race.** A nonblock doorbell op is
+"done" when its output cell lands, which is **before the kernel retires the job**; switching the IOMMU
+domain then races the not-yet-retired job and reduces the odds the next submit dispatches.
 Measured on `tools/re/i4_widek_stall_probe` (K=17408 N=5120, M=64, ndom=2, **n=4000 per cell**):
 
 | `ORK_DOM_SETTLE_US` | stalls/4000 | rate | median op |
@@ -161,6 +183,41 @@ queued per core so a blocking job returns only after the core's prior work retir
 Per *op* the M=1/ndom=2 cell is worst (1/200 vs 1/8533), i.e. **domain switching dominates, chain depth is
 secondary.** Stalls also arrive in **consecutive pairs** (~618 ms then ~2149 ms): the recovery's `ACT_RESET`
 leaves the next round primed to stall, so one event really costs ~2.8 s.
+
+### The driver's timeout UNITS BUG is LOAD-BEARING — do not "fix" it alone
+
+`rknpu_job_timeout_clean` compares `ktime_us_delta(now, job->timestamp) >= args->timeout` — MICROseconds
+against a value every other site in the driver treats as milliseconds (`msecs_to_jiffies(args->timeout)`,
+`args->timeout * 1000`). Our int4 submits pass 1500 (ms), so the real reap threshold is **1.5 ms**.
+
+Correcting it from userspace (hand the driver a 1000× larger number, so the buggy comparison lands where it
+was meant to) makes stalls **2.6× WORSE** — A-B-A, n=4000/cell, drain on:
+
+| kernel reap threshold | stalls/4000 |
+|---|---|
+| 1500 µs (the buggy value) | 48 (1.20%) |
+| 1500000 µs (the *intended* value) | **120 (3.00%)** |
+| 1500 µs again | 46 (1.15%) |
+
+Why: the doorbell drains before the next submit, so at submit time the prior job has landed its sentinels
+but is often **not retired**. The 1.5 ms threshold reaps it — i.e. **the units bug accidentally retires
+stale jobs on every submit**, which is exactly what improves dispatch success. Restore the intended value
+and that free cleanup stops. Only correct it together with a no-forward-progress watchdog.
+
+*Corollary for a submits-minimising design:* the driver's cleanup is **submit-triggered** — `timeout_clean`
+runs only when another submit arrives on that core. An architecture that keeps work on the doorbell and
+rarely resubmits therefore has no reliable cleanup path at all, which is how a wedged job becomes the
+D-state teardown cascade. A timer-based watchdog is the only cleanup that works there.
+
+### Retirement drain barrier — 5.8× on the probe, but a WASH end-to-end
+
+`orki_dom_drain` (a tiny BLOCKING submit per core before a domain switch, replacing a blind 1 ms
+`nanosleep`) — order-controlled B-A-B, n=4000/cell: **159/8000 (1.99%)** vs **1376/12000 (11.47%)** for the
+sleep, median unchanged (30.4 vs 31.3 ms). It lands exactly on the ~2% floor the settle sweep plateaued at.
+
+**But on the real 27B it is a wash** (interleaved, 3 reps each): 8 misses vs 7, times equal. The probe at
+ndom=2 switches domains on EVERY rep so its rate is race-dominated; the model switches far less often
+relative to work. **Weight any probe result against a model run before believing it transfers.**
 
 ### Ruled out by measurement — do not re-litigate
 

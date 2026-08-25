@@ -134,6 +134,74 @@ decides where the mapping lands.
 
 Worth reporting upstream against both the vendor driver and `drivers/accel/rocket`.
 
+## Change 4 — signal the fence when a job is torn down without completing (`drivers/rknpu/rknpu_job.c`)
+
+`dma_fence_signal(job->fence)` occurs at exactly ONE site: the `RKNPU_JOB_DONE` completion path.
+`rknpu_job_abort()` and `rknpu_job_timeout_clean()` tear a job down without signalling, and
+`rknpu_job_free()` only does `dma_fence_put()` — a reference drop, not a signal. So a stalled job never
+wakes its waiter, which defeats the point of waiting on a fence to detect a stall.
+
+Fix: in `rknpu_job_free()`, if the fence is not yet signalled, `dma_fence_set_error(-ETIMEDOUT)` then
+`dma_fence_signal()` before the put. No-op on the success path (already signalled). Diff:
+[`04-rknpu-fence-signal-on-abort.patch`](attachments/kernel-patches/04-rknpu-fence-signal-on-abort.patch).
+
+Note `dma_fence` is a **generic Linux primitive** (`drivers/dma-buf`), not an rknpu or NVDLA concept; the
+vendor driver implements the whole `FENCE_IN`/`FENCE_OUT` path and simply left it compiled out.
+
+## Change 5 — per-core progress watchdog (`drivers/rknpu/rknpu_drv.c`)
+
+**This is what root-caused the int4 doorbell "miss".** `rknpu_job_timeout_clean` is not a watchdog: it runs
+only when ANOTHER submit arrives on that core, and it measures TOTAL JOB AGE, which is meaningless for a
+PC-chained job whose task list is extensible at runtime. Change 5 samples the PC completed-task counter
+(`config->pc_task_status_offset & config->pc_task_number_mask`) per core at 1 kHz while a job is
+outstanding, and reports "no task progress in N samples". Detector only — it logs, it does not reap.
+
+Result: on every stall the counter reads **`0x0` with the job >100 ms old on all three cores** — the job is
+accepted (`rc=0`) and **never dispatches**. See [NPU-Quirks](NPU-Quirks) for the full write-up and control.
+
+Params under `/sys/module/rknpu/parameters/`: `wd_period_us` (0 disables), `wd_samples`; counters
+`wd_ticks`, `wd_seen_job`, `wd_pm_skip`, `wd_stalls`. Diff:
+[`05-rknpu-progress-watchdog.patch`](attachments/kernel-patches/05-rknpu-progress-watchdog.patch).
+
+### ⚠ POWER SAFETY — read before touching this code
+
+Two earlier versions were wrong, and the first **hard-hung the board** (no ping, power cycle required):
+
+1. **v1** read NPU MMIO directly from the hrtimer callback. A register read on a powered-down block is an
+   external abort. It hung on its first NPU workload.
+2. **v2** guarded with `pm_runtime_get_if_in_use(rknpu_dev->dev)`. Still wrong on RK3588: this driver keeps
+   its OWN refcount (`power_refcount` / `power_lock`) and `rknpu_power_off()` puts the three PER-CORE genpds
+   (`genpd_dev_npu0/1/2`) directly, so a reference on the parent does not hold them up. It survived only
+   because the deferred power-off keeps the NPU up during a busy run — luck, not correctness.
+3. **v3 (shipped)** samples in PROCESS context (hrtimer → `queue_work`) holding `power_lock`, which
+   `rknpu_power_off()` must also take, so the genpds cannot drop mid-read. It deliberately does **not** call
+   `rknpu_power_get()` — that powers the NPU ON just to read a counter and would pin it up forever; it
+   checks `power_refcount > 0` and skips otherwise. `mutex_trylock` so it can never delay a submit.
+   Measured `wd_pm_skip = 332 / ~35000` samples (0.9%), so coverage is essentially unaffected.
+
+## The fence kernel (`6.1.115-vendor-rk35xx-fence`, 2026-08-25)
+
+Built ON THE SBC (`~/kbuild/linux-rockchip`), armbian/linux-rockchip @ `1cd878b3ac49`, changes 1+2+3+4+5,
+plus **`CONFIG_ROCKCHIP_RKNPU_FENCE=y`** (the only config delta besides LOCALVERSION).
+
+`CONFIG_LOCALVERSION="-vendor-rk35xx-fence"` is deliberate: the running kernel was built with gcc 13.3.0,
+the board has gcc 14.2, and `CONFIG_MODVERSIONS=y` — a same-version rebuild could break module loading. A
+distinct version gives it its own `/lib/modules` tree and leaves the `-sram` kernel completely untouched.
+
+Boot safety was checked first: `CONFIG_NVME_CORE/BLK_DEV_NVME/EXT4_FS=y` and
+`STMMAC_ETH/DWMAC_ROCKCHIP=y` are all BUILT-IN, so the board boots and keeps SSH even if no module loads.
+
+**Select / revert = one symlink flip** (DietPi boots via `boot.scr` + the `Image`/`dtb` symlinks):
+
+```sh
+sudo ln -sfn vmlinuz-6.1.115-vendor-rk35xx-fence /boot/Image   # or ...-sram to revert
+sudo ln -sfn dtb-6.1.115-vendor-rk35xx-fence     /boot/dtb
+sudo reboot
+```
+
+**Patch 03 will not apply with `git apply` or `patch`** — its hunk header is a bare `@@` with no line
+numbers. Apply it manually; the script used is `~/kbuild/p03.py` on the board.
+
 ## The three kernels on the board — a ready-made bisect
 
 | image | SRAM | job.c patch | date |
@@ -141,7 +209,8 @@ Worth reporting upstream against both the vendor driver and `drivers/accel/rocke
 | `vmlinuz-6.1.115-vendor-rk35xx` | ✗ | ✗ | stock |
 | `vmlinuz-6.1.115-vendor-rk35xx-sram.prepatch-bak` | ✓ | ✗ | Jul 8 |
 | `vmlinuz-6.1.115-vendor-rk35xx-sram.pre03-bak` | ✓ | ✓ | Aug 11 |
-| `vmlinuz-6.1.115-vendor-rk35xx-sram` (**running**, +change 3) | ✓ | ✓ | Aug 24 |
+| `vmlinuz-6.1.115-vendor-rk35xx-sram` (+change 3) | ✓ | ✓ | Aug 24 |
+| `vmlinuz-6.1.115-vendor-rk35xx-fence` (**running**, +changes 4,5, `RKNPU_FENCE=y`) | ✓ | ✓ | Aug 25 |
 
 `cmp` confirms the Aug 11 image differs from the Jul 8 backup, so `.prepatch-bak` is a genuine
 **SRAM-without-the-patch** kernel. Booting all three against the same 27B run isolates which change (if

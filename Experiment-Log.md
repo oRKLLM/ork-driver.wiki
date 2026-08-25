@@ -8,6 +8,37 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-08-25 — ★★★ int4 doorbell "miss" root-caused: the job is accepted and NEVER DISPATCHES
+**Probe:** `tools/re/i4_widek_stall_probe.c` (new). **Kernel:** `6.1.115-vendor-rk35xx-fence` (changes 4+5,
+`CONFIG_ROCKCHIP_RKNPU_FENCE=y`). **Full writeup:** [[NPU-Quirks]] · [[Kernel-Modifications]].
+
+The doorbell's long-standing "~1/4000 dispatch drop" costs **~23% of 27B W4A4 prefill**
+(`time = 23.01 s + 3.61 s × misses`, R² 0.967). A kernel watchdog sampling the PC completed-task counter at
+1 kHz settled it: on every stall the counter reads **`0x0` with the job >100 ms old, on all three cores** —
+the submit returns `rc=0` and the hardware never executes a single task. Not a stall, not a partial write.
+
+| finding | result |
+|---|---|
+| stalls are **two shapes**, not a rate | 12/12 misses were `K=17408 N=5120 Sk=2` (27B `ffn_down`) or BCHAIN `N=8192`; 0 elsewhere across ~1.1M programs/run and 7 domains |
+| domain-switch retirement race (contributor) | settle 0 → 10 ms: **5.25% → 2.00%** (n=4000, ~7σ); plateaus at 2–3%, so a second cause remains |
+| retirement drain barrier (`orki_dom_drain`) | **1.99% vs 11.47%** (B-A-B, n=8000/12000), median unchanged — but a **wash end-to-end on the 27B** |
+| driver timeout **units bug is load-bearing** | "fixing" it made stalls **2.6× worse** (48/46 → 120 per 4000) |
+
+**Reusable lessons.** (1) The contiguous-tail sentinel pattern is *not* a partial write — cores get
+contiguous op ranges, so a core that never runs leaves its slice at the sentinel. (2) At a ~2% rate,
+**n=400 gives ~10 events (Poisson ±32%)** — direction only; use ≥4000 and always run the positive control
+in the same pass. Two wrong conclusions here came from n=60 runs. (3) A probe can faithfully reproduce a
+defect and still **over-weight it** relative to production — check against a model run before believing a
+transfer. (4) Reading NPU MMIO from a kernel timer without holding `power_lock` **hard-hangs the board**;
+`pm_runtime_get_if_in_use()` on the parent is *not* sufficient on RK3588 (per-core genpds).
+
+**Ruled out by measurement:** miss-window width (flat 300 ms → 30 s), read visibility (a kernel
+`FROM_DEVICE` re-count recovers nothing), the missing `dsb` between `dc civac` and the load (a real ARM bug,
+fixed, but zero effect on the rate), kernel-side kill (no dmesg fault), int16 sentinel collision, forbidden
+shape, and a post-switch dummy op.
+
+---
+
 ### 2026-08-20 — ★★★ SDP + int4 envelopes closed: 21 guards, 4 inferred bounds, 2 of them fault-generating
 **Commits:** ork-driver `main` `3b1eb96` (int8+fp16 SDP), `6033334` + `bfefc64` (int4). **Probes:** `tools/re/sdp_mcap_probe.c`, `tools/re/i4_hcap_probe.c`. **Full writeup:** [[Exp 2026-08-20 SDP and Int4 Envelopes|Exp-2026-08-20-SDP-and-Int4-Envelopes]].
 
