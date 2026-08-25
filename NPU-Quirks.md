@@ -111,6 +111,98 @@ The >4 GiB sliding window keeps weights resident across several 32-bit IOMMU dom
   region as the vendor lays it out) + `0101:0x0014` next-amount `=(n+3)/2` + ping-pong off. See
   [regcmd ISA Reference](regcmd-ISA-Reference) / `FWD_SOFTMAX_RE_WIP.md`.
 
+## Domain switch races an in-flight nonblock job → the round wedges MID-WRITE, permanently (2026-08-25)
+
+**Symptom.** On a multi-domain int4 (W4A4) prefill, 1–4 doorbell rounds per run never complete. The NPU
+writes a **contiguous PREFIX** of the output surface — always ending on a 64-element boundary, always
+running to the last element — and then stops forever. Recovery (`orki_mc_recover_resubmit`: `ACT_RESET` +
+re-anchor + resubmit) always produces the CORRECT answer, so **numerics never show it**: PPL was bit-identical
+(10.6780) across every run at every setting. It is purely a throughput defect, measured at
+`time = 23.01 s + 3.61 s × misses` (R² 0.967) — ~23% of prefill on the 27B.
+
+**It is NOT a random rate, and the registry's "~1/4000 dispatch-drop" is misleading.** Instrumenting the
+stalled op's SHAPE showed 12 of 12 misses were one of exactly two shapes — zero on anything else, across
+~2000 submits / ~1.1M programs per run and 7 different domains:
+
+| shape | count | path |
+|---|---|---|
+| `K=17408 M=1 N=5120 Sk=2` (the 27B `ffn_down`, widest K) | 8 | per-row doorbell |
+| BCHAIN, chain `N=8192` | 4 | `run_i4_bchain_db` |
+
+That average is over a **bimodal** population: almost every op never fails, two wide shapes fail repeatedly.
+Per *submit* the real rate is ~1/500 — 8× worse than 1/4000. **Quote the shape, not a rate.**
+
+**Root cause (confirmed, ~7σ).** A nonblock doorbell op is "done" when its output cell lands, which is
+**before the kernel retires the job**; switching the IOMMU domain then races the still-in-flight job.
+Measured on `tools/re/i4_widek_stall_probe` (K=17408 N=5120, M=64, ndom=2, **n=4000 per cell**):
+
+| `ORK_DOM_SETTLE_US` | stalls/4000 | rate | median op |
+|---|---|---|---|
+| 0 | 210 | **5.25%** | 30.3 ms |
+| 10 ms | 80 | **2.00%** | 40.1 ms |
+| 30 ms | 110 | 2.75% | 60.3 ms |
+| 100 ms | 118 | 2.95% | 130.5 ms |
+
+So the race is ~60% of the defect — **and the rate PLATEAUS at 2–3%, so a residual ~2% is a second,
+separate cause.** A blind `nanosleep` can only trade throughput for probability; the fix is a real
+retirement barrier (`orki_dom_drain`: a tiny BLOCKING submit per core, ~167 µs vs 10 ms, since jobs are
+queued per core so a blocking job returns only after the core's prior work retires).
+
+**Required conditions (n=400/cell, so direction not magnitude):** the shape alone never stalls. It needs
+**chain depth AND multiple domains**, and they compound:
+
+| M (chain depth) | domains | stalls/400 |
+|---|---|---|
+| 1 | 1 | 0 |
+| 64 | 1 | 3 |
+| 1 | 2 | 2 |
+| 64 | 2 | 10 |
+
+Per *op* the M=1/ndom=2 cell is worst (1/200 vs 1/8533), i.e. **domain switching dominates, chain depth is
+secondary.** Stalls also arrive in **consecutive pairs** (~618 ms then ~2149 ms): the recovery's `ACT_RESET`
+leaves the next round primed to stall, so one event really costs ~2.8 s.
+
+### Ruled out by measurement — do not re-litigate
+
+- **Waiting longer.** At a 30 s window the output is STILL absent (300× the normal 102 ms). Permanent.
+- **Read visibility / cache.** A kernel `orki_bsync(FROM_DEVICE)` re-count at miss time recovers NOTHING
+  (3904 vs 3904, …). The data is genuinely absent, not merely unseen. (A missing `dsb` between `dc civac`
+  and the load WAS a real ARM bug and is fixed — but it changed the miss rate not at all.)
+- **Kernel killing the job.** dmesg during a miss shows no fault, reset or timeout — only domain switches.
+- **int16 sentinel value collision** (`0x7fff` IS a reachable W4A4 accumulator): the pattern is one
+  contiguous run, not scattered singletons.
+- **A forbidden shape.** Non-deterministic stop point (1, 5, 24, 118, 131 rows), random op index, and the
+  resubmitted identical shape always computes correctly.
+- **Detection tuning.** Miss rate is flat across 300 ms / 614 ms / 2 s / 30 s windows; a learned window
+  (2 s catch-all trimmed to k×EWMA) measured a wash against a fixed 300 ms.
+
+### Two methodology traps this cost us
+
+1. **Sample size.** At a ~2.5% rate, n=400 gives ~10 events (Poisson ±32%) — direction only. A single
+   60-rep run reproduced 2/60 while an identical rerun gave 0/60, which briefly looked like a clean
+   necessary-conditions result. An even-vs-uneven K test returned 0/60 *including the positive control*,
+   i.e. measured nothing. **Use ≥4000 reps for any rate comparison, and always run the positive control in
+   the same pass.** The original "settle makes no difference" verdict was 3 model runs at ~2 events each —
+   at n=4000 it reverses outright.
+2. **Threshold vs baseline.** The detector is a wall-time threshold and the settle inflates every op: at
+   settle=100 ms the median op is 130 ms, so a 100 ms threshold flagged 4000/4000 as "stalls". Use a
+   threshold above the inflated baseline and below the ~618 ms stall signature (400 ms works for 0–100 ms).
+
+**Reproducer:** `make i4_widek_stall_probe` (`tools/re/i4_widek_stall_probe.c`) — no model, no 11 GB pack,
+~2 min/data-point. `tools/i4_doorbell_probe` CANNOT test this shape: its blocking reference `run_chain_i4`
+is bounded at K≤4096, so both arms just return "rc errs".
+
+```sh
+sudo ORK_NPU_LOCK_WAIT=1200 tools/util/npu_guard.sh -- env ORK_MM_TIMEOUT=3000 \
+  ./i4_widek_stall_probe 4000 17408 5120 400 2 64      # reps K N slow_ms ndom M
+```
+
+**Board hazard:** an unrecovered stall escalates. Once a job is stuck in a domain, EVERY later domain switch
+times out at 6 s and teardown does one switch per buffer, so teardown never finishes and the process goes
+**D-state (unkillable)** — reboot required. Seen 3× in one session. Do not `kill -9`; SIGTERM, then reboot,
+then **re-pin the governors** (they reset on boot and a parked DMC governor silently halves throughput).
+
+
 ## Other established quirks (cross-references)
 
 - **int8 mode entry needs an NPU reset.** The first int8 submit wedges unless the NPU is reset when switching *into* int8 (fp16 cold-starts stale and the warmup handles it; int8 does not). `run()` issues `RKNPU_ACT_RESET` on the fp16→int8 transition, then re-warms. Mixing dtypes on one context works but each mode switch triggers a one-time re-warm. See `src/npu.c` `run()` and AGENTS.md §5.
