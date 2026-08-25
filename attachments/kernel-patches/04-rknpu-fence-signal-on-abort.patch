@@ -1,0 +1,42 @@
+diff --git a/drivers/rknpu/rknpu_job.c b/drivers/rknpu/rknpu_job.c
+index 57d67d81f..13da36cdb 100644
+--- a/drivers/rknpu/rknpu_job.c
++++ b/drivers/rknpu/rknpu_job.c
+@@ -101,8 +101,20 @@ static void rknpu_job_free(struct rknpu_job *job)
+ 		rknpu_gem_object_put(&task_obj->base);
+ #endif
+ 
+-	if (job->fence)
++	if (job->fence) {
++		/* #patch: a job torn down WITHOUT completing (rknpu_job_timeout_clean /
++		 * rknpu_job_abort) never reaches the RKNPU_JOB_DONE path, so its fence is
++		 * never signalled and every waiter blocks until its OWN timeout expires --
++		 * which defeats the point of waiting on a fence to detect a stalled job.
++		 * Signal it with an error instead, so a waiter wakes immediately and can
++		 * tell a stall from a completion via dma_fence_get_status(). No-op on the
++		 * success path, where the completion IRQ already signalled it. */
++		if (!dma_fence_is_signaled(job->fence)) {
++			dma_fence_set_error(job->fence, -ETIMEDOUT);
++			dma_fence_signal(job->fence);
++		}
+ 		dma_fence_put(job->fence);
++	}
+ 
+ 	if (job->args_owner)
+ 		kfree(job->args);
+@@ -718,6 +730,7 @@ static void rknpu_job_timeout_clean(struct rknpu_device *rknpu_dev,
+ 				spin_unlock_irqrestore(&rknpu_dev->irq_lock,
+ 						       flags);
+ 
++				rknpu_iommu_domain_put(rknpu_dev); /* #patch: reap the domain ref this timed-out job leaked (job_done/job_abort put; timeout_clean forgot) -> fixes multi-domain switch wedge */
+ 				do {
+ 					schedule_work(&job->cleanup_work);
+ 
+@@ -823,6 +836,7 @@ static int rknpu_submit(struct rknpu_device *rknpu_dev,
+ 	if (args->flags & RKNPU_JOB_NONBLOCK) {
+ 		job->flags |= RKNPU_JOB_ASYNC;
+ 		rknpu_job_timeout_clean(rknpu_dev, job->args->core_mask);
++		rknpu_wd_arm(rknpu_dev);   /* #patch: start the progress watchdog for this job */
+ 		rknpu_job_schedule(job);
+ 		ret = job->ret;
+ 		if (ret) {
