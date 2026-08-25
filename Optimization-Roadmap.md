@@ -1186,3 +1186,55 @@ uniform pack cannot express.
    without the reset, not just the ioctl.
 3. Only if 1 says per-core AND 2 says the time is recoverable: make `last_dt` per-core and route int4/int8
    chains to disjoint cores, dynamically.
+
+---
+
+## <a name="tier-19"></a>Tier 19 — The doorbell spine is dtype-agnostic substrate living in `src/npu/i8/` ⬜ **structural; it has already cost real debugging time**
+
+**The observation (user, 2026-08-25).** The tree is modularized by PRECISION (`src/npu/{i8,i4,f16,i16}/`),
+with the stated rule that *only dtype DISPATCH stays in the scaffold* and that a contract with no dtype in
+it is substrate belonging in `npu/core/`. The NONBLOCK doorbell spine violates both. `ork_dyn_begin_mc`
+lives in `src/npu/i8/dyn.c`, takes a `dt` argument, and dispatches out of the **int8** folder:
+
+```c
+src/npu/i8/dyn.c:268:  if (dt == DT_I4) return ork_i4_dyn_begin_mc(c, S, tasks, nc);
+```
+
+A function that takes a dtype selector *is* a dispatcher, and `i8/` should not know `DT_I4` exists.
+
+**Extent (measured 2026-08-25).** 26 foreign-dtype references inside the int8 folder:
+
+| file | `DT_F16` | `DT_I4` |
+|---|---|---|
+| `src/npu/i8/dyn.c` | 9 | 1 |
+| `src/npu/i8/colsplit.c` | 12 | 0 |
+| `src/npu/i8/dyn_ctl.c` | 1 | 3 |
+
+The reverse direction is nearly clean — `i4/pack.c`'s 9 `DT_I8` refs are CONVERSION, which the naming
+convention already exempts. So this is one-directional leakage, not mutual coupling: `dyn.c`,
+`dyn_ctl.c` and `colsplit.c` are the **doorbell spine and column-split scheduler**, dtype-agnostic
+substrate wearing an `i8/` label.
+
+**Why it is not cosmetic — it caused a wasted board run.** While root-causing the permanent int4 doorbell
+round stall, the `pp=1` (no-HW-chaining) diagnostic was added to `ORK_MC_ROUND` in `i8/dyn.c` — which the
+int4 workload never reaches, because of the early return above. The A/B came back "no effect" from
+instrumentation that never executed, and the only reason it was caught is that removing HW chaining failed
+to produce the expected ~3.4x slowdown. A layout where the int4 submit lives in the int4 folder makes that
+class of mistake structurally impossible. A second symptom the same day: the diagnostic pushed
+`i4/chain.c` over its 900/935-line size budget, because precision-specific submit paths keep accreting into
+files that are already doing two jobs.
+
+**Proposed shape** (follows the existing `sdp.c` / `norm.c` precedent for op families that span precisions):
+- Move the spine to `npu/core/` — `ork_dyn_begin*`, `ork_dyn_end`, progress/poll, recover/resubmit. Its
+  contract (submit NONBLOCK, poll an output sentinel, recover a dropped round) has no dtype in it.
+- Each precision folder contributes only program CONSTRUCTION and its completion predicate (int4's int16
+  full-surface poll, int8's per-row last-col, fp16's in-submit drain) behind one small vtable-ish struct.
+- `colsplit.c` likewise: the scheduler is agnostic; the fp16 accumulate path is not.
+- Dtype dispatch moves to `npu.c`, where the convention says it belongs.
+
+**Verification:** behavior-preserving, so board `make test` must pass **byte-identical**, plus
+`mode_probe` and a refreshed `tests/sbc_attest.txt` in the same commit (all three files are CORE →
+`ATTEST_SRCS`). Restore `src/npu/i4/chain.c` to its 935 budget as part of the move.
+
+**Sequencing:** do it AFTER the int4 doorbell stall is root-caused — the investigation is touching these
+exact files, and a large move mid-investigation would invalidate the in-flight A/Bs.
