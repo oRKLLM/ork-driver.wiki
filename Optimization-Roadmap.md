@@ -1189,7 +1189,7 @@ uniform pack cannot express.
 
 ---
 
-## <a name="tier-19"></a>Tier 19 — The doorbell spine is dtype-agnostic substrate living in `src/npu/i8/` ⬜ **structural; it has already cost real debugging time**
+## <a name="tier-19"></a>Tier 19 — The doorbell spine is dtype-agnostic substrate living in `src/npu/i8/` ✅ **DONE 2026-08-25 (moved to `npu/core/`, behaviour-preserving)**
 
 **The observation (user, 2026-08-25).** The tree is modularized by PRECISION (`src/npu/{i8,i4,f16,i16}/`),
 with the stated rule that *only dtype DISPATCH stays in the scaffold* and that a contract with no dtype in
@@ -1235,6 +1235,42 @@ files that are already doing two jobs.
 **Verification:** behavior-preserving, so board `make test` must pass **byte-identical**, plus
 `mode_probe` and a refreshed `tests/sbc_attest.txt` in the same commit (all three files are CORE →
 `ATTEST_SRCS`). Restore `src/npu/i4/chain.c` to its 935 budget as part of the move.
+
+### OUTCOME (2026-08-25) — seam measured at ZERO crossing symbols
+
+`git mv src/npu/i8/{dyn.c,dyn_ctl.c,colsplit.c} src/npu/core/`, spine API relocated from the private
+`npu/i8/i8.h` into `npu/core.h` (the substrate interface), the two int8-namespaced `ork_i8_dyn_begin_seq*`
+declarations kept in `i8.h`, Makefile CORE paths updated. Board `make test`: **ALL TESTS PASSED**, attest
+refreshed. `make check-registry` clean — including check 6, the cross-folder private-header gate that is
+exactly what this violated.
+
+**The seam was cheaper than the file sizes suggest, and cheaper than estimated.** Of the ~130 symbols in
+`i8.h`, the three files used 7–14 each — but almost all were the *spine's own API* (`ork_dyn_chain`,
+`_begin`, `_end`, `_progress`, `_halt`, `_append`, `_dump`), which travels WITH the code, plus `ork_npu` /
+`ork_w` / `ork_mm_task_i8` which were already tree-wide in `internal.h`. Every precision helper the spine
+calls (`orki_f16_synth/_mcap/_sched/_slice_us`, `orki_i4_ktmo_ms`) was already in `internal.h`, and the one
+apparent straggler, `orki_i8_synth`, turned out to be **already declared in `core.h`**. Net crossing
+symbols: **0** — the same class as the earlier three-way `i8/dyn.c` split, not the 28-symbol `orkd.c` case.
+Measuring first (as this repo's size-budget note instructs) turned a scary-looking 1,586-line move into a
+mechanical one.
+
+### What was NOT done, and why
+
+Moving the dtype DISPATCH itself into `npu.c` (which the convention nominally wants) was **rejected**:
+`npu.c` is 2948 lines against a **2950** budget that is deliberately *ratchet-down only*, so adding a
+dispatcher there would violate the ratchet's whole purpose. `ork_dyn_begin_mc`'s contract carries no dtype
+(it infers from `tasks[0].w->dtype`), so a substrate file routing to precision modules is the ordinary
+dispatcher pattern — and materially different from the original defect, which was an **int8-labelled file**
+dispatching to int4.
+
+Instead the concrete trap was closed where it actually bites: a banner on `ork_dyn_begin_mc` and a note on
+`ORK_MC_ROUND` recording that **int4 never reaches the body** — the exact mistake that produced a full
+"no effect" A/B against the 27B from code that never executed, caught only because removing HW chaining
+failed to produce the expected slowdown. `AGENTS.md`'s layout map is updated to match.
+
+Remaining leakage is now honest rather than mislabelled: `core/dyn.c`, `core/dyn_ctl.c` and
+`core/colsplit.c` still reference `DT_F16`/`DT_I4`, but they are substrate files doing dispatch and
+shared int8+fp16 work (one implementation, two precisions sharing a 4-byte C — the convention's MULTI case).
 
 **Sequencing:** do it AFTER the int4 doorbell stall is root-caused — the investigation is touching these
 exact files, and a large move mid-investigation would invalidate the in-flight A/Bs.
