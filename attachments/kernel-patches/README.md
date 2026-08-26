@@ -60,3 +60,31 @@ Apply on top of 01+02+03. **Patch 03 will not apply with `git apply`/`patch`** �
 **Retraction:** the board resets seen on 2026-08-25 were blamed on Change 5 (the progress watchdog) from a
 single A/B. That was wrong — the same workload with the watchdog ON later survived, and the real fault is
 Change 6's vendor bug. Only the Change-5 v1 hard-hang is attributable to the watchdog. It ships default-off.
+
+### 2026-08-26 additions — changes 7-9 (two real fixes + the diagnostic bundle)
+
+Running on `10.3.0.236` as kernel **#12** of `6.1.115-vendor-rk35xx-fence`.
+
+- `07-rknpu-null-iommu-domain-guards.patch` — **FIX.** `rknpu_iommu_dma_{map,unmap}_sg()` and
+  `_alloc_iova()` dereference the IOMMU domain with no NULL check, and `rknpu_iommu_switch_domain()` can
+  leave the device attached to *no* domain (detach succeeds, both attaches fail). Reached whenever a stalled
+  job makes the switch time out. Guard fired **12 times in one run** — the detached state is real.
+- `08-rknpu-abort-published-freed-job.patch` — **FIX.** `rknpu_job_abort()` clears `subcore_data->job` only
+  when `!job->irq_entry[i]` but frees the job unconditionally, publishing a dangling pointer that the IRQ
+  handler, `rknpu_job_next()` and the watchdog all read. Causes slab corruption that panics later somewhere
+  unrelated (`__memcg_kmem_charge_page` via fork, `sg_free_table`, `cfs_rq_clock_pelt`).
+- `99-ALL-current-state.patch` — the **complete** cumulative diff (changes 1-9, 794 insertions, 11 files)
+  against base `1cd878b3ac49`. This is the authoritative record of what the running kernel is; the numbered
+  patches above are extracted from it for cherry-picking.
+
+Both fixes were verified to `git apply --check` cleanly against a pristine worktree at the base commit, and
+to reverse-apply against the board tree (i.e. they match it exactly).
+
+```sh
+cd /root/linux-rockchip && git checkout 1cd878b3ac49
+git apply 99-ALL-current-state.patch          # everything, or:
+git apply 07-rknpu-null-iommu-domain-guards.patch 08-rknpu-abort-published-freed-job.patch   # just the fixes
+```
+
+**Do not enable the Change-9 kick** (`wd_kick`, `wd_period_us` — both default 0). Its headline result was
+retracted, and an unchecked re-attach in it once produced 153 domain-switch timeouts (933 s of a 955 s run).

@@ -247,6 +247,129 @@ The historical hard wedges recorded elsewhere in this wiki have the same fingerp
 - A durable fallback runs on the NVMe: `kmsglog.py` → `/home/michael/ork-outbox/kern.log`, `fsync` per
   message, outside RAMlog.
 
+## Change 7 — NULL IOMMU domain dereferenced in the GEM DMA paths (`drivers/rknpu/rknpu_iommu.c`)
+
+`rknpu_iommu_dma_map_sg()`, `rknpu_iommu_dma_unmap_sg()` and `rknpu_iommu_dma_alloc_iova()` each dereference
+`iommu_get_domain_for_dev()` (or the domain handed to them) **with no NULL check**, one line in:
+
+```c
+struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+struct rknpu_iommu_dma_cookie *cookie = (void *)domain->iova_cookie;   /* boom */
+```
+
+And the device really can end up attached to **no domain at all**: `rknpu_iommu_switch_domain()` does
+`iommu_detach_device(src)` and then, if attaching `dst` fails, tries to re-attach `src` — if that also fails
+it returns with the device detached. This is reachable in normal operation, because a stalled job cannot be
+drained, so the switch hits its 6 s timeout (`switch iommu domain time out`) and the abort path runs.
+
+Captured (netconsole):
+
+```
+Unable to handle kernel NULL pointer dereference at virtual address 0000000000000040
+pc : rknpu_iommu_dma_map_sg+0x48    Comm: i4_widek_stall_
+  rknpu_gem_object_create / rknpu_gem_create_ioctl / drm_ioctl
+```
+
+and, after guarding only `map_sg`, the identical shape at `rknpu_iommu_dma_unmap_sg+0x3c` on the next run.
+
+Fix: a `rknpu_iommu_cookie()` helper that returns NULL with a ratelimited error instead of faulting (callers
+turn it into an ordinary failure), plus a switch failure path that attaches any still-valid domain rather
+than returning detached. Diff:
+[`07-rknpu-null-iommu-domain-guards.patch`](attachments/kernel-patches/07-rknpu-null-iommu-domain-guards.patch)
+— applies standalone to the base commit.
+
+**This is not theoretical: the guard fired 12 times in a single run.** The detached state happens.
+
+---
+
+## Change 8 — `rknpu_job_abort` publishes a freed job pointer (`drivers/rknpu/rknpu_job.c`)
+
+```c
+if (job == subcore_data->job && !job->irq_entry[i]) {
+        subcore_data->job = NULL;
+        subcore_data->task_num -= rknpu_get_task_number(job, i);
+}
+...
+rknpu_job_cleanup(job);          /* frees the job EITHER WAY */
+```
+
+The clear is gated on `!job->irq_entry[i]`, but the free is not. Whenever `irq_entry[i]` is set, the job is
+freed while `subcore_data->job` still points at it. The IRQ handler, `rknpu_job_next()` and the progress
+watchdog all read that field, so the next reader touches freed slab.
+
+Because the corruption and the crash are far apart, this never looked like an NPU bug. Observed panic sites,
+all downstream of the same root:
+
+```
+BUG: Bad page cache ... "still mapped when deleted"   (shmem_evict_inode)
+__memcg_kmem_charge_page  <- copy_process <- fork, from dropbear
+sg_free_table / __free_pages  <- rknpu_gem_object_destroy
+cfs_rq_clock_pelt <- attach_entity_cfs_rq
+```
+
+Fix: clear `subcore_data->job` unconditionally; keep the `task_num` adjustment gated exactly as before so the
+accounting is unchanged. Diff:
+[`08-rknpu-abort-published-freed-job.patch`](attachments/kernel-patches/08-rknpu-abort-published-freed-job.patch)
+— applies standalone to the base commit.
+
+**Consequence worth knowing:** with the dangling pointer gone, the Change-9 stall kick correctly finds NULL
+and declines — and measured recovery drops from "3/3" to **0/5**. See the retraction below.
+
+---
+
+## Change 9 — doorbell-stall diagnostics and per-core reset (DIAGNOSTIC, default-off)
+
+A bundle built to root-cause the int4 NONBLOCK dispatch stall. Not intended to ship: `RKNPU_ACT_RESET_CORE`
+uABI (0x100, outside the vendor 0-25 range) + `rknpu_soft_reset_core()`; `rknpu_job_kick_stalled()` with
+`wd_kick` modes; `KICKLAT` timing; commit-register snapshot and full PC register-block dump; IOMMU
+attach/switch counters; MMU register dump at stall; a settle-only kick mode.
+
+It also fixes a real vendor wart found on the way: **`rknpu_soft_reset()` returned 0 (success) on a failed
+`mutex_trylock` without resetting.** Harmless until something else took `reset_lock` — once the kick did,
+userspace `ACT_RESET` became a silent no-op and throughput fell ~10x (2.7 vs 34 commits/s).
+
+### What it measured — four hypotheses refuted with counters
+
+| hypothesis | instrument | result |
+|---|---|---|
+| deferred attach leaves a stale page table | `rk_dbg_attach_deferred` | **refuted** — 0 deferred vs 1017 programmed |
+| the switch races an in-flight job | `rknpu_dbg_switch_inflight` | **refuted** — 0 in-flight vs 1012 idle |
+| the MMU itself wedges | `RK_MMU_STATUS` at stall | **refuted** — all 4 banks `0x19` = paging, **idle**, replay-empty |
+| recovery needs post-reset settle time | settle 2/10/40 ms | **refuted** — 0 recovered of 20 |
+
+An **idle** MMU at stall time is the sharpest clue on record: the NPU core never issued a memory request, so
+the failure is upstream of the IOMMU entirely.
+
+### ⚠ RETRACTION — "the IOMMU re-attach is what makes recovery work"
+
+An earlier result here claimed the IOMMU detach/attach was the essential recovery ingredient (3/3 with it,
+0/11 without). **That is retracted.** Once Change 8 stopped `abort` publishing a freed job, the kick recovers
+**0/5**. The original measurement was almost certainly re-committing a job that had already been freed —
+consistent with its suspiciously identical ~4.47 ms completions (4466/4471/4473/4478 us). Do not build on it,
+and do not cite the 3/3-vs-0/11 split.
+
+The kick also had a defect of its own: its `iommu_attach_device()` return was **unchecked**, so a failed
+re-attach left the device detached. One occurrence produced **153 switch timeouts — 933 s of a 955 s run**.
+Now checked with a fallback, but not fully contained.
+
+**Leave `wd_kick=0` and `wd_period_us=0` (both defaults).** Post-retraction the kick has no demonstrated
+benefit, and it can wedge the driver into 6-second-timeout purgatory.
+
+### Watchdog cadence — a 100x throughput trap
+
+Detection latency is `wd_samples * wd_period_us`. `wd_period_us=1000` (1 kHz) queues work every millisecond
+and contends on the power/reset locks: **2.8 commits/s vs 283-490/s warm**. Use `wd_period_us=10000` with
+`wd_samples=12` — the same ~120 ms detection at a tenth the sampling cost.
+
+### Complete current state
+
+The board is running **kernel #12** = base commit + all of changes 1-9. The exact cumulative diff is
+[`99-ALL-current-state.patch`](attachments/kernel-patches/99-ALL-current-state.patch) (794 insertions, 11
+files) — apply it to `1cd878b3ac49` to reproduce the running kernel. Changes 7 and 8 are additionally
+provided standalone because they are real fixes worth carrying without the diagnostics.
+
+---
+
 ## The fence kernel (`6.1.115-vendor-rk35xx-fence`, 2026-08-25)
 
 Built ON THE SBC (`~/kbuild/linux-rockchip`), armbian/linux-rockchip @ `1cd878b3ac49`, changes 1+2+3+4+5,

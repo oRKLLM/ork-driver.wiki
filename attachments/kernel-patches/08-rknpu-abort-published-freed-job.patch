@@ -1,0 +1,32 @@
+--- a/drivers/rknpu/rknpu_job.c
++++ b/drivers/rknpu/rknpu_job.c
+@@ -573,10 +573,26 @@
+ 	for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
+ 		if (job->args->core_mask & rknpu_core_mask(i)) {
+ 			subcore_data = &rknpu_dev->subcore_datas[i];
+-			if (job == subcore_data->job && !job->irq_entry[i]) {
++			if (job == subcore_data->job) {
++				/* #patch35: clear UNCONDITIONALLY.
++				 *
++				 * Upstream gates this on !job->irq_entry[i], but rknpu_job_cleanup()
++				 * below frees the job either way -- so whenever irq_entry[i] is set
++				 * this left a DANGLING pointer in subcore_data->job. The IRQ handler,
++				 * rknpu_job_next() and the progress watchdog all read that field, so
++				 * the next reader touches freed slab. The resulting corruption panics
++				 * somewhere unrelated seconds later (observed:
++				 * __memcg_kmem_charge_page via fork from dropbear, and
++				 * sg_free_table/__free_pages), which is why it never looked like an
++				 * NPU bug. Reached whenever an aborted job is stuck -- e.g. after
++				 * "switch iommu domain time out".
++				 *
++				 * Keep the task_num adjustment gated as before so the accounting is
++				 * unchanged; only the freed-pointer publication is fixed. */
++				if (!job->irq_entry[i])
++					subcore_data->task_num -=
++						rknpu_get_task_number(job, i);
+ 				subcore_data->job = NULL;
+-				subcore_data->task_num -=
+-					rknpu_get_task_number(job, i);
+ 			}
+ 		}
+ 	}

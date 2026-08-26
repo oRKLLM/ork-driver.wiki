@@ -1,0 +1,140 @@
+--- a/drivers/rknpu/rknpu_iommu.c
++++ b/drivers/rknpu/rknpu_iommu.c
+@@ -12,17 +12,56 @@
+ 
+ #define RKNPU_SWITCH_DOMAIN_WAIT_TIME_MS 6000
+ 
++/* #patch33: never dereference a NULL iommu domain.
++ *
++ * rknpu_iommu_switch_domain() does detach(src) then attach(dst); if the attach fails it tries to
++ * re-attach src, and if THAT fails too the device is left attached to NO domain. The switch does
++ * fail in practice: a stalled job cannot be drained, so the switch times out
++ * ("switch iommu domain time out") and the abort path runs. The next GEM allocation then called
++ * iommu_get_domain_for_dev() and dereferenced the NULL result one line later:
++ *
++ *   Unable to handle kernel NULL pointer dereference at virtual address 0000000000000040
++ *   pc : rknpu_iommu_dma_map_sg+0x48   Comm: i4_widek_stall_
++ *     rknpu_gem_object_create / rknpu_gem_create_ioctl
++ *
++ * which kills the board (this is a strong candidate for the long-standing "NPU wedge needs a
++ * power cycle"). Turn an unrecoverable panic into an ordinary error return. */
++static struct rknpu_iommu_dma_cookie *rknpu_iommu_cookie(struct device *dev,
++							 const char *who)
++{
++	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
++
++	if (!domain) {
++		dev_err_ratelimited(dev, "%s: NPU attached to NO iommu domain (a domain switch left it detached)\n",
++				    who);
++		return NULL;
++	}
++	if (!domain->iova_cookie) {
++		dev_err_ratelimited(dev, "%s: iommu domain has no iova cookie\n", who);
++		return NULL;
++	}
++	return (struct rknpu_iommu_dma_cookie *)domain->iova_cookie;
++}
++
++
+ dma_addr_t rknpu_iommu_dma_alloc_iova(struct iommu_domain *domain, size_t size,
+ 				      u64 dma_limit, struct device *dev,
+ 				      bool size_aligned)
+ {
+-	struct rknpu_iommu_dma_cookie *cookie = (void *)domain->iova_cookie;
+-	struct iova_domain *iovad = &cookie->iovad;
++	struct rknpu_iommu_dma_cookie *cookie;
++	struct iova_domain *iovad;
+ 	unsigned long shift, iova_len, iova = 0;
+ 	unsigned long limit_pfn;
+ 	struct iova *new_iova = NULL;
+ 	bool alloc_fast = size_aligned;
+ 
++	if (!domain || !domain->iova_cookie) {   /* #patch34 */
++		dev_err_ratelimited(dev, "%s: no iommu domain/cookie\n", __func__);
++		return 0;
++	}
++	cookie = (struct rknpu_iommu_dma_cookie *)domain->iova_cookie;
++	iovad = &cookie->iovad;
++
+ 	shift = iova_shift(iovad);
+ 	iova_len = size >> shift;
+ 
+@@ -209,8 +248,9 @@
+ 			   bool iova_aligned)
+ {
+ 	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+-	struct rknpu_iommu_dma_cookie *cookie = (void *)domain->iova_cookie;
+-	struct iova_domain *iovad = &cookie->iovad;
++	struct rknpu_iommu_dma_cookie *cookie =
++		rknpu_iommu_cookie(dev, __func__);   /* #patch33 */
++	struct iova_domain *iovad;
+ 	struct scatterlist *s = NULL, *prev = NULL;
+ 	int prot = rknpu_dma_info_to_prot(dir, dev_is_dma_coherent(dev));
+ 	dma_addr_t iova;
+@@ -219,6 +259,10 @@
+ 	ssize_t ret = -EINVAL;
+ 	int i = 0;
+ 
++	if (!cookie)
++		return 0;   /* #patch33: 0 == mapping failed, per this function's convention */
++	iovad = &cookie->iovad;
++
+ 	if (iova_aligned)
+ 		return dma_map_sg(dev, sg, nents, dir);
+ 
+@@ -299,8 +343,9 @@
+ 			      bool iova_aligned)
+ {
+ 	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+-	struct rknpu_iommu_dma_cookie *cookie = (void *)domain->iova_cookie;
+-	struct iova_domain *iovad = &cookie->iovad;
++	struct rknpu_iommu_dma_cookie *cookie =
++		rknpu_iommu_cookie(dev, __func__);   /* #patch34 */
++	struct iova_domain *iovad;
+ 	size_t iova_off = 0;
+ 	dma_addr_t end = 0, start = 0;
+ 	struct scatterlist *tmp = NULL;
+@@ -308,6 +353,10 @@
+ 	size_t size = 0;
+ 	int i = 0;
+ 
++	if (!cookie)
++		return;   /* #patch34: nothing mapped through a domain that is gone */
++	iovad = &cookie->iovad;
++
+ 	if (iova_aligned)
+ 		return dma_unmap_sg(dev, sg, nents, dir);
+ 
+@@ -461,10 +510,32 @@
+ 				"failed to attach dst iommu domain, id: %d, ret: %d\n",
+ 				domain_id, ret);
+ 			if (iommu_attach_device(src_domain, rknpu_dev->dev)) {
++				int _d;
++
+ 				LOG_DEV_ERROR(
+ 					rknpu_dev->dev,
+ 					"failed to reattach src iommu domain, id: %d\n",
+ 					src_domain_id);
++				/* #patch34: detach(src) already happened, so the device is now
++				 * attached to NO domain. Every later map/unmap dereferences
++				 * iommu_get_domain_for_dev() == NULL and panics the box, seconds
++				 * later and far from here. Attach ANYTHING still valid rather
++				 * than return with the device unattached. */
++				for (_d = 0; _d < RKNPU_MAX_IOMMU_DOMAIN_NUM; _d++) {
++					if (!rknpu_dev->iommu_domains[_d])
++						continue;
++					if (!iommu_attach_device(
++						    rknpu_dev->iommu_domains[_d],
++						    rknpu_dev->dev)) {
++						rknpu_dev->iommu_domain_id = _d;
++						rknpu_dev->iommu_group->default_domain =
++							rknpu_dev->iommu_domains[_d];
++						LOG_DEV_ERROR(rknpu_dev->dev,
++							      "recovered onto iommu domain %d\n",
++							      _d);
++						break;
++					}
++				}
+ 			}
+ 			return ret;
+ 		}
