@@ -290,10 +290,18 @@ lever. `RKNPU: soft reset, num: 6` prints `num_srsts`, the COUNT of DT reset pha
 
 ### Measurement discipline
 
-**`/var/log` is tmpfs on this board (DietPi RAMlog, 50 MB).** `/var/log/ork-kmsg.log` solves the dmesg
-ring-overflow problem WITHIN a boot, but it is wiped on every reboot and a verbose profiling run can
-fill it. Copy data off before rebooting, or write to `/home`//`root` (NVMe). A whole run's per-commit
-profile was lost this way.
+**Kernel log capture that actually survives: `/var/lib/ork-logs/kmsg.log`** (systemd unit
+`ork-kmsglog`, `dd if=/dev/kmsg ... oflag=dsync,append`, on the NVMe rootfs). Two failure modes it
+avoids, both of which cost a dataset here:
+
+- `dmesg` alone is not enough — the kernel ring OVERFLOWS on a bad run and silently truncates, which
+  makes a coverage denominator read as zero.
+- **`/var/log` is tmpfs on this board (DietPi RAMlog, 50 MB), so anything written there is WIPED ON
+  EVERY REBOOT** and a verbose profiling run can fill it. An entire per-commit profile was lost to a
+  reboot before it could be analysed.
+
+The unit rotates the previous boot's capture to `kmsg.log.prev` on start, so the log from *before* a
+crash or reboot is still readable afterwards — which is the case that matters for wedges.
 
 
 - **A count that matches is not a cause.** THREE false root causes this session came from exactly that:
