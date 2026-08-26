@@ -471,6 +471,69 @@ code would be churn with no upside — but if this driver is ever backported bel
 
 ---
 
+## Change 12 — the progress watchdog is ON by default, and `wd_kick` is deleted
+
+### 12a. `rknpu_wd_arm()` never fired for blocking submits (the bug that made the watchdog useless)
+
+The arm site lived inside `if (args->flags & RKNPU_JOB_NONBLOCK)` in `rknpu_submit()`, so a **blocking**
+submit was never sampled. That is not a corner case: `ork_dyn_colsplit()` issues blocking submits by default
+("NO barrier + BLOCKING submit — EXACTLY the mcworker", `src/npu/core/colsplit.c:48`) and only goes NONBLOCK
+under `ORK_F16_SENTINEL`. Its `ork_dyn_` prefix makes it look like the doorbell path; **it is not**.
+
+Found the hard way by a second agent debugging a 1.5B-Q8 stall: with `wd_period_us=1000` set by hand, the run
+stalled 8 times and recorded **`wd_ticks=0`** — the hrtimer never started once, so the instrumentation built
+to catch these stalls could not observe the very path that stalls. Meanwhile a stalled blocking submit sits
+in `rknpu_job_wait()` for its whole timeout; **60.6 s** was measured.
+
+Fix: arm on every submit. Verified — a blocking-submit workload now yields `wd_ticks=66`, `wd_seen_job=78`
+where it previously gave `0/0`.
+
+### 12b. Detection is now default-ON (`wd_period_us=10000`, `wd_samples=12`, ~120 ms)
+
+Both original reasons for opt-in have expired: the "it caused board resets" attribution was **retracted**
+(that was the change-6 vendor IRQ bug), and the throughput objection was a *cadence* problem, not an inherent
+one. Measured A/B on this board (2000-rep int4 probe, `ndom=1`, interleaved x3, warm-up discarded):
+
+| | r1 | r2 | r3 | mean |
+|---|---|---|---|---|
+| OFF | 133/s | 133/s | 133/s | **133.0/s** |
+| ON (10 ms x 12) | 131/s | 133/s | 129/s | **131.0/s** |
+
+**~1.5%** — small but real, and not described as free. Paid on every submit now that 12a landed. Judged
+worth it: the stalls it exposes cost ~23% of 27B prefill and were previously invisible. Validated
+immediately — `make test` on kernel #16 passed while reporting **`wd_stalls=2`**, two stalls that until now
+were silent.
+
+**Do NOT lower `wd_period_us` to 1000 without lowering `wd_samples` too**: 1 kHz sampling costs ~100x
+throughput (2.8 vs 283-490 commits/s).
+
+### 12c. `wd_kick` deleted
+
+The auto-recovery kick is removed entirely: the `wd_kick` parameter, `rknpu_job_kick_stalled()`,
+`wd_settle_us`, the `KICKLAT` timing and the MMU register dump that only it called.
+
+Basis for deletion — it has **no demonstrated benefit and a demonstrated harm**:
+
+- Its entire justification, "the IOMMU re-attach recovers 3/3", was **retracted**: that measurement was
+  re-committing a job `rknpu_job_abort()` had already freed (change 8). Post-fix it recovers **0/5**.
+- Across every mode tried post-fix — reset+recommit, reset+settle at 2/10/40 ms, reset+IOMMU — it recovered
+  **0** jobs out of roughly two dozen observed stalls.
+- It caused harm: an unchecked `iommu_attach_device()` return left the device detached and produced **153
+  domain-switch timeouts, 933 s of a 955 s run**.
+
+**Honest limitation:** the intended bar was a single clean trial of 20+ stalls, and that was never achieved —
+the stall-heavy workload wedges the driver (switch-timeout purgatory) before enough stalls accumulate, and
+three attempts died that way. The deletion rests on the totality above, not on one decisive trial.
+
+**KEPT:** `rknpu_soft_reset_core()` and the `RKNPU_ACT_RESET_CORE` uABI (0x100). Those are a deliberate
+per-core counterpart to the full reset and are reachable from the ioctl path independently of the kick.
+
+Not separately cherry-pickable (it removes code added by changes 5/9), so the authority is
+[`99-ALL-current-state.patch`](attachments/kernel-patches/99-ALL-current-state.patch) — now changes 1-12,
+the exact content of **kernel #16** (`make test` ALL TESTS PASSED).
+
+---
+
 ## The fence kernel (`6.1.115-vendor-rk35xx-fence`, 2026-08-25)
 
 Built ON THE SBC (`~/kbuild/linux-rockchip`), armbian/linux-rockchip @ `1cd878b3ac49`, changes 1+2+3+4+5,
