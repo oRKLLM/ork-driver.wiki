@@ -48,3 +48,15 @@ must also take) and never calls `rknpu_power_get()` (that would power the NPU on
 
 Apply on top of 01+02+03. **Patch 03 will not apply with `git apply`/`patch`** — its hunk header is a bare
 `@@` with no line numbers; apply it manually (see `~/kbuild/p03.py` on the board).
+
+### 2026-08-26 — Change 6 (the big one)
+
+- `06-rknpu-irq-power-guard.patch` — **`rknpu_irq_handler` touches MMIO with no power check**, so a late
+  interrupt after the deferred power-off faults on `readl` and kills the board instantly (no console, no
+  ping, power cycle). Very likely the long-standing "hard wedge" that has cost this board power cycles and
+  at least one physical SPI reflash. Captured by netconsole; validated over 36,000 int4 doorbell ops with
+  the Change-5 watchdog enabled, 0 panics.
+
+**Retraction:** the board resets seen on 2026-08-25 were blamed on Change 5 (the progress watchdog) from a
+single A/B. That was wrong — the same workload with the watchdog ON later survived, and the real fault is
+Change 6's vendor bug. Only the Change-5 v1 hard-hang is attributable to the watchdog. It ships default-off.

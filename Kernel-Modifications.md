@@ -173,11 +173,79 @@ Two earlier versions were wrong, and the first **hard-hung the board** (no ping,
    its OWN refcount (`power_refcount` / `power_lock`) and `rknpu_power_off()` puts the three PER-CORE genpds
    (`genpd_dev_npu0/1/2`) directly, so a reference on the parent does not hold them up. It survived only
    because the deferred power-off keeps the NPU up during a busy run — luck, not correctness.
+**RETRACTION (2026-08-26): the watchdog did NOT cause the board resets.** They were blamed on it from a
+single A/B (n=1 each way), then the same workload with the watchdog ON survived. netconsole later caught the
+real fault — an unguarded MMIO read in the VENDOR `rknpu_irq_handler` (see Change 6). Only the v1 hard-hang
+below is genuinely attributable to this watchdog. It ships **default-off** anyway, because it is a
+diagnostic, not something a production run should carry.
+
 3. **v3 (shipped)** samples in PROCESS context (hrtimer → `queue_work`) holding `power_lock`, which
    `rknpu_power_off()` must also take, so the genpds cannot drop mid-read. It deliberately does **not** call
    `rknpu_power_get()` — that powers the NPU ON just to read a counter and would pin it up forever; it
    checks `power_refcount > 0` and skips otherwise. `mutex_trylock` so it can never delay a submit.
    Measured `wd_pm_skip = 332 / ~35000` samples (0.9%), so coverage is essentially unaffected.
+
+## Change 6 — RKNPU IRQ handler touches MMIO while the NPU is powered down (`drivers/rknpu/rknpu_job.c`)
+
+**★ This is very likely the long-standing "hard wedge" that has cost this board power cycles and at least one
+physical SPI reflash.**
+
+`rknpu_irq_handler()` accesses registers unconditionally on BOTH paths — the no-job path does
+`REG_WRITE(RKNPU_INT_CLEAR)`, the normal path does `REG_READ(RKNPU_OFFSET_INT_STATUS)` — with **no power
+check**. Power-off runs from a DEFERRED work item (`rknpu_power_off_delay_work`), so a late or spurious
+interrupt can land after the block has lost power. The register access then takes an external abort and the
+machine dies **instantly**: no console, no ping, power cycle required.
+
+Captured via netconsole (nothing else on this board can retain it — see below):
+
+```
+pc : readl+0x4/0x20
+lr : rknpu_irq_handler.isra.0+0x94/0x2f0
+Call trace:
+  readl+0x4/0x20
+  rknpu_core0_irq_handler+0x20/0x30
+  __handle_irq_event_percpu+0xbc/0x1d4
+  ... el1_interrupt / cpuidle_enter / do_idle
+```
+
+CPU 0 was **idle** — i.e. the NPU had finished, powered down, and the IRQ arrived afterwards.
+
+**Corroboration that late IRQs are real on this platform:** the neighbouring `rk_iommu_irq()`
+(`drivers/iommu/rockchip-iommu.c:762`) already guards this exact race with
+`pm_runtime_get_if_in_use()` + `WARN_ON_ONCE`, and that WARNING fires on this board under the same load.
+The IOMMU driver survives with a warning where rknpu died — because rknpu had no guard.
+
+Fix: return `IRQ_NONE` without touching MMIO when `power_refcount <= 0`. `power_refcount` is an atomic, so
+unlike `power_lock` (a mutex) it is safe from hard-IRQ context. If the block is unpowered it cannot be
+asserting, so `IRQ_NONE` is correct and cannot cause a level-IRQ storm. Diff:
+[`06-rknpu-irq-power-guard.patch`](attachments/kernel-patches/06-rknpu-irq-power-guard.patch).
+
+**Validated:** 6 passes x 3 shapes x 2000 reps (36,000 int4 doorbell ops) with the Change-5 watchdog
+deliberately ENABLED — **0 panics**, board healthy. The identical workload previously reset the board.
+
+### Why this only became visible now
+
+It is not new. With the stock `CONFIG_PANIC_ON_OOPS_VALUE=0`, this fault had no clean path: the machine
+died silently and unrecoverably. Enabling `panic_on_oops=1` + `panic=10` (see the fence-kernel section)
+converts it into *panic → backtrace → auto-reboot in 10 s*, which is the ONLY reason the trace exists.
+The historical hard wedges recorded elsewhere in this wiki have the same fingerprint.
+
+### Log capture on this board — what actually works
+
+- **netconsole: works** (this trace came from it). Persisted via `/etc/systemd/system/netconsole.service`
+  (ordered `After=network-online.target`; `modules-load.d` is too early to bind eth0) +
+  `/usr/local/sbin/netconsole-up.sh`. netpoll needs a destination MAC — the **gateway's** MAC is the one
+  that reaches the capture host here.
+- **⚠ `console_loglevel` defaults to 4**, so only messages BELOW level 4 reach the console and hence
+  netconsole. `<4>`/KERN_WARNING test messages are silently dropped — this cost an hour of wrongly
+  concluding netconsole was broken. `kernel.printk = 8 4 1 7` is persisted in `/etc/sysctl.d/`.
+- **pstore/ramoops: DOES NOT WORK on RK3588.** The regions are reserved and re-registered every boot, but
+  `/sys/fs/pstore` comes back **empty even after a warm panic-reboot** — the Rockchip restart re-initialises
+  the DDR controller and wipes the region. Do not rely on it.
+- **`/var/log` is a 50 MB tmpfs** (DietPi RAMlog, `AUTO_SETUP_LOGGING_INDEX=-1`) and journald retains no
+  prior boots (`journalctl -b -1` → "No journal boot entry found") despite `Storage=persistent`.
+- A durable fallback runs on the NVMe: `kmsglog.py` → `/home/michael/ork-outbox/kern.log`, `fsync` per
+  message, outside RAMlog.
 
 ## The fence kernel (`6.1.115-vendor-rk35xx-fence`, 2026-08-25)
 
@@ -210,7 +278,7 @@ numbers. Apply it manually; the script used is `~/kbuild/p03.py` on the board.
 | `vmlinuz-6.1.115-vendor-rk35xx-sram.prepatch-bak` | ✓ | ✗ | Jul 8 |
 | `vmlinuz-6.1.115-vendor-rk35xx-sram.pre03-bak` | ✓ | ✓ | Aug 11 |
 | `vmlinuz-6.1.115-vendor-rk35xx-sram` (+change 3) | ✓ | ✓ | Aug 24 |
-| `vmlinuz-6.1.115-vendor-rk35xx-fence` (**running**, +changes 4,5, `RKNPU_FENCE=y`) | ✓ | ✓ | Aug 25 |
+| `vmlinuz-6.1.115-vendor-rk35xx-fence` (**running**, +changes 4,5,6, `RKNPU_FENCE=y`, lockup detectors) | ✓ | ✓ | Aug 26 |
 
 `cmp` confirms the Aug 11 image differs from the Jul 8 backup, so `.prepatch-bak` is a genuine
 **SRAM-without-the-patch** kernel. Booting all three against the same 27B run isolates which change (if

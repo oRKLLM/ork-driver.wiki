@@ -1,0 +1,67 @@
+Guard the RKNPU interrupt handler against touching MMIO while the NPU is powered down.
+
+rknpu_irq_handler() accesses registers unconditionally on BOTH paths: the
+no-job path does REG_WRITE(RKNPU_INT_CLEAR) and the normal path does
+REG_READ(RKNPU_OFFSET_INT_STATUS). Power-off is driven by a DEFERRED work item
+(rknpu_power_off_delay_work), so a late or spurious interrupt can arrive after
+the block has lost power. The register access then takes an external abort and
+the machine dies instantly -- no console output, no ping, power cycle required.
+
+Captured via netconsole 2026-08-26 (the panic this fixes):
+
+  pc : readl+0x4/0x20
+  lr : rknpu_irq_handler.isra.0+0x94/0x2f0
+  Call trace:
+    readl+0x4/0x20
+    rknpu_core0_irq_handler+0x20/0x30
+    __handle_irq_event_percpu+0xbc/0x1d4
+    ...
+    el1_interrupt / cpuidle_enter / do_idle
+
+CPU 0 was IDLE -- the NPU had finished and powered down, and the IRQ landed
+after. The neighbouring rk_iommu_irq() in drivers/iommu/rockchip-iommu.c
+already guards exactly this race with pm_runtime_get_if_in_use() +
+WARN_ON_ONCE, which is why it survives with a warning where rknpu died; that
+warning fires on this board under the same load, confirming late IRQs are real.
+
+power_refcount is an atomic, so unlike power_lock (a mutex) it is safe to read
+from hard-IRQ context. The check is racy in principle but closes the real
+window. If the block is unpowered it cannot be asserting, so IRQ_NONE is
+correct and cannot cause a level-IRQ storm.
+
+Validated: 6 passes x 3 shapes x 2000 reps (36,000 int4 doorbell ops) with the
+progress watchdog deliberately enabled -- 0 panics, board healthy. The same
+workload previously reset the board.
+
+--- a/drivers/rknpu/rknpu_job.c
++++ b/drivers/rknpu/rknpu_job.c
+@@ -646,6 +658,29 @@ static inline irqreturn_t rknpu_irq_handler(int irq, void *data, int core_index)
+ 	uint32_t status = 0;
+ 	unsigned long flags;
+ 
++	/* #patch: NEVER touch NPU MMIO when the block is powered down.
++	 *
++	 * Both paths below access registers unconditionally -- the no-job path does
++	 * REG_WRITE(RKNPU_INT_CLEAR), and the normal path does REG_READ(INT_STATUS).
++	 * rknpu_power_off() is driven by a DEFERRED work item (rknpu_power_off_delay_work),
++	 * so a late or spurious interrupt can arrive after power has gone. The register read
++	 * then takes an external abort and the machine dies instantly -- no console output,
++	 * no ping, requiring a power cycle.
++	 *
++	 * CAPTURED VIA NETCONSOLE 2026-08-26 (this is what that panic looked like):
++	 *   pc : readl+0x4/0x20
++	 *   lr : rknpu_irq_handler.isra.0+0x94/0x2f0
++	 *   Call trace: readl / rknpu_core0_irq_handler / __handle_irq_event_percpu
++	 *               ... el1_interrupt / cpuidle_enter / do_idle
++	 * CPU 0 was IDLE -- i.e. the NPU had finished and powered down, and the IRQ landed after.
++	 *
++	 * power_refcount is an atomic, so unlike power_lock (a mutex) it is safe to read from
++	 * hard-IRQ context. The check is racy in principle but closes the real window, which is
++	 * an interrupt arriving well after power-off. If we are unpowered the NPU cannot be
++	 * asserting anything, so IRQ_NONE is correct and cannot cause a level-IRQ storm. */
++	if (atomic_read(&rknpu_dev->power_refcount) <= 0)
++		return IRQ_NONE;
++
+ 	subcore_data = &rknpu_dev->subcore_datas[core_index];
+ 
+ 	spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
