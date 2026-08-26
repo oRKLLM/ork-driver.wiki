@@ -111,7 +111,79 @@ The >4 GiB sliding window keeps weights resident across several 32-bit IOMMU dom
   region as the vendor lays it out) + `0101:0x0014` next-amount `=(n+3)/2` + ping-pong off. See
   [regcmd ISA Reference](regcmd-ISA-Reference) / `FWD_SOFTMAX_RE_WIP.md`.
 
+## ★★ A commit within ~1 ms of an IOMMU domain switch may never dispatch (2026-08-26)
+
+**This is the root cause of what the section below calls the "int4 doorbell miss". That name is
+wrong** — it named the first place the symptom was seen. The failure has nothing to do with int4, with
+the doorbell, or with NONBLOCK submission.
+
+### The rule
+
+> **A job committed within ~1 ms of an `iommu_attach_device()` domain switch may fail to dispatch:
+> accepted by the driver, PC completed-task counter stuck at `0x0`, no interrupt, no IOMMU fault, MMU
+> idle. Beyond ~1 ms after a switch, it does not happen.**
+
+### Evidence (replicated across two unrelated code paths)
+
+| workload | commits | stalls | `<1 ms` after switch | `>=1 ms` after switch |
+|---|---|---|---|---|
+| 1.5B-Q8 via blocking `ork_dyn_colsplit` | 1155 | 86 | **86 / 159 = 54.1%** | **0 / 996** |
+| int4 probe via the async doorbell, ndom=2 | 12070 | 5 | **5 / 2997 = 0.2%** | **0 / 9073** |
+
+**Zero stalls outside the window across ~10,000 commits, on two paths that share nothing but the
+kernel submit code.**
+
+### It is TIME, not commit count
+
+Tempting to read this as "the first N commits after a switch are poisoned". The int4 probe separates
+the two: **9004 commits sat at position 0-2 after a switch and only 5 stalled — and all 5 were in the
+sub-1 ms subset, while 8993 early-but->=1 ms commits were clean.** Position is a proxy; elapsed time
+is the operative variable.
+
+### Necessary, NOT sufficient
+
+Inside the window the rate varies enormously by workload and shape — `tn=2` is 75.7% in the 1.5B run
+and 0.2% in the int4 probe; within one run `tn=4` is 90.9% while the *larger* `tn=9` is 25.0%, so it is
+not monotonic in size either. Something else modulates it. The window is a necessary condition, and
+removing it removes every stall observed so far, but do not present it as the whole mechanism.
+
+### Three earlier conclusions this WITHDRAWS
+
+Each looked solid and each was a confound with switch-proximity:
+
+1. **"Domains >0 are stall-prone"** (dom 2 at 42.9% vs dom 0 at 3.0%). Domain 2 is merely *visited
+   briefly*, so most of its commits land just after a switch. Controlling for position: dom 0 = 0/180,
+   dom 1 = 0/171, dom 2 = 0/20. The `iova_reserve_iommu_regions` asymmetry between domain 0 and the
+   others is real but is NOT this bug.
+2. **"Stalls follow back-to-back commits (short inter-commit gap)"**. The first jobs into a new domain
+   arrive in a burst, so short gaps co-occur with post-switch position. Enforcing minimum spacing
+   between all commits gave **no dose-response and inverted** (500 us -> 12 stalls, 1500 us -> 46).
+3. **"`ndom=2` triples the stall rate, therefore domain switching is expensive"**. Right observation,
+   wrong reading: more switches means more exposure to the window.
+
+### What to do about it
+
+`dom_cooldown_us` (rknpu, default 0) sleeps after a successful switch before the domain is released for
+use. It can `usleep_range()` rather than busy-wait because `rknpu_iommu_switch_domain()` is only
+reachable from process context, and it is charged once per SWITCH (~56 in a 1.5B run), not per commit.
+
+Userspace already had the intuition and never quantified it: `src/npu/core/domain.c:223` comments on a
+*"first-submit-into-a-freshly-switched-domain hazard"* and `ork_dom_prime()` exists for it.
+
+### How this was found (method, not luck)
+
+Per-commit kernel profiling of BOTH populations. The stalled population alone was already known from
+userspace logs and was useless without the healthy base rate — every wrong turn above came from
+comparing a numerator against the wrong denominator. See "Measurement discipline" below.
+
+---
+
 ## int4 doorbell "miss" = the job is committed and the hardware NEVER STARTS (2026-08-26)
+
+> **SUPERSEDED — see the section above.** The name is a
+> misnomer: the same failure occurs on plain BLOCKING submits with no doorbell and no int4 involved.
+> The cause is committing within ~1 ms of an IOMMU domain switch. The observations below about the
+> failure's *signature* still hold; the framing and the suspected causes do not.
 
 **Status: software path fully exonerated with controls; cause still open (hung sub-block or silicon).**
 The practical target is CHEAP RECOVERY, not prevention — see the protocol at the end.
