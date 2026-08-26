@@ -681,6 +681,57 @@ comparable across `wd_abort_ms` settings — compare rates.
 
 ---
 
+## Change 16 — ★ opt-in timing profiler, and the strongest correlation found so far
+
+`prof_mask` (0 = off) turns on a per-job timing profile. Everything it reports is derived from
+timestamps the driver already takes (`job->timestamp`, `job->hw_commit_time`) plus one new per-core
+"previous commit" time, so it is nearly free and defaults off.
+
+Two quantities, recorded for every job and accumulated separately for healthy vs stalled:
+`gap_since_prev_commit` (this core's previous commit -> this one) and `queue` (submit -> commit).
+Exposed as `prof_{ok,bad}_{n,gap_us_sum,queue_us_sum}` under `/sys/module/rknpu/parameters/`.
+
+### ★ Result: stalls correlate with BACK-TO-BACK commits on the same core
+
+1.5B-Q8 repro, one 300 s run, 100% detection coverage (86 stalls / 86 independent timed-out waits):
+
+| | n | mean gap since prev commit | mean queue |
+|---|---|---|---|
+| healthy | 1069 | **207,356 us** | 0 us |
+| stalled | 86 | **492 us** | 0 us |
+
+Individual stalls, always in core-0/1/2 triplets:
+
+```
+PROF stalled core 0: gap=321us   core 1: gap=259us   core 2: gap=240us
+PROF stalled core 0: gap=863us   core 1: gap=839us   core 2: gap=821us
+PROF stalled core 0: gap=415us   core 1: gap=434us
+```
+
+**Every stalled job was committed 0.24-0.9 ms after the previous commit on that core.** Queue delay is
+~0 for both populations, so it is not a queueing effect. This is the first positive correlation found
+after every software stage was individually exonerated (commit registers byte-identical, regcmd bytes
+verified in DRAM, MMU idle, zero IOMMU faults, four hypotheses refuted with counters).
+
+### What this does NOT yet establish
+
+- **The healthy mean is the wrong statistic** — 207 ms is inflated by idle periods between bursts. A
+  short gap is clearly NECESSARY for a stall; whether it is SUFFICIENT needs the healthy *distribution*
+  (what fraction of healthy commits also fall under 1 ms). `prof_mask` bit 1 is documented as
+  "also log healthy commits" but that path is NOT implemented yet — only the accumulator is.
+- **Correlation, not causation.** The decisive test is to enforce a minimum inter-commit spacing and see
+  whether stalls disappear. Note `rknpu_job_next()` can run from the completion IRQ, so any enforced
+  spacing there must be `udelay()`, not a sleeping wait.
+
+### Side effect worth recording: the repro now COMPLETES
+
+With changes 12-16 the 1.5B-Q8 run finishes instead of timing out:
+`prefill 7.27 tok/s, decode 11.49 tok/s` (rc=0, previously rc=124 every time). Still ~30x below the
+~220 tok/s healthy baseline because 86 stalls x ~2 s of fast-abort dominate the time, but it is no longer
+an unrecoverable hang.
+
+---
+
 ## The fence kernel (`6.1.115-vendor-rk35xx-fence`, 2026-08-25)
 
 Built ON THE SBC (`~/kbuild/linux-rockchip`), armbian/linux-rockchip @ `1cd878b3ac49`, changes 1+2+3+4+5,

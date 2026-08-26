@@ -175,23 +175,27 @@ index f4e3b83bf..b30e2929c 100644
  
  /**
 diff --git a/drivers/rknpu/include/rknpu_job.h b/drivers/rknpu/include/rknpu_job.h
-index b4d40d96f..80e3f8691 100644
+index b4d40d96f..8de3110b6 100644
 --- a/drivers/rknpu/include/rknpu_job.h
 +++ b/drivers/rknpu/include/rknpu_job.h
-@@ -19,6 +19,9 @@
+@@ -19,6 +19,11 @@
  
  #define RKNPU_JOB_DONE (1 << 0)
  #define RKNPU_JOB_ASYNC (1 << 1)
 +/* #patch41: the progress watchdog has declared this job stalled. INTERNAL to job->flags (which is
 + * never assigned from the uABI args->flags), so it cannot collide with RKNPU_JOB_PC/NONBLOCK/etc. */
 +#define RKNPU_JOB_STALLED (1 << 8)
++
++/* #patch47 profiler fields (filled at commit; free -- derived from existing timestamps) */
  #define RKNPU_JOB_DETACHED (1 << 2)
  
  #define RKNPU_CORE_AUTO_MASK 0x00
-@@ -49,6 +52,15 @@ struct rknpu_job {
+@@ -49,6 +54,17 @@ struct rknpu_job {
  	ktime_t hw_elapse_time;
  	atomic_t submit_count[RKNPU_MAX_CORES];
  	int iommu_domain_id;
++	s64 prof_gap_us;    /* #patch47: since previous commit on this core */
++	s64 prof_queue_us;  /* #patch47: submit -> commit */
 +	/* #patch (experiment): PC register snapshot taken at commit — what we WROTE and what
 +	 * reads BACK immediately after. Reported by the progress watchdog when a job stalls, so
 +	 * a stalled commit can be compared against a healthy one with no per-commit logging. */
@@ -218,7 +222,7 @@ index 5e3094871..dead4f74b 100644
 +
  #endif
 diff --git a/drivers/rknpu/rknpu_drv.c b/drivers/rknpu/rknpu_drv.c
-index 4090344b4..e03a858cd 100644
+index 4090344b4..a5eb1914c 100644
 --- a/drivers/rknpu/rknpu_drv.c
 +++ b/drivers/rknpu/rknpu_drv.c
 @@ -37,6 +37,7 @@
@@ -246,7 +250,7 @@ index 4090344b4..e03a858cd 100644
  	case RKNPU_ACT_RESET:
  		ret = rknpu_soft_reset(rknpu_dev);
  		break;
-@@ -778,17 +789,311 @@ static enum hrtimer_restart hrtimer_handler(struct hrtimer *timer)
+@@ -778,17 +789,337 @@ static enum hrtimer_restart hrtimer_handler(struct hrtimer *timer)
  	return HRTIMER_RESTART;
  }
  
@@ -341,6 +345,22 @@ index 4090344b4..e03a858cd 100644
 +static unsigned int rknpu_wd_abort_ms;
 +module_param_named(wd_abort_ms, rknpu_wd_abort_ms, uint, 0644);
 +MODULE_PARM_DESC(wd_abort_ms, "fail a stalled BLOCKING submit after this many ms (0 = off)");
++/* #patch47: opt-in timing profiler. prof_mask != 0 enables it (bit0 = per-stall breakdown,
++ * bit1 = also log healthy commits). Everything it reports is derived from timestamps the driver
++ * already takes, so the cost when disabled is one branch and when enabled is one printk. */
++static unsigned int rknpu_prof_mask;
++module_param_named(prof_mask, rknpu_prof_mask, uint, 0644);
++MODULE_PARM_DESC(prof_mask, "timing profiler: 0=off, 1=stall breakdown, 3=+healthy commits");
++/* #patch48: non-static — rknpu_job_done() (other TU) accumulates the healthy side */
++unsigned long rknpu_prof_ok_n, rknpu_prof_ok_gap, rknpu_prof_ok_queue;
++module_param_named(prof_ok_n, rknpu_prof_ok_n, ulong, 0444);
++module_param_named(prof_ok_gap_us_sum, rknpu_prof_ok_gap, ulong, 0444);
++module_param_named(prof_ok_queue_us_sum, rknpu_prof_ok_queue, ulong, 0444);
++static unsigned long rknpu_prof_bad_n, rknpu_prof_bad_gap, rknpu_prof_bad_queue;
++module_param_named(prof_bad_n, rknpu_prof_bad_n, ulong, 0444);
++module_param_named(prof_bad_gap_us_sum, rknpu_prof_bad_gap, ulong, 0444);
++module_param_named(prof_bad_queue_us_sum, rknpu_prof_bad_queue, ulong, 0444);
++
 +static unsigned long rknpu_wd_queued_aborts;
 +module_param_named(wd_queued_aborts, rknpu_wd_queued_aborts, ulong, 0444);
 +static unsigned long rknpu_wd_aborts;
@@ -412,6 +432,16 @@ index 4090344b4..e03a858cd 100644
 +			/* fire ONCE per stall episode (equality, not >=) */
 +			if (++subcore_data->wd_flat == rknpu_wd_samples) {
 +				rknpu_wd_stalls++;
++				/* #patch47: attribute this stall's timeline */
++				rknpu_prof_bad_n++;
++				rknpu_prof_bad_gap += (unsigned long)job->prof_gap_us;
++				rknpu_prof_bad_queue += (unsigned long)job->prof_queue_us;
++				if (rknpu_prof_mask & 1)
++					LOG_ERROR("RKNPU: PROF stalled core %d: gap_since_prev_commit=%lldus queue(submit->commit)=%lldus | healthy mean gap=%luus queue=%luus over n=%lu\n",
++						  i, job->prof_gap_us, job->prof_queue_us,
++						  rknpu_prof_ok_n ? rknpu_prof_ok_gap / rknpu_prof_ok_n : 0UL,
++						  rknpu_prof_ok_n ? rknpu_prof_ok_queue / rknpu_prof_ok_n : 0UL,
++						  rknpu_prof_ok_n);
 +				/* #patch: report COMPLETED vs SUBMITTED so the line is self-interpreting.
 +				 * The kernel has both: the PC counter (completed) and the submit's task
 +				 * counts. "0/21" says the job never started; "17/21" would say it stalled
@@ -908,7 +938,7 @@ index 3e05fd5e5..572eb2b74 100644
  	return 0;
  }
 diff --git a/drivers/rknpu/rknpu_job.c b/drivers/rknpu/rknpu_job.c
-index 57d67d81f..67cb90a59 100644
+index 57d67d81f..63925e2b0 100644
 --- a/drivers/rknpu/rknpu_job.c
 +++ b/drivers/rknpu/rknpu_job.c
 @@ -1,3 +1,4 @@
@@ -916,7 +946,7 @@ index 57d67d81f..67cb90a59 100644
  // SPDX-License-Identifier: GPL-2.0
  /*
   * Copyright (C) Rockchip Electronics Co., Ltd.
-@@ -15,9 +16,43 @@
+@@ -15,9 +16,48 @@
  #include "rknpu_gem.h"
  #include "rknpu_fence.h"
  #include "rknpu_mem.h"
@@ -924,6 +954,11 @@ index 57d67d81f..67cb90a59 100644
  #include "rknpu_iommu.h"
  #include "rknpu_job.h"
  
++/* #patch47 */
++ktime_t rknpu_prof_last_commit[3];
++/* #patch48 */
++extern unsigned long rknpu_prof_ok_n, rknpu_prof_ok_gap, rknpu_prof_ok_queue;
++
 +
 +
 +/* #patch (experiment): does the QUEUE stall behind a lost completion interrupt?
@@ -960,7 +995,7 @@ index 57d67d81f..67cb90a59 100644
  #define _REG_READ(base, offset) readl(base + (offset))
  #define _REG_WRITE(base, value, offset) writel(value, base + (offset))
  
-@@ -101,8 +136,20 @@ static void rknpu_job_free(struct rknpu_job *job)
+@@ -101,8 +141,20 @@ static void rknpu_job_free(struct rknpu_job *job)
  		rknpu_gem_object_put(&task_obj->base);
  #endif
  
@@ -982,7 +1017,7 @@ index 57d67d81f..67cb90a59 100644
  
  	if (job->args_owner)
  		kfree(job->args);
-@@ -192,10 +239,21 @@ static inline int rknpu_job_wait(struct rknpu_job *job)
+@@ -192,10 +244,21 @@ static inline int rknpu_job_wait(struct rknpu_job *job)
  
  	do {
  		ret = wait_event_timeout(subcore_data->job_done_wq,
@@ -1005,7 +1040,7 @@ index 57d67d81f..67cb90a59 100644
  		if (++wait_count >= 3)
  			break;
  
-@@ -294,6 +352,8 @@ static inline int rknpu_job_subcore_commit_pc(struct rknpu_job *job,
+@@ -294,6 +357,8 @@ static inline int rknpu_job_subcore_commit_pc(struct rknpu_job *job,
  	int pc_task_number_bits = rknpu_dev->config->pc_task_number_bits;
  	int i = 0;
  	int submit_index = atomic_read(&job->submit_count[core_index]);
@@ -1014,7 +1049,7 @@ index 57d67d81f..67cb90a59 100644
  	int max_submit_number = rknpu_dev->config->max_submit_number;
  	unsigned long flags;
  
-@@ -368,9 +428,42 @@ static inline int rknpu_job_subcore_commit_pc(struct rknpu_job *job,
+@@ -368,9 +433,42 @@ static inline int rknpu_job_subcore_commit_pc(struct rknpu_job *job,
  	job->last_task = last_task;
  	job->int_mask[core_index] = last_task->int_mask;
  
@@ -1057,7 +1092,7 @@ index 57d67d81f..67cb90a59 100644
  	return 0;
  }
  
-@@ -426,6 +519,7 @@ static void rknpu_job_commit(struct rknpu_job *job)
+@@ -426,6 +524,7 @@ static void rknpu_job_commit(struct rknpu_job *job)
  	}
  }
  
@@ -1065,7 +1100,24 @@ index 57d67d81f..67cb90a59 100644
  static void rknpu_job_next(struct rknpu_device *rknpu_dev, int core_index)
  {
  	struct rknpu_job *job = NULL;
-@@ -485,6 +579,38 @@ static void rknpu_job_done(struct rknpu_job *job, int ret, int core_index)
+@@ -450,6 +549,16 @@ static void rknpu_job_next(struct rknpu_device *rknpu_dev, int core_index)
+ 	list_del_init(&job->head[core_index]);
+ 	subcore_data->job = job;
+ 	job->hw_commit_time = ktime_get();
++	/* #patch47 (profiler): record the gap since the PREVIOUS commit on this core, so a stalled
++	 * job's timeline can be compared against a healthy one's. Two questions this answers:
++	 * does a stall correlate with back-to-back commits (too little settle between jobs), or
++	 * with a long queue delay (submit -> commit)? Both are free here -- job->timestamp and
++	 * hw_commit_time already exist; only the per-core previous-commit time is new. */
++	job->prof_gap_us = rknpu_prof_last_commit[core_index] ?
++		ktime_us_delta(job->hw_commit_time,
++			       rknpu_prof_last_commit[core_index]) : 0;
++	job->prof_queue_us = ktime_us_delta(job->hw_commit_time, job->timestamp);
++	rknpu_prof_last_commit[core_index] = job->hw_commit_time;
+ 	job->hw_recoder_time = job->hw_commit_time;
+ 	spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+ 
+@@ -485,9 +594,48 @@ static void rknpu_job_done(struct rknpu_job *job, int ret, int core_index)
  	if (atomic_dec_and_test(&job->interrupt_count)) {
  		int use_core_num = job->use_core_num;
  
@@ -1104,7 +1156,17 @@ index 57d67d81f..67cb90a59 100644
  		rknpu_iommu_domain_put(rknpu_dev);
  
  		job->flags |= RKNPU_JOB_DONE;
-@@ -573,10 +699,26 @@ static void rknpu_job_abort(struct rknpu_job *job)
++		/* #patch48: healthy baseline for the profiler — same two quantities the stall path
++		 * records, so the comparison is like-for-like. */
++		if (!(job->flags & RKNPU_JOB_STALLED)) {
++			rknpu_prof_ok_n++;
++			rknpu_prof_ok_gap += (unsigned long)job->prof_gap_us;
++			rknpu_prof_ok_queue += (unsigned long)job->prof_queue_us;
++		}
+ 		job->ret = ret;
+ 
+ 		if (job->fence)
+@@ -573,10 +721,26 @@ static void rknpu_job_abort(struct rknpu_job *job)
  	for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
  		if (job->args->core_mask & rknpu_core_mask(i)) {
  			subcore_data = &rknpu_dev->subcore_datas[i];
@@ -1134,7 +1196,7 @@ index 57d67d81f..67cb90a59 100644
  			}
  		}
  	}
-@@ -601,7 +743,20 @@ static void rknpu_job_abort(struct rknpu_job *job)
+@@ -601,7 +765,20 @@ static void rknpu_job_abort(struct rknpu_job *job)
  						       job->timestamp));
  			}
  		}
@@ -1156,7 +1218,7 @@ index 57d67d81f..67cb90a59 100644
  	} else {
  		LOG_ERROR(
  			"job abort, flags: %#x, ret: %d, elapsed time: %lldus\n",
-@@ -646,11 +801,38 @@ static inline irqreturn_t rknpu_irq_handler(int irq, void *data, int core_index)
+@@ -646,11 +823,38 @@ static inline irqreturn_t rknpu_irq_handler(int irq, void *data, int core_index)
  	uint32_t status = 0;
  	unsigned long flags;
  
@@ -1195,7 +1257,7 @@ index 57d67d81f..67cb90a59 100644
  		spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
  		REG_WRITE(RKNPU_INT_CLEAR, RKNPU_OFFSET_INT_CLEAR);
  		rknpu_job_next(rknpu_dev, core_index);
-@@ -711,6 +893,9 @@ static void rknpu_job_timeout_clean(struct rknpu_device *rknpu_dev,
+@@ -711,6 +915,9 @@ static void rknpu_job_timeout_clean(struct rknpu_device *rknpu_dev,
  			if (job &&
  			    ktime_us_delta(ktime_get(), job->timestamp) >=
  				    job->args->timeout) {
@@ -1205,7 +1267,7 @@ index 57d67d81f..67cb90a59 100644
  				rknpu_soft_reset(rknpu_dev);
  
  				spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
-@@ -718,6 +903,7 @@ static void rknpu_job_timeout_clean(struct rknpu_device *rknpu_dev,
+@@ -718,6 +925,7 @@ static void rknpu_job_timeout_clean(struct rknpu_device *rknpu_dev,
  				spin_unlock_irqrestore(&rknpu_dev->irq_lock,
  						       flags);
  
@@ -1213,7 +1275,7 @@ index 57d67d81f..67cb90a59 100644
  				do {
  					schedule_work(&job->cleanup_work);
  
-@@ -820,6 +1006,23 @@ static int rknpu_submit(struct rknpu_device *rknpu_dev,
+@@ -820,6 +1028,23 @@ static int rknpu_submit(struct rknpu_device *rknpu_dev,
  #endif
  	}
  
