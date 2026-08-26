@@ -174,10 +174,20 @@ index f4e3b83bf..b30e2929c 100644
  
  /**
 diff --git a/drivers/rknpu/include/rknpu_job.h b/drivers/rknpu/include/rknpu_job.h
-index b4d40d96f..4d32f60e0 100644
+index b4d40d96f..80e3f8691 100644
 --- a/drivers/rknpu/include/rknpu_job.h
 +++ b/drivers/rknpu/include/rknpu_job.h
-@@ -49,6 +49,15 @@ struct rknpu_job {
+@@ -19,6 +19,9 @@
+ 
+ #define RKNPU_JOB_DONE (1 << 0)
+ #define RKNPU_JOB_ASYNC (1 << 1)
++/* #patch41: the progress watchdog has declared this job stalled. INTERNAL to job->flags (which is
++ * never assigned from the uABI args->flags), so it cannot collide with RKNPU_JOB_PC/NONBLOCK/etc. */
++#define RKNPU_JOB_STALLED (1 << 8)
+ #define RKNPU_JOB_DETACHED (1 << 2)
+ 
+ #define RKNPU_CORE_AUTO_MASK 0x00
+@@ -49,6 +52,15 @@ struct rknpu_job {
  	ktime_t hw_elapse_time;
  	atomic_t submit_count[RKNPU_MAX_CORES];
  	int iommu_domain_id;
@@ -207,7 +217,7 @@ index 5e3094871..dead4f74b 100644
 +
  #endif
 diff --git a/drivers/rknpu/rknpu_drv.c b/drivers/rknpu/rknpu_drv.c
-index 4090344b4..0e57ac4f5 100644
+index 4090344b4..75b4a3773 100644
 --- a/drivers/rknpu/rknpu_drv.c
 +++ b/drivers/rknpu/rknpu_drv.c
 @@ -37,6 +37,7 @@
@@ -235,7 +245,7 @@ index 4090344b4..0e57ac4f5 100644
  	case RKNPU_ACT_RESET:
  		ret = rknpu_soft_reset(rknpu_dev);
  		break;
-@@ -778,17 +789,227 @@ static enum hrtimer_restart hrtimer_handler(struct hrtimer *timer)
+@@ -778,17 +789,262 @@ static enum hrtimer_restart hrtimer_handler(struct hrtimer *timer)
  	return HRTIMER_RESTART;
  }
  
@@ -315,7 +325,23 @@ index 4090344b4..0e57ac4f5 100644
 +static unsigned long rknpu_cnt_kick;
 +module_param_named(cnt_kick, rknpu_cnt_kick, ulong, 0444);
 +
-+static unsigned int rknpu_wd_samples = 12;   /* #patch40: 12 x 10 ms ~= 120 ms detection */
++static unsigned int rknpu_wd_samples = 12;
++/* #patch41: FAST-ABORT. When a BLOCKING submit stalls, its caller sits in rknpu_job_wait() for
++ * args->timeout x 3 -- 60.8 s measured on a real 1.5B-Q8 run -- before getting -ETIMEDOUT and
++ * self-healing. Waking it as soon as the stall is established turns that into ~wd_abort_ms.
++ *
++ * DELIBERATELY NOT the logging threshold. The PC counter advances per COMPLETED TASK, so a single
++ * long-running task is indistinguishable from a stall by this signal alone; aborting at the ~120 ms
++ * log threshold would kill slow-but-healthy jobs. This is a separate, much larger bound: still
++ * ~30x faster than 60 s while leaving any plausible single task room to finish.
++ *
++ * 0 disables. OPT-IN on purpose -- the previous automatic stall intervention (wd_kick) was deleted
++ * for having no measurable benefit, so this one earns its default only once measured. */
++static unsigned int rknpu_wd_abort_ms;
++module_param_named(wd_abort_ms, rknpu_wd_abort_ms, uint, 0644);
++MODULE_PARM_DESC(wd_abort_ms, "fail a stalled BLOCKING submit after this many ms (0 = off)");
++static unsigned long rknpu_wd_aborts;
++module_param_named(wd_aborts, rknpu_wd_aborts, ulong, 0444);   /* #patch40: 12 x 10 ms ~= 120 ms detection */
 +module_param_named(wd_samples, rknpu_wd_samples, uint, 0644);
 +MODULE_PARM_DESC(wd_samples, "consecutive no-advance samples before reporting a stall");
 +
@@ -394,6 +420,25 @@ index 4090344b4..0e57ac4f5 100644
 +					  job->dbg_blk[8], job->dbg_blk[9], job->dbg_blk[10], job->dbg_blk[11],
 +					  job->dbg_blk[12], job->dbg_blk[13], job->dbg_blk[14], job->dbg_blk[15],
 +					  job->dbg_blk[16]);
++			}
++
++			/* #patch41: fast-abort a stalled BLOCKING submit. ASYNC jobs have no
++			 * waiter, so there is nothing to wake. Equality fires it once. */
++			if (rknpu_wd_abort_ms && !(job->flags & RKNPU_JOB_ASYNC)) {
++				unsigned int an = (rknpu_wd_abort_ms * 1000u) /
++						  (rknpu_wd_period_us ?
++							   rknpu_wd_period_us : 1u);
++
++				if (an && subcore_data->wd_flat == an) {
++					spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
++					job->flags |= RKNPU_JOB_STALLED;
++					spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
++					wake_up(&subcore_data->job_done_wq);
++					rknpu_wd_aborts++;
++					LOG_ERROR("RKNPU: core %d FAST-ABORT after %u ms (would have waited %u ms x3)\n",
++						  i, rknpu_wd_abort_ms,
++						  job->args->timeout);
++				}
 +			}
 +		} else {
 +			subcore_data->wd_last = cnt;
@@ -775,7 +820,7 @@ index 3e05fd5e5..355644958 100644
  			return ret;
  		}
 diff --git a/drivers/rknpu/rknpu_job.c b/drivers/rknpu/rknpu_job.c
-index 57d67d81f..ea8adf879 100644
+index 57d67d81f..67cb90a59 100644
 --- a/drivers/rknpu/rknpu_job.c
 +++ b/drivers/rknpu/rknpu_job.c
 @@ -1,3 +1,4 @@
@@ -849,7 +894,30 @@ index 57d67d81f..ea8adf879 100644
  
  	if (job->args_owner)
  		kfree(job->args);
-@@ -294,6 +341,8 @@ static inline int rknpu_job_subcore_commit_pc(struct rknpu_job *job,
+@@ -192,10 +239,21 @@ static inline int rknpu_job_wait(struct rknpu_job *job)
+ 
+ 	do {
+ 		ret = wait_event_timeout(subcore_data->job_done_wq,
+-					 job->flags & RKNPU_JOB_DONE ||
++					 job->flags & (RKNPU_JOB_DONE |
++						       RKNPU_JOB_STALLED) ||
+ 						 rknpu_dev->soft_reseting,
+ 					 msecs_to_jiffies(args->timeout));
+ 
++		/* #patch41 (fast-abort): the watchdog woke us because this job has made no
++		 * progress. Force ret=0 and leave the retry loop so we fall into the SAME
++		 * `if (ret <= 0)` path a natural timeout takes -- it samples the PC counter,
++		 * logs, and returns -ETIMEDOUT. Identical outcome to the old behaviour, just
++		 * without waiting args->timeout x 3 for it (measured: 60.6 s). */
++		if (job->flags & RKNPU_JOB_STALLED) {
++			ret = 0;
++			break;
++		}
++
+ 		if (++wait_count >= 3)
+ 			break;
+ 
+@@ -294,6 +352,8 @@ static inline int rknpu_job_subcore_commit_pc(struct rknpu_job *job,
  	int pc_task_number_bits = rknpu_dev->config->pc_task_number_bits;
  	int i = 0;
  	int submit_index = atomic_read(&job->submit_count[core_index]);
@@ -858,7 +926,7 @@ index 57d67d81f..ea8adf879 100644
  	int max_submit_number = rknpu_dev->config->max_submit_number;
  	unsigned long flags;
  
-@@ -368,9 +417,42 @@ static inline int rknpu_job_subcore_commit_pc(struct rknpu_job *job,
+@@ -368,9 +428,42 @@ static inline int rknpu_job_subcore_commit_pc(struct rknpu_job *job,
  	job->last_task = last_task;
  	job->int_mask[core_index] = last_task->int_mask;
  
@@ -901,7 +969,7 @@ index 57d67d81f..ea8adf879 100644
  	return 0;
  }
  
-@@ -426,6 +508,7 @@ static void rknpu_job_commit(struct rknpu_job *job)
+@@ -426,6 +519,7 @@ static void rknpu_job_commit(struct rknpu_job *job)
  	}
  }
  
@@ -909,7 +977,7 @@ index 57d67d81f..ea8adf879 100644
  static void rknpu_job_next(struct rknpu_device *rknpu_dev, int core_index)
  {
  	struct rknpu_job *job = NULL;
-@@ -485,6 +568,38 @@ static void rknpu_job_done(struct rknpu_job *job, int ret, int core_index)
+@@ -485,6 +579,38 @@ static void rknpu_job_done(struct rknpu_job *job, int ret, int core_index)
  	if (atomic_dec_and_test(&job->interrupt_count)) {
  		int use_core_num = job->use_core_num;
  
@@ -948,7 +1016,7 @@ index 57d67d81f..ea8adf879 100644
  		rknpu_iommu_domain_put(rknpu_dev);
  
  		job->flags |= RKNPU_JOB_DONE;
-@@ -573,10 +688,26 @@ static void rknpu_job_abort(struct rknpu_job *job)
+@@ -573,10 +699,26 @@ static void rknpu_job_abort(struct rknpu_job *job)
  	for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
  		if (job->args->core_mask & rknpu_core_mask(i)) {
  			subcore_data = &rknpu_dev->subcore_datas[i];
@@ -978,7 +1046,29 @@ index 57d67d81f..ea8adf879 100644
  			}
  		}
  	}
-@@ -646,11 +777,38 @@ static inline irqreturn_t rknpu_irq_handler(int irq, void *data, int core_index)
+@@ -601,7 +743,20 @@ static void rknpu_job_abort(struct rknpu_job *job)
+ 						       job->timestamp));
+ 			}
+ 		}
+-		rknpu_soft_reset(rknpu_dev);
++		/* #patch42: a FAST-ABORTed job (#patch41) also lands here with -ETIMEDOUT, but a
++		 * device-wide rknpu_soft_reset() is the wrong hammer for it. Fast-abort fires
++		 * ~30x more often than the natural 60 s timeout it replaces, and each device-wide
++		 * reset disrupts healthy jobs on the OTHER cores. Measured: turning fast-abort on
++		 * cut submit failures 14 -> 2 but pushed the worst in-kernel wait 61.5 s -> 184.3 s,
++		 * because the extra resets stalled everyone else. Reset only the cores this job
++		 * actually owns; the device-wide path is kept for genuine timeouts. */
++		if (job->flags & RKNPU_JOB_STALLED) {
++			for (i = 0; i < rknpu_dev->config->num_irqs; i++)
++				if (job->args->core_mask & rknpu_core_mask(i))
++					rknpu_soft_reset_core(rknpu_dev, i);
++		} else {
++			rknpu_soft_reset(rknpu_dev);
++		}
+ 	} else {
+ 		LOG_ERROR(
+ 			"job abort, flags: %#x, ret: %d, elapsed time: %lldus\n",
+@@ -646,11 +801,38 @@ static inline irqreturn_t rknpu_irq_handler(int irq, void *data, int core_index)
  	uint32_t status = 0;
  	unsigned long flags;
  
@@ -1017,7 +1107,7 @@ index 57d67d81f..ea8adf879 100644
  		spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
  		REG_WRITE(RKNPU_INT_CLEAR, RKNPU_OFFSET_INT_CLEAR);
  		rknpu_job_next(rknpu_dev, core_index);
-@@ -711,6 +869,9 @@ static void rknpu_job_timeout_clean(struct rknpu_device *rknpu_dev,
+@@ -711,6 +893,9 @@ static void rknpu_job_timeout_clean(struct rknpu_device *rknpu_dev,
  			if (job &&
  			    ktime_us_delta(ktime_get(), job->timestamp) >=
  				    job->args->timeout) {
@@ -1027,7 +1117,7 @@ index 57d67d81f..ea8adf879 100644
  				rknpu_soft_reset(rknpu_dev);
  
  				spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
-@@ -718,6 +879,7 @@ static void rknpu_job_timeout_clean(struct rknpu_device *rknpu_dev,
+@@ -718,6 +903,7 @@ static void rknpu_job_timeout_clean(struct rknpu_device *rknpu_dev,
  				spin_unlock_irqrestore(&rknpu_dev->irq_lock,
  						       flags);
  
@@ -1035,7 +1125,7 @@ index 57d67d81f..ea8adf879 100644
  				do {
  					schedule_work(&job->cleanup_work);
  
-@@ -820,6 +982,23 @@ static int rknpu_submit(struct rknpu_device *rknpu_dev,
+@@ -820,6 +1006,23 @@ static int rknpu_submit(struct rknpu_device *rknpu_dev,
  #endif
  	}
  

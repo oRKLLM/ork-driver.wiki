@@ -534,6 +534,63 @@ the exact content of **kernel #16** (`make test` ALL TESTS PASSED).
 
 ---
 
+## Change 13 — fast-abort a stalled BLOCKING submit (`wd_abort_ms`, OPT-IN, partial win)
+
+A stalled blocking submit sits in `rknpu_job_wait()` for `args->timeout` x3 — **61 s measured** — before
+returning `-ETIMEDOUT` and letting userspace self-heal. Change 13 lets the watchdog wake that waiter early:
+a new internal `RKNPU_JOB_STALLED` flag (bit 8 of `job->flags`, which is never assigned from the uABI
+`args->flags`) is added to the wait condition, and setting it routes into the *existing* `ret <= 0` path, so
+the outcome is byte-for-byte the same `-ETIMEDOUT`, just sooner.
+
+**The abort bound is deliberately NOT the logging threshold.** The PC counter advances per COMPLETED TASK, so
+one long-running task is indistinguishable from a stall by this signal; aborting at the ~120 ms log threshold
+would kill slow-but-healthy jobs. `wd_abort_ms` is a separate, much larger bound (2000 ms tested).
+
+### Measured on the 1.5B-Q8 repro (`ork_bench ... 256 32`), two boots
+
+| | control (`wd_abort_ms=0`) | fast-abort, first cut | fast-abort + per-core reset |
+|---|---|---|---|
+| submit failures | 14 | 2 | **2** |
+| longest in-kernel wait | 61.0 s | **184.3 s** | **61.6 s** |
+| run completes | no | no | **no** |
+
+**A regression found and fixed en route.** The first cut tripled the worst-case wait, because a fast-aborted
+job still reaches `rknpu_job_abort()` with `-ETIMEDOUT`, which runs a **device-wide** `rknpu_soft_reset()` —
+now firing ~30x more often and disrupting healthy jobs on the other cores. Fixed by resetting only the cores
+the job owns (`rknpu_soft_reset_core()`, kept from change 9 for exactly this sort of use). The 184 s tail went
+straight back to 61 s.
+
+### Verdict: keep OPT-IN. It is a partial win, and it is detection-limited.
+
+Submit failures drop **14 -> 2**, reproducibly (14 in both control runs, 2 in both treatment runs, separate
+boots). But the run still does not complete and the worst-case wait is unchanged, because **only 2 of 14
+failures are ever detected**. The abort mechanism is not the limiter; coverage is.
+
+**Likely cause of the coverage gap (next thing to fix):** the sampler only inspects `subcore_data->job` — the
+*committed* job. A submit sitting in `todo_list` behind a stuck job is never sampled, so its waiter burns the
+full timeout invisibly. `rknpu_job_next()` will not promote it while the slot is occupied. Covering queued
+jobs is the obvious next step.
+
+---
+
+## Corrections to earlier characterizations (from a second agent's independent run)
+
+Two claims elsewhere in this wiki and in `DOORBELL_STALL_WIP.md` do not survive their data:
+
+1. **"All THREE cores report simultaneously — the whole submit set fails to dispatch."** Not universal. An
+   observed episode named cores 1 and 2 only (`cm=0x2`, `cm=0x4`; core 0 absent) with *staggered* job ages
+   (69.6 ms vs 109.6 ms), which reads as per-core loss rather than a whole-set failure. The original
+   all-three observation stands as one pattern, not the only one.
+2. **`wd_stalls` is NOT a miss count.** It is a lower bound. 11-14 userspace submit failures produced only
+   2-3 watchdog episodes. Contributing factors: the sampler only sees committed jobs (above), and the
+   "fire ONCE per episode" equality test (`++wd_flat == wd_samples`) collapses a persistent stall into a
+   single report. Do not treat `wd_stalls` as the number of misses.
+
+Their run also confirmed the two instruments now corroborate: `tasks=0/4 done ... dom=1` in the kernel line
+matches the userspace `ORK_KMSG_SUBMIT` stamp's `domain=1 task_number=4` for the same event.
+
+---
+
 ## The fence kernel (`6.1.115-vendor-rk35xx-fence`, 2026-08-25)
 
 Built ON THE SBC (`~/kbuild/linux-rockchip`), armbian/linux-rockchip @ `1cd878b3ac49`, changes 1+2+3+4+5,
