@@ -577,10 +577,13 @@ jobs is the obvious next step.
 
 Two claims elsewhere in this wiki and in `DOORBELL_STALL_WIP.md` do not survive their data:
 
-1. **"All THREE cores report simultaneously — the whole submit set fails to dispatch."** Not universal. An
-   observed episode named cores 1 and 2 only (`cm=0x2`, `cm=0x4`; core 0 absent) with *staggered* job ages
-   (69.6 ms vs 109.6 ms), which reads as per-core loss rather than a whole-set failure. The original
-   all-three observation stands as one pattern, not the only one.
+1. ~~**"All THREE cores report simultaneously."** Not universal — an episode named cores 1 and 2 only.~~
+   **THIS CORRECTION IS ITSELF WITHDRAWN (see change 14).** The missing core-0 report was an artifact of the
+   watchdog's own under-counting: `wd_flat` was not reset across a job boundary, so only the FIRST stall in
+   a run of them was ever reported and core 0's had already been absorbed. With that fixed (#patch44) the
+   same workload reports **core 0 x3, core 1 x3, core 2 x3 — exactly symmetric**. The original "all three
+   cores" observation stands. A good reminder that a correction drawn from an instrument with a known
+   coverage bug inherits that bug.
 2. **`wd_stalls` is NOT a miss count.** It is a lower bound. 11-14 userspace submit failures produced only
    2-3 watchdog episodes. Contributing factors: the sampler only sees committed jobs (above), and the
    "fire ONCE per episode" equality test (`++wd_flat == wd_samples`) collapses a persistent stall into a
@@ -588,6 +591,42 @@ Two claims elsewhere in this wiki and in `DOORBELL_STALL_WIP.md` do not survive 
 
 Their run also confirmed the two instruments now corroborate: `tasks=0/4 done ... dom=1` in the kernel line
 matches the userspace `ORK_KMSG_SUBMIT` stamp's `domain=1 task_number=4` for the same event.
+
+---
+
+## Change 14 — attribute a stall run to the JOB, not to a counter value
+
+`wd_flat` (consecutive no-advance samples) only reset when the PC counter CHANGED. But consecutive jobs on
+one core each start their counter at 0, so across a job boundary the counter looks unchanged and `wd_flat`
+keeps climbing. Since both the stall report and the fast-abort fire on **equality**
+(`== wd_samples`, `== an`), only the FIRST stall in a run of them was ever seen; every later one was
+silently absorbed. Fixed by resetting the run whenever `subcore_data->job` identity changes.
+
+### Measured, 1.5B-Q8 repro, counted WITHOUT circularity
+
+Coverage must not use the watchdog for both numerator and denominator. `rknpu_job_wait()` logs
+`"failed to wait job ... elapsed time"` on every timed-out wait, independently of the watchdog, so
+`wd_stalls / failed-to-wait-lines` is a sound ratio. (Read it from `/var/log/ork-kmsg.log`, not `dmesg` —
+the kernel ring OVERFLOWS on a bad run and silently truncates the denominator, which invalidated one
+measurement here.)
+
+| | before #patch44 | after #patch44 |
+|---|---|---|
+| timed-out waits (independent) | 10 | 14 |
+| detected + fast-aborted | 5 | 9 |
+| **coverage** | **50%** | **64%** |
+| wait durations | 2.0s x5, ~61s x5 | 2.0s (many), ~61s x10 |
+| per-core stalls | cores 1,2 only | **core 0 x3, core 1 x3, core 2 x3** |
+
+Two things this settles:
+
+- **The fast-abort is sound**: everything it detects ends at ~2.0 s instead of ~61 s, sharply bimodal.
+- **Stalls hit all three cores symmetrically.** The earlier "not all three cores" report was the
+  under-counting bug, not a per-core-loss signature.
+
+**Still open:** ~36% of timed-out waits are still not detected, and the run does not complete. The
+`todo_list`-queued-jobs theory was tested and REFUTED (`queued-aborts=0` at every stall — the queue was
+always empty), so the remaining misses are something else.
 
 ---
 
