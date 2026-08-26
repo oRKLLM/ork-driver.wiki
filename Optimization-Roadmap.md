@@ -1254,23 +1254,33 @@ symbols: **0** — the same class as the earlier three-way `i8/dyn.c` split, not
 Measuring first (as this repo's size-budget note instructs) turned a scary-looking 1,586-line move into a
 mechanical one.
 
-### What was NOT done, and why
+### Dispatch moved to the scaffold too (2026-08-25, second pass)
 
-Moving the dtype DISPATCH itself into `npu.c` (which the convention nominally wants) was **rejected**:
-`npu.c` is 2948 lines against a **2950** budget that is deliberately *ratchet-down only*, so adding a
-dispatcher there would violate the ratchet's whole purpose. `ork_dyn_begin_mc`'s contract carries no dtype
-(it infers from `tasks[0].w->dtype`), so a substrate file routing to precision modules is the ordinary
-dispatcher pattern — and materially different from the original defect, which was an **int8-labelled file**
-dispatching to int4.
+`ork_dyn_begin_mc` is now a thin **dtype router in `src/npu.c`** — the scaffold's designated role — and the
+int8+fp16 body in `core/dyn.c` was renamed `orki_dyn_begin_mc_impl` (agnostic; one body legitimately serves
+both precisions, which share a 4-byte C — the convention's MULTI case). int4 is routed to
+`ork_i4_dyn_begin_mc` before the implementation is entered.
 
-Instead the concrete trap was closed where it actually bites: a banner on `ork_dyn_begin_mc` and a note on
-`ORK_MC_ROUND` recording that **int4 never reaches the body** — the exact mistake that produced a full
-"no effect" A/B against the 27B from code that never executed, caught only because removing HW chaining
-failed to produce the expected slowdown. `AGENTS.md`'s layout map is updated to match.
+Behaviour-preserving by construction: the router replicates `ork_install_term()` and both `nc` clamps on the
+int4 path, and the colsplit block int4 used to fall through is a guaranteed no-op for it (the `ci8` gate
+requires `dtype == DT_I8`). Verified: board `make test` **ALL TESTS PASSED** (covers `i4`, `test_chain_i4`,
+`perplexity_i4`), plus the int4 doorbell route exercised directly — `i4_widek_stall_probe 500 17408 5120 400
+2 64` → 2.00% stalls (the expected residual) with **0 mismatched/rc-err runs**.
 
-Remaining leakage is now honest rather than mislabelled: `core/dyn.c`, `core/dyn_ctl.c` and
-`core/colsplit.c` still reference `DT_F16`/`DT_I4`, but they are substrate files doing dispatch and
-shared int8+fp16 work (one implementation, two precisions sharing a 4-byte C — the convention's MULTI case).
+This required raising the `src/npu.c` budget 2950 → 2975. That is a deliberate, stated exception rather than
+ratchet drift: **the ratchet exists to stop implementation accreting in the scaffold, not to keep dispatch
+out of it**, and this move takes routing OUT of substrate and puts it where the convention says it belongs.
+Keep ratcheting down.
+
+Leakage after both passes, and why what remains is correct:
+
+| file | `DT_I4` | `DT_F16` | verdict |
+|---|---|---|---|
+| `core/dyn.c` | 0 code (1 in a comment) | 10 | shared int8+fp16 body — MULTI |
+| `core/dyn_ctl.c` | 3 | 1 | `ork_dyn_end` is the SHARED drain; it must know the output element type to de-tile int4's int16 output and arm recovery — MULTI |
+| `core/colsplit.c` | 0 | 12 | shared int8+fp16 column split — MULTI |
+
+No file now dispatches on a dtype it doesn't own, and the `i8/` folder no longer knows `DT_I4` exists.
 
 **Sequencing:** do it AFTER the int4 doorbell stall is root-caused — the investigation is touching these
 exact files, and a large move mid-investigation would invalidate the in-flight A/Bs.
