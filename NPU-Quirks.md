@@ -290,6 +290,12 @@ lever. `RKNPU: soft reset, num: 6` prints `num_srsts`, the COUNT of DT reset pha
 
 ### Measurement discipline
 
+**`/var/log` is tmpfs on this board (DietPi RAMlog, 50 MB).** `/var/log/ork-kmsg.log` solves the dmesg
+ring-overflow problem WITHIN a boot, but it is wiped on every reboot and a verbose profiling run can
+fill it. Copy data off before rebooting, or write to `/home`//`root` (NVMe). A whole run's per-commit
+profile was lost this way.
+
+
 - **A count that matches is not a cause.** THREE false root causes this session came from exactly that:
   lost interrupts, marginal K geometry, and `timeout_clean` killing live jobs. The last one had
   `treap == stalls == commit-done` — a perfect match — and was only caught because the KILL AGE was logged
