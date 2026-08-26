@@ -88,3 +88,15 @@ git apply 07-rknpu-null-iommu-domain-guards.patch 08-rknpu-abort-published-freed
 
 **Do not enable the Change-9 kick** (`wd_kick`, `wd_period_us` — both default 0). Its headline result was
 retracted, and an unchecked re-attach in it once produced 153 domain-switch timeouts (933 s of a 955 s run).
+
+### 2026-08-26 — change 10 (GEM destroy holds an unreferenced pointer)
+
+- `10-rknpu-gem-destroy-unreferenced-pointer.patch` — **FIX.** `rknpu_gem_object_find()` returns an
+  UNREFERENCED pointer (lookup-then-put; its kerneldoc claiming otherwise was false and is corrected by this
+  patch), and `rknpu_gem_destroy_ioctl()` held it across an ~18 s domain-switch wait while dereferencing it.
+  A process death in that window frees the object under the ioctl. Prime suspect for the
+  "still mapped when deleted" page-cache corruption, because rknpu `vm_insert_page()`s GEM shmem pages with
+  `VM_PFNMAP` cleared while `vma->vm_file` stays the DRM node — so the GEM refcount is the only thing
+  preventing a premature free. Verified to apply cleanly to a pristine worktree at the base commit.
+- `99-ALL-current-state.patch` refreshed: now changes 1-10, the exact content of **kernel #13**
+  (`make test` ALL TESTS PASSED on it).

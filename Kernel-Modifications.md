@@ -370,6 +370,70 @@ provided standalone because they are real fixes worth carrying without the diagn
 
 ---
 
+## Change 10 — `rknpu_gem_destroy_ioctl` holds an unreferenced GEM pointer across an ~18 s wait (`drivers/rknpu/rknpu_gem.c`)
+
+`rknpu_gem_object_find()` (`include/rknpu_gem.h`) is the lookup-then-put anti-pattern:
+
+```c
+obj = drm_gem_object_lookup(filp, handle);   /* takes a reference */
+if (!obj) return NULL;
+rknpu_gem_object_put(obj);                   /* ...and drops it immediately */
+return to_rknpu_obj(obj);                    /* caller gets an UNREFERENCED pointer */
+```
+
+Its kerneldoc claimed *"gem object reference count would be increased"* — **that comment was false**, and
+it is how this went unnoticed. Change 10 corrects the comment as well as the caller.
+
+An unreferenced pointer is survivable for a short ioctl. `rknpu_gem_destroy_ioctl()` is not short: it then
+blocks in `rknpu_iommu_domain_get_and_switch()` for up to **6 s per attempt, three attempts (~18 s)**, and
+dereferences `rknpu_obj->iommu_domain_id` *inside* the retry loop. If the owning process dies in that window
+— SIGTERM -> DRM file close -> every handle released -> objects freed — the pointer dangles.
+
+**The window is wide open in practice, not theoretical:** a stalled NPU job is exactly what makes the domain
+switch time out, and a stuck run is exactly when the process gets killed.
+
+**Why this is the suspected source of the page-cache corruption.** rknpu maps the GEM's shmem pages into
+userspace itself with `vm_insert_page()` (`rknpu_gem.c:983,1122`) and **clears `VM_PFNMAP`** (`:1148`), so
+they are ordinary mapped pages that raise `page->_mapcount`. But `vma->vm_file` remains the DRM node — there
+is no `get_file(obj->filp)` anywhere. So the shmem inode's `i_mmap` tree has **no record of these VMAs** and
+truncate/evict cannot unmap them; it can only report:
+
+```
+BUG: Bad page cache in process i4_widek_stall_   pfn:128a06
+page dumped because: still mapped when deleted     (mapcount:1)
+  filemap_unaccount_folio / shmem_undo_range / shmem_evict_inode
+```
+
+The GEM refcount is therefore the *only* thing preventing a premature free — which makes an unreferenced
+pointer held across a multi-second sleep the prime suspect.
+
+Fix: take a real `drm_gem_object_lookup()` reference for the whole ioctl and put it on every exit path. The
+put is placed **before** `rknpu_iommu_domain_put()` so that, if ours is the last reference, the object's
+teardown still runs with the domain held — the same ordering the original had, where `handle_destroy` could
+free it at that exact point. Diff:
+[`10-rknpu-gem-destroy-unreferenced-pointer.patch`](attachments/kernel-patches/10-rknpu-gem-destroy-unreferenced-pointer.patch)
+— applies standalone to the base commit.
+
+**Status: built and running as kernel #13; `make test` ALL TESTS PASSED.** NOT yet proven to fix the
+corruption — that needs a run that reproduces the old crash (stall probe + SIGTERM mid-stall). The other two
+`rknpu_gem_object_find()` callers (`rknpu_gem_create_ioctl`, the mmap-offset path) have the same latent
+pattern but no blocking wait, so they were left alone deliberately.
+
+### Correction to Change 8's risk assessment
+
+While landing this, Change 8 (clearing `subcore_data->job` unconditionally in `rknpu_job_abort`) was briefly
+suspected of stalling job dispatch. **It does not, and the opposite is true.** `rknpu_job_next()` advances
+only when the slot is empty:
+
+```c
+if (subcore_data->job || list_empty(&subcore_data->todo_list)) { spin_unlock; return; }
+```
+
+A non-NULL entry *blocks* that core. So upstream's behaviour — leaving a pointer to a freed job published —
+would block the core permanently, and clearing it can only help progress.
+
+---
+
 ## The fence kernel (`6.1.115-vendor-rk35xx-fence`, 2026-08-25)
 
 Built ON THE SBC (`~/kbuild/linux-rockchip`), armbian/linux-rockchip @ `1cd878b3ac49`, changes 1+2+3+4+5,
