@@ -434,6 +434,43 @@ would block the core permanently, and clearing it can only help progress.
 
 ---
 
+## Change 11 — `rknpu_gem_create_ioctl` dereferences an unreferenced GEM pointer (`drivers/rknpu/rknpu_gem.c`)
+
+The second live caller of the lookup-then-put `rknpu_gem_object_find()` (see Change 10). It reads the
+object four times after the lookup:
+
+```c
+args->size      = rknpu_obj->size;
+args->sram_size = rknpu_obj->sram_size;
+args->obj_addr  = (__u64)(uintptr_t)rknpu_obj;
+args->dma_addr  = rknpu_obj->dma_addr;
+```
+
+with nothing but the handle table keeping it alive, so a concurrent close of that handle frees it underneath.
+
+**This is hardening, not a suspected crash source** — unlike Change 10 nothing sleeps between the lookup and
+the last use, so the window is short. But it is a real window, and correctness should not rest on "probably
+not preempted there". (The vendor left a `// rknpu_gem_object_get(&rknpu_obj->base);` commented out right in
+the middle of it, so the gap was noticed at some point and then abandoned.)
+
+Fix: `drm_gem_object_lookup()` on the existing-handle branch, `drm_gem_object_get()` after
+`rknpu_gem_handle_create()` on the create branch — so both leave exactly one reference owned by the ioctl —
+and one put before returning. **Net refcount across the ioctl is unchanged**: the handle keeps the object
+alive afterwards exactly as before; only the in-ioctl window is closed. Diff:
+[`11-rknpu-gem-create-unreferenced-pointer.patch`](attachments/kernel-patches/11-rknpu-gem-create-unreferenced-pointer.patch)
+— applies standalone to the base commit.
+
+**The third caller was deliberately NOT touched.** `rknpu_gem_dumb_map_offset()` has the same pattern and is
+the worst of the three on paper — it calls `drm_gem_create_mmap_offset()`, which allocates and can sleep, on
+an unreferenced object. But it sits inside `#if KERNEL_VERSION(4, 19, 0) > LINUX_VERSION_CODE`, so on
+6.1.115 **it is not compiled at all**; the live path is DRM core's `drm_gem_dumb_map_offset()`, which
+refcounts correctly. Confirmed against the built `rknpu_gem.o`, not just by reading the `#if`. Fixing dead
+code would be churn with no upside — but if this driver is ever backported below 4.19, fix it there first.
+
+**Status: built and running as kernel #14; `make test` ALL TESTS PASSED.**
+
+---
+
 ## The fence kernel (`6.1.115-vendor-rk35xx-fence`, 2026-08-25)
 
 Built ON THE SBC (`~/kbuild/linux-rockchip`), armbian/linux-rockchip @ `1cd878b3ac49`, changes 1+2+3+4+5,

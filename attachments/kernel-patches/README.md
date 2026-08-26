@@ -100,3 +100,14 @@ retracted, and an unchecked re-attach in it once produced 153 domain-switch time
   preventing a premature free. Verified to apply cleanly to a pristine worktree at the base commit.
 - `99-ALL-current-state.patch` refreshed: now changes 1-10, the exact content of **kernel #13**
   (`make test` ALL TESTS PASSED on it).
+
+### 2026-08-26 — change 11 (GEM create holds an unreferenced pointer)
+
+- `11-rknpu-gem-create-unreferenced-pointer.patch` — **HARDENING.** The second live
+  `rknpu_gem_object_find()` caller: `rknpu_gem_create_ioctl()` reads the object four times on an
+  unreferenced pointer. Short window (nothing sleeps), so unlike change 10 this is not a suspected crash
+  source — but it is real. Net refcount across the ioctl is unchanged; only the in-ioctl window closes.
+  The third caller (`rknpu_gem_dumb_map_offset`) is `#if`-ed out below 4.19 and is NOT compiled here, so it
+  was left alone; the live path is DRM core's `drm_gem_dumb_map_offset`, which refcounts correctly.
+- `99-ALL-current-state.patch` refreshed: changes 1-11, the exact content of **kernel #14**
+  (`make test` ALL TESTS PASSED on it).
