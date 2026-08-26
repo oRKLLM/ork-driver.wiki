@@ -111,154 +111,143 @@ The >4 GiB sliding window keeps weights resident across several 32-bit IOMMU dom
   region as the vendor lays it out) + `0101:0x0014` next-amount `=(n+3)/2` + ping-pong off. See
   [regcmd ISA Reference](regcmd-ISA-Reference) / `FWD_SOFTMAX_RE_WIP.md`.
 
-## int4 doorbell "miss" = the job is accepted and NEVER DISPATCHES (task counter stuck at 0) (2026-08-25)
+## int4 doorbell "miss" = the job is committed and the hardware NEVER STARTS (2026-08-26)
 
-**ROOT CAUSE (hardware-confirmed).** A custom kernel watchdog (patch 05) samples the PC completed-task
-counter per core at 1 kHz while a job is outstanding. On every stall, all three cores report:
+**Status: software path fully exonerated with controls; cause still open (hung sub-block or silicon).**
+The practical target is CHEAP RECOVERY, not prevention — see the protocol at the end.
+
+### What the failure is
+
+On a multi-domain int4 (W4A4) prefill, some doorbell rounds never complete. Cost is
+`time = 23.01 s + 3.61 s x misses` (R2 0.967) — **~23% of 27B prefill**. Numerics are never wrong
+(PPL bit-identical 10.6780 on every run at every setting): recovery always produces the correct answer, so
+this is purely a throughput defect.
+
+**It is a DISPATCH failure, not a stall.** A kernel watchdog sampling the PC completed-task counter at
+1 kHz reports, on every miss, all three cores at once:
 
 ```
-core 0 NO TASK PROGRESS for 64 samples (64000 us), task counter stuck at 0x0, job age 114993 us
-core 1 ... task counter stuck at 0x0, job age 115023 us
-core 2 ... task counter stuck at 0x0, job age 115019 us
+core 0 NO TASK PROGRESS for 64 samples (64000 us), tasks=0/832 done (counter 0x0), cm=0x1 dom=1, job age 114993 us
 ```
 
-**The counter is 0 — the hardware never executes a single task.** The submit returns `rc=0` and the job
-simply never dispatches. This confirms, from a hardware counter rather than by inference, the
-long-standing "accepted but never dispatched (`submit_rc=0`, `hw_elapse=0`)" note in `OPS_REGISTRY.md`.
+The submit returns `rc=0`, the job is committed, and **the hardware never executes a single task**.
+*Control (essential — a dead register reads identically):* at an 8 ms threshold a HEALTHY ~30 ms job does
+NOT report — 3 reports across ~900 core-jobs, not hundreds. The counter genuinely advances on good work.
 
-*Control (essential — a register that always read 0 would look identical):* lower the threshold to 8 ms,
-where a HEALTHY ~30 ms job would report if the counter never advanced. Measured **3 reports across ~900
-core-jobs**, matching the observed stalls — not the hundreds a dead register would give. The counter does
-advance on healthy work.
+**The output pattern misleads.** The surface shows a contiguous written PREFIX ending on a 64-element
+boundary. That is NOT a partial write: cores get CONTIGUOUS op ranges (`lo = i*S/nc, hi = (i+1)*S/nc`), so a
+core that never runs leaves its contiguous slice at the sentinel. Nothing was written and then stopped.
 
-**Symptom, and why it misleads.** On a multi-domain int4 (W4A4) prefill, 1–4 doorbell rounds per run never
-complete, and the output surface shows a **contiguous PREFIX** written — always ending on a 64-element
-boundary, always running to the last element. **This is NOT a partial write.** Cores are assigned
-CONTIGUOUS op ranges (`lo = i*S/nc, hi = (i+1)*S/nc`), so a core that never runs leaves ITS contiguous
-slice at the sentinel, producing exactly that signature. Nothing was written and then stopped; one or more
-CORES never ran. (An earlier revision of this page read it as a mid-write stall — corrected here.) Recovery (`orki_mc_recover_resubmit`: `ACT_RESET` +
-re-anchor + resubmit) always produces the CORRECT answer, so **numerics never show it**: PPL was bit-identical
-(10.6780) across every run at every setting. It is purely a throughput defect, measured at
-`time = 23.01 s + 3.61 s × misses` (R² 0.967) — ~23% of prefill on the 27B.
+### Everything that has been ELIMINATED (each with a control)
 
-**It is NOT a random rate, and the registry's "~1/4000 dispatch-drop" is misleading.** Instrumenting the
-stalled op's SHAPE showed 12 of 12 misses were one of exactly two shapes — zero on anything else, across
-~2000 submits / ~1.1M programs per run and 7 different domains:
-
-| shape | count | path |
+| stage | verdict | evidence |
 |---|---|---|
-| `K=17408 M=1 N=5120 Sk=2` (the 27B `ffn_down`, widest K) | 8 | per-row doorbell |
-| BCHAIN, chain `N=8192` | 4 | `run_i4_bchain_db` |
+| queue / lost interrupts | OK | `commit-done` == stall count exactly; `irq == done`; `nojob = 0` |
+| commit register writes | OK | full PC/INT block **byte-identical** healthy vs stalled |
+| IOMMU mapping | OK | **zero** page faults / BUS_ERROR / not-attached across 14 stalls |
+| task descriptor freshness | OK | monotonic stamp in `rknpu_task.op_idx` reads 737..6397 — always current |
+| regcmd bytes in DRAM | OK | checksum cache vs post-invalidate DRAM: 0 mismatches; positive control DOES fire |
+| `timeout_clean` killing live jobs | REFUTED | counts match, but the reaped job is **157 ms** old = reaped during recovery |
+| missed start trigger | REFUTED | re-pulsing `PC_OP_EN` on a stall: **4 kicks, 4 stalls, none recovered** |
+| ping-pong | REFUTED | A-B-A n=4000: 146 / 111 / 116 — OFF sits inside the ON bracket |
+| uneven K-split geometry | REFUTED | even split fails at least as often as uneven, on BOTH paths |
+| miss-window / detection tuning | REFUTED | rate flat across 300 ms / 614 ms / 2 s / **30 s** windows |
+| read visibility / cache | REFUTED | kernel `FROM_DEVICE` re-count recovers nothing |
 
-That average is over a **bimodal** population: almost every op never fails, two wide shapes fail repeatedly.
-Per *submit* the real rate is ~1/500 — 8× worse than 1/4000. **Quote the shape, not a rate.**
+Register map for the block (vendor `rknpu_ioctl.h`): `0x00` VERSION, `0x08` PC_OP_EN, `0x10` PC_DATA_ADDR,
+`0x14` PC_DATA_AMOUNT, `0x20` INT_MASK, `0x24` INT_CLEAR, `0x28` INT_STATUS, `0x2c` INT_RAW_STATUS,
+`0x30` PC_TASK_CONTROL, `0x34` PC_DMA_BASE_ADDR, `0x3c` PC_TASK_STATUS, `0xf008` ENABLE_MASK.
+**`ENABLE_MASK = 0` and `INT_STATUS = 0` are NORMAL** — they read the same on jobs that run. Do not chase
+either. `INT_RAW_STATUS = 0` too, so the hardware is not signalling internally.
 
-**A major CONTRIBUTOR (confirmed, ~7σ): the domain-switch retirement race.** A nonblock doorbell op is
-"done" when its output cell lands, which is **before the kernel retires the job**; switching the IOMMU
-domain then races the not-yet-retired job and reduces the odds the next submit dispatches.
-Measured on `tools/re/i4_widek_stall_probe` (K=17408 N=5120, M=64, ndom=2, **n=4000 per cell**):
+### What DOES move the rate (all condition-based, cause-agnostic)
 
-| `ORK_DOM_SETTLE_US` | stalls/4000 | rate | median op |
-|---|---|---|---|
-| 0 | 210 | **5.25%** | 30.3 ms |
-| 10 ms | 80 | **2.00%** | 40.1 ms |
-| 30 ms | 110 | 2.75% | 60.3 ms |
-| 100 ms | 118 | 2.95% | 130.5 ms |
-
-So the race is ~60% of the defect — **and the rate PLATEAUS at 2–3%, so a residual ~2% is a second,
-separate cause.** A blind `nanosleep` can only trade throughput for probability; the fix is a real
-retirement barrier (`orki_dom_drain`: a tiny BLOCKING submit per core, ~167 µs vs 10 ms, since jobs are
-queued per core so a blocking job returns only after the core's prior work retires).
-
-**Required conditions (n=400/cell, so direction not magnitude):** the shape alone never stalls. It needs
-**chain depth AND multiple domains**, and they compound:
-
-| M (chain depth) | domains | stalls/400 |
-|---|---|---|
-| 1 | 1 | 0 |
-| 64 | 1 | 3 |
-| 1 | 2 | 2 |
-| 64 | 2 | 10 |
-
-Per *op* the M=1/ndom=2 cell is worst (1/200 vs 1/8533), i.e. **domain switching dominates, chain depth is
-secondary.** Stalls also arrive in **consecutive pairs** (~618 ms then ~2149 ms): the recovery's `ACT_RESET`
-leaves the next round primed to stall, so one event really costs ~2.8 s.
-
-### The driver's timeout UNITS BUG is LOAD-BEARING — do not "fix" it alone
-
-`rknpu_job_timeout_clean` compares `ktime_us_delta(now, job->timestamp) >= args->timeout` — MICROseconds
-against a value every other site in the driver treats as milliseconds (`msecs_to_jiffies(args->timeout)`,
-`args->timeout * 1000`). Our int4 submits pass 1500 (ms), so the real reap threshold is **1.5 ms**.
-
-Correcting it from userspace (hand the driver a 1000× larger number, so the buggy comparison lands where it
-was meant to) makes stalls **2.6× WORSE** — A-B-A, n=4000/cell, drain on:
-
-| kernel reap threshold | stalls/4000 |
+| lever | effect |
 |---|---|
-| 1500 µs (the buggy value) | 48 (1.20%) |
-| 1500000 µs (the *intended* value) | **120 (3.00%)** |
-| 1500 µs again | 46 (1.15%) |
+| retire the prior job before switching domains (`orki_dom_drain`) | **11.47% -> 1.99%** (B-A-B, n=8000/12000) |
+| programs per submit | Sk=1 **0.15%**, Sk=2 0.38-0.62%, BCHAIN ~850 progs 2-3% |
+| number of IOMMU domains | ndom=2 roughly **triples** the rate vs ndom=1 |
+| K geometry (even vs uneven split) | **no effect** — do not constrain alignment |
 
-Why: the doorbell drains before the next submit, so at submit time the prior job has landed its sentinels
-but is often **not retired**. The 1.5 ms threshold reaps it — i.e. **the units bug accidentally retires
-stale jobs on every submit**, which is exactly what improves dispatch success. Restore the intended value
-and that free cleanup stops. Only correct it together with a no-forward-progress watchdog.
+The failing shapes are not special, they are simply the BIGGEST: the 27B `ffn_down` is the largest, longest
+int4 op in the graph, which is why 12/12 model misses landed there.
 
-*Corollary for a submits-minimising design:* the driver's cleanup is **submit-triggered** — `timeout_clean`
-runs only when another submit arrives on that core. An architecture that keeps work on the doorbell and
-rarely resubmits therefore has no reliable cleanup path at all, which is how a wedged job becomes the
-D-state teardown cascade. A timer-based watchdog is the only cleanup that works there.
+**The drain barrier does NOT transfer end-to-end**: 5.8x on the probe, a WASH on the real 27B (8 vs 7
+misses). The probe switches domains every rep so its rate is race-dominated; the model is
+residual-dominated. **Weight any probe result against a model run before believing it transfers.**
 
-### Retirement drain barrier — 5.8× on the probe, but a WASH end-to-end
+### The recovery is the cost, not the stall
 
-`orki_dom_drain` (a tiny BLOCKING submit per core before a domain switch, replacing a blind 1 ms
-`nanosleep`) — order-controlled B-A-B, n=4000/cell: **159/8000 (1.99%)** vs **1376/12000 (11.47%)** for the
-sleep, median unchanged (30.4 vs 31.3 ms). It lands exactly on the ~2% floor the settle sweep plateaued at.
+A miss costs ~3.6 s: a ~614 ms guessed detection window, then a **device-wide** `ACT_RESET`, then a
+resubmit. `rknpu_soft_reset()` asserts ALL SIX DT reset lines and `msleep(100)`s, and sets a global
+`soft_reseting` flag that makes `rknpu_job_next()` bail for **every** core — so recovering one core resets
+the whole NPU and destroys the other two cores' warm state.
 
-**But on the real 27B it is a wash** (interleaved, 3 reps each): 8 misses vs 7, times equal. The probe at
-ndom=2 switches domains on EVERY rep so its rate is race-dominated; the model switches far less often
-relative to work. **Weight any probe result against a model run before believing it transfers.**
+**The six lines are PER-CORE**: `reset-names = "srst_a0","srst_a1","srst_a2","srst_h0","srst_h1","srst_h2"`
+(AXI + AHB per core; index N and N+3). So a targeted per-core reset is possible and is the cheap-recovery
+lever. `RKNPU: soft reset, num: 6` prints `num_srsts`, the COUNT of DT reset phandles — it is a constant,
+**not** a reset counter. Count log lines instead.
 
-### Ruled out by measurement — do not re-litigate
+### Safe protocol (what to do while the cause is unknown)
 
-- **Waiting longer.** At a 30 s window the output is STILL absent (300× the normal 102 ms). Permanent.
-- **Read visibility / cache.** A kernel `orki_bsync(FROM_DEVICE)` re-count at miss time recovers NOTHING
-  (3904 vs 3904, …). The data is genuinely absent, not merely unseen. (A missing `dsb` between `dc civac`
-  and the load WAS a real ARM bug and is fixed — but it changed the miss rate not at all.)
-- **Kernel killing the job.** dmesg during a miss shows no fault, reset or timeout — only domain switches.
-- **int16 sentinel value collision** (`0x7fff` IS a reachable W4A4 accumulator): the pattern is one
-  contiguous run, not scattered singletons.
-- **A forbidden shape.** Non-deterministic stop point (1, 5, 24, 118, 131 rows), random op index, and the
-  resubmitted identical shape always computes correctly.
-- **Detection tuning.** Miss rate is flat across 300 ms / 614 ms / 2 s / 30 s windows; a learned window
-  (2 s catch-all trimmed to k×EWMA) measured a wash against a fixed 300 ms.
+1. Retire before switching domains (`ORK_DOM_DRAIN`, default on).
+2. Bound programs per submit; prefer fewer, smaller submits over one huge one.
+3. Batch work per domain to minimise switches.
+4. Recover per-core, not device-wide, and detect from the task counter rather than a guessed timeout.
 
-### Two methodology traps this cost us
+## Instrumentation and method notes for this board (learned the hard way, 2026-08-26)
 
-1. **Sample size.** At a ~2.5% rate, n=400 gives ~10 events (Poisson ±32%) — direction only. A single
-   60-rep run reproduced 2/60 while an identical rerun gave 0/60, which briefly looked like a clean
-   necessary-conditions result. An even-vs-uneven K test returned 0/60 *including the positive control*,
-   i.e. measured nothing. **Use ≥4000 reps for any rate comparison, and always run the positive control in
-   the same pass.** The original "settle makes no difference" verdict was 3 model runs at ~2 events each —
-   at n=4000 it reverses outright.
-2. **Threshold vs baseline.** The detector is a wall-time threshold and the settle inflates every op: at
-   settle=100 ms the median op is 130 ms, so a 100 ms threshold flagged 4000/4000 as "stalls". Use a
-   threshold above the inflated baseline and below the ~618 ms stall signature (400 ms works for 0–100 ms).
+### Log capture — only two things work
 
-**Reproducer:** `make i4_widek_stall_probe` (`tools/re/i4_widek_stall_probe.c`) — no model, no 11 GB pack,
-~2 min/data-point. `tools/i4_doorbell_probe` CANNOT test this shape: its blocking reference `run_chain_i4`
-is bounded at K≤4096, so both arms just return "rc errs".
+- **netconsole WORKS** and is the only thing that caught the hard-wedge panic. Persisted via
+  `/etc/systemd/system/netconsole.service` (must be `After=network-online.target`; `modules-load.d` runs too
+  early to bind eth0) + `/usr/local/sbin/netconsole-up.sh`. netpoll sends RAW frames so it needs a
+  destination MAC — the **gateway's** MAC is the one that reaches the capture host here.
+- **⚠ `console_loglevel` defaults to 4**, so only messages BELOW level 4 reach the console and hence
+  netconsole. `<4>`/KERN_WARNING test messages are silently dropped; this cost an hour of wrongly concluding
+  netconsole was broken until a `<3>`/KERN_ERR message arrived instantly. `kernel.printk = 8 4 1 7` is now
+  persisted in `/etc/sysctl.d/`. **Absence of low-priority lines in an old capture is NOT evidence the event
+  did not happen** — `RKNPU: soft reset` is LOG_INFO (level 6) and was invisible at loglevel 4.
+- **pstore/ramoops DOES NOT WORK on RK3588.** Regions are reserved and re-registered every boot, but
+  `/sys/fs/pstore` comes back **empty even after a warm panic-reboot** — the Rockchip restart re-initialises
+  the DDR controller and wipes the region. Do not rely on it.
+- **`/var/log` is a 50 MB tmpfs** (DietPi RAMlog, `AUTO_SETUP_LOGGING_INDEX=-1`) and journald retains no
+  prior boots (`journalctl -b -1` -> "No journal boot entry found") despite `Storage=persistent`.
+- A durable fallback: a reader on `/dev/kmsg` writing `/home/michael/ork-outbox/kern.log` with `fsync` per
+  message, on the NVMe, outside RAMlog.
 
-```sh
-sudo ORK_NPU_LOCK_WAIT=1200 tools/util/npu_guard.sh -- env ORK_MM_TIMEOUT=3000 \
-  ./i4_widek_stall_probe 4000 17408 5120 400 2 64      # reps K N slow_ms ndom M
-```
+### Measurement discipline
 
-**Board hazard:** an unrecovered stall escalates. Once a job is stuck in a domain, EVERY later domain switch
-times out at 6 s and teardown does one switch per buffer, so teardown never finishes and the process goes
-**D-state (unkillable)** — reboot required. Seen 3× in one session. Do not `kill -9`; SIGTERM, then reboot,
-then **re-pin the governors** (they reset on boot and a parked DMC governor silently halves throughput).
+- **A count that matches is not a cause.** THREE false root causes this session came from exactly that:
+  lost interrupts, marginal K geometry, and `timeout_clean` killing live jobs. The last one had
+  `treap == stalls == commit-done` — a perfect match — and was only caught because the KILL AGE was logged
+  alongside (157 ms, not the 1.5 ms the theory needed). **Always log a second independent quantity — an age,
+  a sequence, a checksum — next to any count that "matches".**
+- **Always run the positive control in the same pass.** "No mismatches" is worthless until the detector is
+  shown to be able to fire; the regcmd checksum only became evidence once a deliberately corrupted word
+  produced a mismatch.
+- **Match the control to the subject.** Comparing a 1-task ping-pong-off job against a 2-task ping-pong-on
+  stall produced two convincing false signals (`task_ctrl` readback, `status(pre)` 0x7000 vs 0x5000). Both
+  vanished with matched jobs.
+- **Never sample a periodic workload on a modulo.** The workload repeats a 4-job cycle (one real op plus
+  three drain dummies); sampling every 500th completion aliased (500 %% 4 == 0) and captured ZERO matching
+  jobs. Log the first N matches instead.
+- **Sample size.** At a ~2% rate, n=400 gives ~10 events (Poisson +-32%) — direction only. Two wrong
+  conclusions came from n=60 runs. Use >=4000 for any rate comparison, and bracket A-B-A: the absolute rate
+  DRIFTS between sessions (the same config measured 5.25% and ~11% on different runs).
+- **Instrumentation perturbs.** `ORK_KMSG_SUBMIT` (one extra syscall per submit) moved the stall rate
+  3.25% -> 6.00%. Use it to localise an event, never to quote a rate.
+- **Verify the knob fired.** A `pp=1` A/B returned a clean "no effect" from code that never executed
+  (`dyn.c` early-returns for int4). It was caught only because removing HW chaining failed to produce the
+  expected slowdown. Print a one-time confirmation from inside the instrumented path.
+- **Rebuild the right target.** `make i4_widek_stall_probe` is a separate rule; a plain `make` leaves it
+  stale, and a stale probe silently measures the old code.
 
+### ⚠ Do not make NPU scratch buffers uncached
+
+`ORK_RC_UNCACHED=1` (dropping `RKNPU_MEM_CACHEABLE`) makes the probe die with **SIGBUS**: the kernel then
+maps the buffer as Device memory, and ARM64 faults on UNALIGNED ACCESS TO DEVICE MEMORY, which the regcmd
+`memcpy`/NEON writes rely on. Not a viable way to test coherency.
 
 ## Other established quirks (cross-references)
 
