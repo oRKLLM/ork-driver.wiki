@@ -630,6 +630,57 @@ always empty), so the remaining misses are something else.
 
 ---
 
+## Change 15 — the domain wedge: a reset/switch race, plus a refcount clamp
+
+Two distinct wedges were conflated under "domain wedge". One is fixed, one is a downstream symptom,
+and a third theory was tested and refuted.
+
+### 15a. REFUTED: refcount underflow
+
+`rknpu_iommu_domain_put()` did a bare `atomic_dec()` while `get_and_switch()` proceeds only when the
+count reads exactly 0 — so one unbalanced put would wedge the device permanently, and our own change 02
+*added* a put (a documented double-put suspect). Plausible, and wrong: instrumented with a clamp and an
+underflow counter, **`dbg_domain_underflow` stayed 0** across a full failing run. The refcount is balanced.
+
+The clamp is kept anyway — turning a hypothetical over-put into a counted anomaly rather than a dead NPU
+is cheap insurance, and `dbg_domain_underflow != 0` is now a live tripwire if a real imbalance appears.
+
+### 15b. FIXED: `rknpu_soft_reset` raced domain switching
+
+`rknpu_soft_reset()` holds **`reset_lock`** and does `iommu_detach_device()` + `iommu_attach_device()`.
+`rknpu_iommu_domain_get_and_switch()` holds **`domain_lock`**. Different locks — so a switch could read
+`iommu_get_domain_for_dev()` while the reset had the device detached, find it inconsistent with
+`rknpu_dev->iommu_domains[]`, and bail with *"mismatch domain get from iommu_get_domain_for_dev"*.
+
+Always latent; invisible while resets were rare. The change-13 fast-abort raised the reset rate ~30x and
+made it dominant: **1600 mismatch lines in one 300 s run**. Fixed by taking `domain_lock` around the
+reset's detach/attach (ordering `reset_lock -> domain_lock`; safe because no path takes `reset_lock`
+while holding `domain_lock`).
+
+### Measured across the two fixes, same 1.5B-Q8 repro
+
+| | before | after |
+|---|---|---|
+| `mismatch domain` lines | 1600 | **0** |
+| `rknpu_gem_object_create error` (the allocation wedge) | many | **0** |
+| timed-out waits in 300 s | 68 | **9** |
+| detection coverage | 64% | **89%** (8/9) |
+| `switch iommu domain time out` | 1 | **83** |
+
+### 15c. NOT a bug: the remaining switch timeouts
+
+Mismatches converted into switch timeouts because the mismatch was previously failing fast and hiding
+them. `get_and_switch()` waits for `iommu_domain_refcount == 0`, and an in-flight job holds a domain
+reference for its whole life — so while a job is stalled, every other thread's domain switch blocks and
+eventually times out. **These are downstream of the stall, not an independent defect.** Fixing them means
+fixing the stall (or not holding a domain reference across a stalled job).
+
+**Measurement caveat for anyone repeating this:** the count of timed-out waits is bounded by
+`time budget / wait duration`. At 61 s per wait only ~5 fit in 300 s; at 2 s many more do. Counts are NOT
+comparable across `wd_abort_ms` settings — compare rates.
+
+---
+
 ## The fence kernel (`6.1.115-vendor-rk35xx-fence`, 2026-08-25)
 
 Built ON THE SBC (`~/kbuild/linux-rockchip`), armbian/linux-rockchip @ `1cd878b3ac49`, changes 1+2+3+4+5,
