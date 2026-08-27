@@ -926,3 +926,68 @@ out of the picture and the hardware simply never completes the task.
 The **refcount wait** in `rknpu_iommu_domain_get_and_switch()` is also unchanged, so
 `switch iommu domain time out` can still occur when a job holds a domain reference (6 seen during
 `make test`, non-fatal — all tests passed). Reducing that is separate work.
+
+---
+
+## Change 19 — reclaim-and-retry on a domain-switch timeout (a stall stops being fatal)
+
+**File:** `drivers/rknpu/rknpu_iommu.c` (+ `dbg_healthy_ctrl` in `rknpu_job.c`)
+**Patch:** [`attachments/13-domain-reclaim-and-retry.patch`](attachments/13-domain-reclaim-and-retry.patch)
+**Kernel build:** `#48` (2026-08-27). **Param:** `dom_reclaim` (default **1**).
+
+### The problem
+
+A dispatch-stalled job (committed, PC task counter stuck at `0x0`, no interrupt) holds its IOMMU
+domain reference forever. `rknpu_iommu_domain_get_and_switch()` only proceeds when
+`iommu_domain_refcount` reads 0, so from the first stall onward **every** switch burns its full
+6 s and fails — and because `rknpu_gem_object_create()` switches domains, every later allocation
+fails `-EINVAL` (`MEM_CREATE errno=22` at *zero* IOVA used, so not exhaustion). One stall killed
+the whole run, and the process ended unkillable in D state.
+
+`#patch54` already reaped on timeout, but it **reaped and then returned `-EINVAL` anyway**, so the
+caller that triggered the reap still failed; only some later call could benefit. It also required
+`switch_escalate` *consecutive* timeouts (3 × 6 s = 18 s), with any success resetting the counter.
+Measured: the reproducer still died with `switch_escalate=3`.
+
+### The change
+
+On the **first** switch timeout: reap the stuck jobs, confirm no core still reports a job, and
+**retry the switch** instead of failing the caller. If the reap cleared every in-flight job but the
+refcount is still non-zero, that count is by definition leaked — no job owns it — so force it to 0.
+Once only; a second timeout after a successful reclaim returns the error.
+
+The reap runs only after the full 6 s wait, so anything still in flight has been running ≥ 6 s. A
+real NPU job here is microseconds to milliseconds, so that set is exactly the stuck jobs.
+
+### Measured (deterministic reproducer, `ORK_MM_TIMEOUT=3000 ./orkd_dom_api`)
+
+| | #47 (Change 18 only) | **#48 (this change)** |
+|---|---|---|
+| `rc` | 124 — **hung**, unkillable D state | **1 — clean exit** |
+| `MEM_CREATE errno=22` | 1 | **0** |
+| `switch iommu domain time out` | 4 | **1** (the one that triggers reclaim) |
+| `dbg_reclaim_forced` | — | **0** |
+
+`reclaim_forced=0` is the important one: the reap released the reference on its own, so the
+refcount protocol is sound once the stuck job is actually reaped — the force path is insurance,
+not the mechanism.
+
+**A stall no longer hangs the process or kills a domain.** Three consecutive runs were identical
+(`stalls=2, create22=0, swtmo=1`), so runs no longer poison each other — **same-boot A/B testing is
+valid again**, which it was not before (an earlier `switch_escalate` A/B was uninterpretable
+because each failure left the next run crashing early at rc=139).
+
+### What it does NOT fix
+
+The stall itself, and the individual stalled op still returns an error to userspace — ork-driver
+does not retry it, so `orkd_dom_api` reports FAIL rather than PASS. The failure is now contained to
+one op instead of cascading into a dead device.
+
+### Related negative result — the "post-swap danger zone" is not supported
+
+`ORK_DOM_WASH=<n>` (ork-driver `ef354d4`) runs n sacrificial tiny ops in the new domain right after
+a switch. Interleaved same-boot on the reproducer: n=0 → stalls 2,2,1,2; n=1 → 1,2,2; n=3 →
+2,2,2,2. No effect. The wash ops are themselves commits into the freshly switched domain, land
+inside the ~1 ms window, and **never stall** — while the real op behind them still does. This
+points away from a positional cause and toward the stall tracking the specific op
+(`ork_dyn_colsplit K=1024 N=128`, the same shape every time).

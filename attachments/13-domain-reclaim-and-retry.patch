@@ -1,0 +1,1235 @@
+diff --git a/drivers/rknpu/rknpu_iommu.c b/drivers/rknpu/rknpu_iommu.c
+index 3e05fd5e5..5ccf2f1bd 100644
+--- a/drivers/rknpu/rknpu_iommu.c
++++ b/drivers/rknpu/rknpu_iommu.c
+@@ -10,21 +10,167 @@
+ 
+ #include "rknpu_iommu.h"
+ 
++/* #patch30 diagnostics */
++unsigned long rknpu_dbg_switch_inflight;
++unsigned long rknpu_dbg_switch_idle;
++int rknpu_dbg_switch_verbose;
++module_param_named(dbg_switch_inflight, rknpu_dbg_switch_inflight, ulong, 0444);
++module_param_named(dbg_switch_idle, rknpu_dbg_switch_idle, ulong, 0444);
++module_param_named(dbg_switch_verbose, rknpu_dbg_switch_verbose, int, 0644);
++
+ #define RKNPU_SWITCH_DOMAIN_WAIT_TIME_MS 6000
+ 
++
++/* #patch59: what RATCHETS across runs?
++ *
++ * The mismatch wedge is cumulative — it appears on roughly the 4th run of a boot and clears only on
++ * reboot, so something is persistent kernel state. dbg_domain_underflow stays 0, so it is not the
++ * refcount going negative. The two remaining candidates are a leaked domain REFERENCE (refcount
++ * never returns to 0, so every switch has to wait) and a leaked MAPPING (IOVA space exhausted, so
++ * dma map eventually fails — which is the observed proximate cause,
++ * "rknpu_gem_get_pages: dma map <size> fail").
++ *
++ * Sample all three after each run: whichever monotonically climbs is the leak. refcount_now is a
++ * shadow of the atomic, updated wherever it is touched, so it can be read from sysfs. */
++unsigned long rknpu_dbg_refcnt_now;
++module_param_named(dbg_refcnt_now, rknpu_dbg_refcnt_now, ulong, 0444);
++/* #patch69: outstanding IOVA, and the destroy-path leak that is suspected of holding it.
++ *
++ * REINIT frees domains 1..15 but NOT domain 0 (the IOMMU core's default), so anything leaked there
++ * survives everything short of a reboot — and the wedge presents as dma map failures in domain 0.
++ * The suspected holder is rknpu_gem_object_destroy(), which bails after 3 failed domain switches and
++ * returns WITHOUT freeing, leaking the object and its IOVA. Count the bytes in and out, and the bails,
++ * and see whether they ratchet together across runs. */
++unsigned long rknpu_dbg_iova_alloc_kb, rknpu_dbg_iova_free_kb;
++module_param_named(dbg_iova_alloc_kb, rknpu_dbg_iova_alloc_kb, ulong, 0444);
++module_param_named(dbg_iova_free_kb, rknpu_dbg_iova_free_kb, ulong, 0444);
++unsigned long rknpu_dbg_map_n, rknpu_dbg_unmap_n;
++module_param_named(dbg_map_n, rknpu_dbg_map_n, ulong, 0444);
++module_param_named(dbg_unmap_n, rknpu_dbg_unmap_n, ulong, 0444);
++
++
++/* #patch51: distinguish "this DOMAIN is bad" from "the first commit after a SWITCH is bad".
++ * Per-domain stall rate alone cannot separate them: a domain that is visited briefly has a much
++ * larger FRACTION of its commits sitting immediately after a switch, so it would look bad either
++ * way. Reset on every switch, incremented per commit; logged per commit so the two can be
++ * disentangled by controlling for it. */
++unsigned int rknpu_commits_since_switch;
++/* #patch52: COUNT vs TIME. sinceswitch alone cannot tell "the first N commits are poisoned" from
++ * "there is a settling window of T microseconds", because the first jobs into a new domain arrive in
++ * a burst -- the two describe the same events. Stamp the switch so each commit can also record how
++ * long ago it happened; then the stall boundary can be checked against both axes independently.
++ * They imply different fixes: a count means prime/quiesce, a time means a cooldown. */
++ktime_t rknpu_last_switch_time;
++/* #patch53 */
++/* #patch54: ESCALATION for the domain-switch livelock.
++ *
++ * get_and_switch() only proceeds when iommu_domain_refcount reads 0. A job that never completes
++ * pins that reference, so every switch then times out after RKNPU_SWITCH_DOMAIN_WAIT_TIME_MS (6 s)
++ * and returns -EINVAL -- and userspace simply retries, forever. Nothing breaks the loop:
++ * rknpu_job_timeout_clean() is only invoked when a NEW submit arrives, which is exactly what cannot
++ * happen while allocation is failing.
++ *
++ * Measured cost of having no bound: a run wedged the board hard enough to need a power cycle, with
++ * "switch iommu domain time out" repeating every 6 s and one job abort at 184 s. None of the kernel's
++ * own detectors can see it -- panic_on_oops needs a fault, softlockup needs a spinning CPU, and
++ * hung_task needs CONTINUOUS uninterruptible sleep whereas this loop wakes every 6-20 s. It is a
++ * livelock, invisible by construction.
++ *
++ * So bound it here: after N consecutive timeouts, reap the stuck jobs, which releases the references
++ * they hold. Reaping (not forcing the refcount to 0) is deliberate -- if a job really is still live,
++ * zeroing the count would let a switch happen underneath it and corrupt its translations. */
++static unsigned int rknpu_switch_escalate = 3;
++module_param_named(switch_escalate, rknpu_switch_escalate, uint, 0644);
++MODULE_PARM_DESC(switch_escalate, "consecutive domain-switch timeouts before reaping stuck jobs (0=off)");
++static unsigned int rknpu_switch_consec;
++unsigned long rknpu_switch_escalations;
++module_param_named(switch_escalations, rknpu_switch_escalations, ulong, 0444);
++void rknpu_reap_all_cores(struct rknpu_device *rknpu_dev);
++
++unsigned int rknpu_dom_cooldown_us;
++module_param_named(dom_cooldown_us, rknpu_dom_cooldown_us, uint, 0644);
++MODULE_PARM_DESC(dom_cooldown_us, "settle this many us after an iommu domain switch (0=off)");
++unsigned long rknpu_dom_cooldowns;
++module_param_named(dom_cooldowns, rknpu_dom_cooldowns, ulong, 0444);
++
++/* #patch33: never dereference a NULL iommu domain.
++ *
++ * rknpu_iommu_switch_domain() does detach(src) then attach(dst); if the attach fails it tries to
++ * re-attach src, and if THAT fails too the device is left attached to NO domain. The switch does
++ * fail in practice: a stalled job cannot be drained, so the switch times out
++ * ("switch iommu domain time out") and the abort path runs. The next GEM allocation then called
++ * iommu_get_domain_for_dev() and dereferenced the NULL result one line later:
++ *
++ *   Unable to handle kernel NULL pointer dereference at virtual address 0000000000000040
++ *   pc : rknpu_iommu_dma_map_sg+0x48   Comm: i4_widek_stall_
++ *     rknpu_gem_object_create / rknpu_gem_create_ioctl
++ *
++ * which kills the board (this is a strong candidate for the long-standing "NPU wedge needs a
++ * power cycle"). Turn an unrecoverable panic into an ordinary error return. */
++/* #patchB2: provided by drivers/iommu/rockchip-iommu.c (#patchB1). Reprograms the MMU page-table
++ * base in place -- stall / write DTE_ADDR / ZAP_CACHE / unstall -- with no force-reset and WITHOUT
++ * involving the IOMMU core, so no detach/attach pair and no need to overwrite the group's default
++ * domain. Consequence: iommu_get_domain_for_dev() no longer tracks our switches. */
++extern int rk_iommu_switch_domain(struct device *dev, struct iommu_domain *domain);
++
++/* #patchB2: THE LIVE DOMAIN, from the driver's own bookkeeping.
++ *
++ * This replaces every iommu_get_domain_for_dev() call in this driver. Since the light switch keeps
++ * the IOMMU core out of the loop, the core keeps reporting the group's default domain (domain 0)
++ * forever -- which was only ever "right" before because the vendor code overwrote
++ * iommu_group->default_domain on each switch. That overwrite is gone; the driver owns the answer. */
++static struct iommu_domain *rknpu_live_domain(struct device *dev)
++{
++	struct rknpu_device *rknpu_dev = dev_get_drvdata(dev);
++	int id;
++
++	if (!rknpu_dev)
++		return NULL;
++	id = rknpu_dev->iommu_domain_id;
++	if (id < 0 || id >= RKNPU_MAX_IOMMU_DOMAIN_NUM)
++		return NULL;
++	return rknpu_dev->iommu_domains[id];
++}
++
++static struct rknpu_iommu_dma_cookie *rknpu_iommu_cookie(struct device *dev,
++							 const char *who)
++{
++	struct iommu_domain *domain = rknpu_live_domain(dev);
++
++	if (!domain) {
++		dev_err_ratelimited(dev, "%s: NPU attached to NO iommu domain (a domain switch left it detached)\n",
++				    who);
++		return NULL;
++	}
++	if (!domain->iova_cookie) {
++		dev_err_ratelimited(dev, "%s: iommu domain has no iova cookie\n", who);
++		return NULL;
++	}
++	return (struct rknpu_iommu_dma_cookie *)domain->iova_cookie;
++}
++
++
+ dma_addr_t rknpu_iommu_dma_alloc_iova(struct iommu_domain *domain, size_t size,
+ 				      u64 dma_limit, struct device *dev,
+ 				      bool size_aligned)
+ {
+-	struct rknpu_iommu_dma_cookie *cookie = (void *)domain->iova_cookie;
+-	struct iova_domain *iovad = &cookie->iovad;
++	struct rknpu_iommu_dma_cookie *cookie;
++	struct iova_domain *iovad;
+ 	unsigned long shift, iova_len, iova = 0;
+ 	unsigned long limit_pfn;
+ 	struct iova *new_iova = NULL;
+ 	bool alloc_fast = size_aligned;
+ 
++	if (!domain || !domain->iova_cookie) {   /* #patch34 */
++		dev_err_ratelimited(dev, "%s: no iommu domain/cookie\n", __func__);
++		return 0;
++	}
++	cookie = (struct rknpu_iommu_dma_cookie *)domain->iova_cookie;
++	iovad = &cookie->iovad;
++
+ 	shift = iova_shift(iovad);
+ 	iova_len = size >> shift;
++	rknpu_dbg_iova_alloc_kb += (unsigned long)(size >> 10);   /* #patch69 */
+ 
+ #if KERNEL_VERSION(6, 1, 0) > LINUX_VERSION_CODE
+ 	/*
+@@ -69,6 +215,7 @@ dma_addr_t rknpu_iommu_dma_alloc_iova(struct iommu_domain *domain, size_t size,
+ void rknpu_iommu_dma_free_iova(struct rknpu_iommu_dma_cookie *cookie,
+ 			       dma_addr_t iova, size_t size, bool size_aligned)
+ {
++	rknpu_dbg_iova_free_kb += (unsigned long)(size >> 10);   /* #patch69 */
+ 	struct iova_domain *iovad = &cookie->iovad;
+ 	bool alloc_fast = size_aligned;
+ 
+@@ -208,9 +355,10 @@ int rknpu_iommu_dma_map_sg(struct device *dev, struct scatterlist *sg,
+ 			   int nents, enum dma_data_direction dir,
+ 			   bool iova_aligned)
+ {
+-	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+-	struct rknpu_iommu_dma_cookie *cookie = (void *)domain->iova_cookie;
+-	struct iova_domain *iovad = &cookie->iovad;
++	struct iommu_domain *domain = rknpu_live_domain(dev);
++	struct rknpu_iommu_dma_cookie *cookie =
++		rknpu_iommu_cookie(dev, __func__);   /* #patch33 */
++	struct iova_domain *iovad;
+ 	struct scatterlist *s = NULL, *prev = NULL;
+ 	int prot = rknpu_dma_info_to_prot(dir, dev_is_dma_coherent(dev));
+ 	dma_addr_t iova;
+@@ -219,6 +367,11 @@ int rknpu_iommu_dma_map_sg(struct device *dev, struct scatterlist *sg,
+ 	ssize_t ret = -EINVAL;
+ 	int i = 0;
+ 
++	if (!cookie)
++		return 0;   /* #patch33: 0 == mapping failed, per this function's convention */
++	rknpu_dbg_map_n++;   /* #patch59 */
++	iovad = &cookie->iovad;
++
+ 	if (iova_aligned)
+ 		return dma_map_sg(dev, sg, nents, dir);
+ 
+@@ -298,9 +451,10 @@ void rknpu_iommu_dma_unmap_sg(struct device *dev, struct scatterlist *sg,
+ 			      int nents, enum dma_data_direction dir,
+ 			      bool iova_aligned)
+ {
+-	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+-	struct rknpu_iommu_dma_cookie *cookie = (void *)domain->iova_cookie;
+-	struct iova_domain *iovad = &cookie->iovad;
++	struct iommu_domain *domain = rknpu_live_domain(dev);
++	struct rknpu_iommu_dma_cookie *cookie =
++		rknpu_iommu_cookie(dev, __func__);   /* #patch34 */
++	struct iova_domain *iovad;
+ 	size_t iova_off = 0;
+ 	dma_addr_t end = 0, start = 0;
+ 	struct scatterlist *tmp = NULL;
+@@ -308,6 +462,11 @@ void rknpu_iommu_dma_unmap_sg(struct device *dev, struct scatterlist *sg,
+ 	size_t size = 0;
+ 	int i = 0;
+ 
++	if (!cookie)
++		return;   /* #patch34: nothing mapped through a domain that is gone */
++	rknpu_dbg_unmap_n++;   /* #patch59 */
++	iovad = &cookie->iovad;
++
+ 	if (iova_aligned)
+ 		return dma_unmap_sg(dev, sg, nents, dir);
+ 
+@@ -443,28 +602,73 @@ int rknpu_iommu_switch_domain(struct rknpu_device *rknpu_dev, int domain_id)
+ 		return 0;
+ 	}
+ 
+-	src_domain = iommu_get_domain_for_dev(rknpu_dev->dev);
+-	if (src_domain != rknpu_dev->iommu_domains[src_domain_id]) {
+-		LOG_DEV_ERROR(
+-			rknpu_dev->dev,
+-			"mismatch domain get from iommu_get_domain_for_dev\n");
+-		return -EINVAL;
++	/* #patch30 (diagnostic): a domain switch calls iommu_attach_device(), and for
++	 * rockchip-iommu that runs rk_iommu_enable() -> enable_stall + FORCE_RESET of every
++	 * MMU bank + ZAP_CACHE + paging off/on. If an NPU job is still in flight, its
++	 * descriptor/regcmd fetches are cut mid-dispatch: the job is committed but the PC
++	 * completed-task counter never advances, and nothing faults. Count switches that
++	 * race in-flight work so it can be correlated with the observed dispatch stalls. */
++	{
++		int _i, _busy = 0;
++		unsigned long _f;
++		spin_lock_irqsave(&rknpu_dev->irq_lock, _f);
++		for (_i = 0; _i < rknpu_dev->config->num_irqs; _i++)
++			if (rknpu_dev->subcore_datas[_i].job)
++				_busy++;
++		spin_unlock_irqrestore(&rknpu_dev->irq_lock, _f);
++		if (_busy) {
++			rknpu_dbg_switch_inflight++;
++			if (rknpu_dbg_switch_verbose)
++				LOG_WARN("switch domain %d->%d with %d job(s) IN FLIGHT (n=%lu)\n",
++					 src_domain_id, domain_id, _busy,
++					 rknpu_dbg_switch_inflight);
++		} else {
++			rknpu_dbg_switch_idle++;
++		}
+ 	}
+ 
++	/* #patchB2: the "mismatch domain" check is gone with the core detach/attach it guarded.
++	 * iommu_get_domain_for_dev() reports the group's default domain, which no longer tracks our
++	 * switches -- so the check could only ever fire spuriously. The driver's own
++	 * iommu_domains[src_domain_id] IS the source of truth now. */
++	src_domain = rknpu_dev->iommu_domains[src_domain_id];
++
+ 	dst_domain = rknpu_dev->iommu_domains[domain_id];
+ 	if (dst_domain != NULL) {
+-		iommu_detach_device(src_domain, rknpu_dev->dev);
+-		ret = iommu_attach_device(dst_domain, rknpu_dev->dev);
++		ret = rk_iommu_switch_domain(rknpu_dev->dev, dst_domain);   /* #patchB2 */
+ 		if (ret) {
+ 			LOG_DEV_ERROR(
+ 				rknpu_dev->dev,
+ 				"failed to attach dst iommu domain, id: %d, ret: %d\n",
+ 				domain_id, ret);
+-			if (iommu_attach_device(src_domain, rknpu_dev->dev)) {
++			/* #patchB3: recover with the light switch too.
++			 *
++			 * Note the failure mode is much weaker than it used to be: the old code had
++			 * ALREADY executed iommu_detach_device(src) before the failing attach, so a
++			 * failure left the device attached to NO domain and panicked the box on the
++			 * next map (#patch34). rk_iommu_switch_domain() is atomic from the caller's
++			 * point of view -- it either reprogrammed DTE_ADDR or it did not -- so on
++			 * failure the previous page table is still live and this is belt-and-braces. */
++			if (rk_iommu_switch_domain(rknpu_dev->dev, src_domain)) {
++				int _d;
++
+ 				LOG_DEV_ERROR(
+ 					rknpu_dev->dev,
+-					"failed to reattach src iommu domain, id: %d\n",
++					"failed to restore src iommu domain, id: %d\n",
+ 					src_domain_id);
++				for (_d = 0; _d < RKNPU_MAX_IOMMU_DOMAIN_NUM; _d++) {
++					if (!rknpu_dev->iommu_domains[_d])
++						continue;
++					if (!rk_iommu_switch_domain(
++						    rknpu_dev->dev,
++						    rknpu_dev->iommu_domains[_d])) {
++						rknpu_dev->iommu_domain_id = _d;
++						LOG_DEV_ERROR(rknpu_dev->dev,
++							      "recovered onto iommu domain %d\n",
++							      _d);
++						break;
++					}
++				}
+ 			}
+ 			return ret;
+ 		}
+@@ -481,36 +685,129 @@ int rknpu_iommu_switch_domain(struct rknpu_device *rknpu_dev, int domain_id)
+ 		// init domain iova_cookie
+ 		iommu_get_dma_cookie(dst_domain);
+ 
+-		iommu_detach_device(src_domain, rknpu_dev->dev);
+-		ret = iommu_attach_device(dst_domain, rknpu_dev->dev);
++		/* #patchB2: initialise OUR OWN IOVA allocator for this domain.
++		 *
++		 * The vendor code got an iovad by faking a DMA-API domain: it set
++		 * __IOMMU_DOMAIN_DMA_API on the type and called iommu_setup_dma_ops(), whose only
++		 * useful effect here was iommu_dma_init_domain() initialising the cookie's iovad.
++		 * That route needs iommu_get_domain_for_dev() to report this domain, i.e. it needs
++		 * the default_domain overwrite. Do the two init calls directly instead -- same
++		 * iovad, no lie, and this domain stays a plain UNMANAGED domain that iommu_map_sg()
++		 * and iommu_unmap() are happy to serve.
++		 *
++		 * Granule/start_pfn mirror iommu_dma_init_domain(): 4 KiB pages, base_pfn 1 so that
++		 * IOVA 0 is never handed out. */
++		{
++			struct rknpu_iommu_dma_cookie *ck =
++				(struct rknpu_iommu_dma_cookie *)dst_domain->iova_cookie;
++
++			if (!ck) {
++				LOG_DEV_ERROR(rknpu_dev->dev,
++					      "no iova cookie for domain %d\n", domain_id);
++				iommu_domain_free(dst_domain);
++				return -ENOMEM;
++			}
++			init_iova_domain(&ck->iovad, SZ_4K, 1);
++			if (iova_domain_init_rcaches(&ck->iovad)) {
++				LOG_DEV_ERROR(rknpu_dev->dev,
++					      "failed to init iova rcaches, domain %d\n",
++					      domain_id);
++				iommu_domain_free(dst_domain);
++				return -ENOMEM;
++			}
++		}
++
++		ret = rk_iommu_switch_domain(rknpu_dev->dev, dst_domain);   /* #patchB2 */
+ 		if (ret) {
+ 			LOG_DEV_ERROR(
+ 				rknpu_dev->dev,
+-				"failed to attach iommu domain, id: %d, ret: %d\n",
++				"failed to switch to iommu domain, id: %d, ret: %d\n",
+ 				domain_id, ret);
+ 			iommu_domain_free(dst_domain);
+ 			return ret;
+ 		}
+-
+-		// set domain type to dma domain
+-		dst_domain->type |= __IOMMU_DOMAIN_DMA_API;
+-		// iommu dma init domain
+-		iommu_setup_dma_ops(rknpu_dev->dev, 0, dma_limit);
++		(void)dma_limit;
+ 
+ 		rknpu_dev->iommu_domain_id = domain_id;
+ 		rknpu_dev->iommu_domains[domain_id] = dst_domain;
+ 		rknpu_dev->iommu_domain_num++;
+ 	}
+ 
+-	// reset default iommu domain
+-	rknpu_dev->iommu_group->default_domain = dst_domain;
++	/* #patchB2: the default_domain overwrite is DELETED.
++	 *
++	 * It existed because dma-iommu resolves every DMA-API mapping through
++	 * iommu_get_dma_domain() == dev->iommu_group->default_domain, so the only way to make
++	 * dma_map_sg() land in domain N was to tell the core that N was the default. That lie is
++	 * the origin of the "mismatch domain" errors and of attaching a domain the driver may
++	 * later free. Nothing here uses the DMA API for NPU buffers any more: allocations are
++	 * NON_CONTIGUOUS + IOMMU_LIMIT_IOVA_ALIGNMENT, which take the explicit
++	 * iommu_map_sg()/iommu_unmap() path against the domain the driver names. */
++
++	/* #patch53: COOLDOWN after a domain switch.
++	 *
++	 * Measured, replicated across two unrelated code paths (blocking colsplit on a 1.5B model,
++	 * and the async int4 doorbell probe): EVERY observed stall was a commit landing within
++	 * ~1 ms of an IOMMU domain switch, and there were ZERO stalls beyond that window across
++	 * ~10,000 commits. Being early by COUNT is not the predictor -- 9004 commits at position
++	 * 0-2 produced 5 stalls, all of them in the sub-1 ms subset while 8993 early-but->=1ms
++	 * commits were clean. Time is the operative variable.
++	 *
++	 * Sleeping here is legal and correct: rknpu_iommu_switch_domain() is only ever reached from
++	 * process context (gem create/destroy/sync ioctls and the submit path), never from the
++	 * completion IRQ. That is why this can usleep_range() where the earlier per-commit spacing
++	 * experiment was forced into udelay() -- and it is charged once per SWITCH, not once per
++	 * commit, so the cost is ~1 ms x the switch count (~56 in a 1.5B run) rather than per job.
++	 *
++	 * NOT a claim about mechanism: the window is necessary but not sufficient (inside it the
++	 * rate ranges 0.2%-90.9% by workload), so something else modulates it. This removes the
++	 * necessary condition, which is enough to eliminate every stall observed so far.
++	 *
++	 * 0 = off (default, opt-in until measured). */
++	if (rknpu_dom_cooldown_us) {
++		usleep_range(rknpu_dom_cooldown_us, rknpu_dom_cooldown_us + 100);
++		rknpu_dom_cooldowns++;
++	}
+ 
++	rknpu_commits_since_switch = 0;   /* #patch51 */
++	rknpu_last_switch_time = ktime_get();   /* #patch52 -- stamp AFTER the cooldown */
+ 	LOG_INFO("switch iommu domain from %d to %d\n", src_domain_id,
+ 		 domain_id);
+ 
+ 	return ret;
+ }
+ 
++/* #patchB5: RECLAIM-AND-RETRY on a domain-switch timeout (default ON).
++ *
++ * A stalled job (dispatch stall: committed, PC task counter stuck at 0, no interrupt) holds its
++ * iommu domain reference forever. rknpu_iommu_domain_get_and_switch() only proceeds when the
++ * refcount reads 0, so from the first stall onward EVERY switch burns its full 6 s and fails --
++ * and because rknpu_gem_object_create() switches domains, every later allocation fails -EINVAL
++ * ("MEM_CREATE errno=22" at zero IOVA used). One stall therefore kills the whole run, and for a
++ * >4 GiB model spread over several domains that is fatal rather than merely slow.
++ *
++ * patch54 already reaped on timeout, but it reaped and then RETURNED -EINVAL anyway, so the
++ * caller that triggered the reap still failed; only some later call could benefit. It also
++ * required `switch_escalate` CONSECUTIVE timeouts (3 x 6 s = 18 s), and any success in between
++ * reset the counter. Measured: the reproducer still died with escalate=3.
++ *
++ * So: reap on the FIRST timeout, then RETRY the switch. If the reap cleared every in-flight job
++ * but the refcount is still non-zero, that count is by definition leaked -- no job owns it -- so
++ * force it to 0 rather than stay wedged forever.
++ *
++ * Note the reap only runs after the full 6 s wait has already elapsed, so anything still in
++ * flight has been running for >= 6 s. A real NPU job here is microseconds to milliseconds, so
++ * that set is exactly the stuck jobs. A submit landing in the last instant before the reap could
++ * be caught with them; that is a far better outcome than a permanently dead domain. */
++unsigned int rknpu_dom_reclaim = 1;
++module_param_named(dom_reclaim, rknpu_dom_reclaim, uint, 0644);
++MODULE_PARM_DESC(dom_reclaim, "on a domain-switch timeout, reap stuck jobs and retry (0=off)");
++unsigned long rknpu_dbg_reclaim_tries, rknpu_dbg_reclaim_ok, rknpu_dbg_reclaim_forced,
++	rknpu_dbg_reclaim_fail;
++module_param_named(dbg_reclaim_tries, rknpu_dbg_reclaim_tries, ulong, 0444);
++module_param_named(dbg_reclaim_ok, rknpu_dbg_reclaim_ok, ulong, 0444);
++module_param_named(dbg_reclaim_forced, rknpu_dbg_reclaim_forced, ulong, 0444);
++module_param_named(dbg_reclaim_fail, rknpu_dbg_reclaim_fail, ulong, 0444);
++
+ int rknpu_iommu_domain_get_and_switch(struct rknpu_device *rknpu_dev,
+ 				      int domain_id)
+ {
+@@ -518,12 +815,15 @@ int rknpu_iommu_domain_get_and_switch(struct rknpu_device *rknpu_dev,
+ 		msecs_to_jiffies(RKNPU_SWITCH_DOMAIN_WAIT_TIME_MS);
+ 	unsigned long start = jiffies;
+ 	int ret = -EINVAL;
++	int reclaimed = 0;   /* #patchB5 */
+ 
+ 	while (true) {
+ 		mutex_lock(&rknpu_dev->domain_lock);
+ 
+ 		if (domain_id == rknpu_dev->iommu_domain_id) {
++			rknpu_switch_consec = 0;   /* #patch54 */
+ 			atomic_inc(&rknpu_dev->iommu_domain_refcount);
++			rknpu_dbg_refcnt_now = atomic_read(&rknpu_dev->iommu_domain_refcount);   /* #patch59 */
+ 			mutex_unlock(&rknpu_dev->domain_lock);
+ 			break;
+ 		}
+@@ -538,7 +838,9 @@ int rknpu_iommu_domain_get_and_switch(struct rknpu_device *rknpu_dev,
+ 				mutex_unlock(&rknpu_dev->domain_lock);
+ 				return ret;
+ 			}
++			rknpu_switch_consec = 0;   /* #patch54 */
+ 			atomic_inc(&rknpu_dev->iommu_domain_refcount);
++			rknpu_dbg_refcnt_now = atomic_read(&rknpu_dev->iommu_domain_refcount);   /* #patch59 */
+ 			mutex_unlock(&rknpu_dev->domain_lock);
+ 			break;
+ 		}
+@@ -551,6 +853,59 @@ int rknpu_iommu_domain_get_and_switch(struct rknpu_device *rknpu_dev,
+ 				rknpu_dev->dev,
+ 				"switch iommu domain time out, failed to switch iommu domain, id: %d\n",
+ 				domain_id);
++			/* #patchB5: reap the stuck job(s), then RETRY -- do not fail the caller
++			 * that is trying to make progress. Once only: if the switch still times
++			 * out after a successful reclaim, something is wrong beyond a stuck job. */
++			if (rknpu_dom_reclaim && !reclaimed) {
++				unsigned long f;
++				int k, busy = 0;
++
++				reclaimed = 1;
++				rknpu_dbg_reclaim_tries++;
++				rknpu_reap_all_cores(rknpu_dev);
++
++				spin_lock_irqsave(&rknpu_dev->irq_lock, f);
++				for (k = 0; k < rknpu_dev->config->num_irqs; k++)
++					if (rknpu_dev->subcore_datas[k].job)
++						busy++;
++				spin_unlock_irqrestore(&rknpu_dev->irq_lock, f);
++
++				if (!busy) {
++					int rc = atomic_read(&rknpu_dev->iommu_domain_refcount);
++
++					if (rc != 0) {
++						/* nothing is in flight, so this count is leaked */
++						LOG_DEV_ERROR(rknpu_dev->dev,
++							      "reclaim: no jobs in flight but refcount=%d -- forcing to 0\n",
++							      rc);
++						atomic_set(&rknpu_dev->iommu_domain_refcount, 0);
++						rknpu_dbg_refcnt_now = 0;
++						rknpu_dbg_reclaim_forced++;
++					}
++					LOG_DEV_ERROR(rknpu_dev->dev,
++						      "reclaim: domain reference released, retrying switch to id %d\n",
++						      domain_id);
++					rknpu_dbg_reclaim_ok++;
++					start = jiffies;
++					continue;
++				}
++
++				rknpu_dbg_reclaim_fail++;
++				LOG_DEV_ERROR(rknpu_dev->dev,
++					      "reclaim: %d job(s) survived the reap -- cannot release the domain\n",
++					      busy);
++			}
++
++			/* #patch54: break the livelock rather than returning into an infinite retry */
++			if (rknpu_switch_escalate &&
++			    ++rknpu_switch_consec >= rknpu_switch_escalate) {
++				rknpu_switch_consec = 0;
++				rknpu_switch_escalations++;
++				LOG_DEV_ERROR(rknpu_dev->dev,
++					      "ESCALATING after %u consecutive switch timeouts: reaping stuck jobs to release the domain reference\n",
++					      rknpu_switch_escalate);
++				rknpu_reap_all_cores(rknpu_dev);
++			}
+ 			return -EINVAL;
+ 		}
+ 	}
+@@ -558,9 +913,139 @@ int rknpu_iommu_domain_get_and_switch(struct rknpu_device *rknpu_dev,
+ 	return 0;
+ }
+ 
++/* #patch45 diagnostics: the live refcount, and how often a put tried to take it negative. */
++unsigned long rknpu_dbg_premature_zero;
++module_param_named(dbg_premature_zero, rknpu_dbg_premature_zero, ulong, 0444);
++unsigned long rknpu_dbg_domain_underflow;
++module_param_named(dbg_domain_underflow, rknpu_dbg_domain_underflow, ulong, 0444);
++
+ int rknpu_iommu_domain_put(struct rknpu_device *rknpu_dev)
+ {
+-	atomic_dec(&rknpu_dev->iommu_domain_refcount);
++	/* #patch45: NEVER let the refcount go negative.
++	 *
++	 * rknpu_iommu_domain_get_and_switch() proceeds only when this reads exactly 0
++	 * (`if (atomic_read(&iommu_domain_refcount) == 0)`). A bare atomic_dec() therefore turns a
++	 * single unbalanced put into a PERMANENT wedge: the count never reads 0 again, every domain
++	 * switch burns its 6 s RKNPU_SWITCH_DOMAIN_WAIT_TIME_MS and fails, and because
++	 * rknpu_gem_object_create() switches domains, EVERY allocation then fails with -EINVAL
++	 * ("rknpu_gem_object_create error") until reboot.
++	 *
++	 * Unbalanced puts are a live risk here, not a hypothetical: our own kernel change 02 ADDED a
++	 * put to rknpu_job_timeout_clean() to reclaim a leaked reference, which double-puts on any
++	 * path that already released it. That is precisely the wedge seen repeatedly on this board
++	 * (59 'mismatch domain'/'switch iommu domain time out' lines in a single 300 s run), and it
++	 * invalidated several measurements before it was understood.
++	 *
++	 * Clamping is strictly better than wedging: an over-put becomes a counted anomaly instead of
++	 * a dead NPU. The clamp is racy against a concurrent get, but the alternative it replaces is
++	 * an unrecoverable device, so the trade is not close. dbg_domain_underflow != 0 means a real
++	 * refcount bug remains to be found -- the clamp treats the symptom, not the cause. */
++	/* #patch60: NAME the over-putting caller.
++	 *
++	 * Six runs showed dbg_domain_underflow reaching 5 — excess puts — but the counter alone
++	 * cannot say WHICH of the ~10 call sites is unbalanced, and change 02 (our added put in
++	 * rknpu_job_timeout_clean) is only a suspect, not a finding. %pS resolves the return address
++	 * to a symbol, so the offending site names itself.
++	 *
++	 * Two conditions are reported, and the SECOND is the one that actually causes damage:
++	 *   - underflow: the count went below zero. Loud, but already too late.
++	 *   - premature zero: the count hit exactly 0 while jobs are still IN FLIGHT. No underflow,
++	 *     no warning, but rknpu_iommu_domain_get_and_switch() tests only `refcount == 0`, so it
++	 *     will now switch domains out from under live work — which is the mismatch-domain
++	 *     signature. These are invisible to the underflow counter and must be more numerous. */
++	{
++		void *caller = __builtin_return_address(0);
++		int after;
++
++		rknpu_dbg_refcnt_now = atomic_read(&rknpu_dev->iommu_domain_refcount) - 1;
++		after = atomic_dec_return(&rknpu_dev->iommu_domain_refcount);
++		if (after < 0) {
++			atomic_set(&rknpu_dev->iommu_domain_refcount, 0);
++			rknpu_dbg_refcnt_now = 0;
++			rknpu_dbg_domain_underflow++;
++			LOG_DEV_ERROR(rknpu_dev->dev,
++				      "domain_put UNDERFLOW (clamped) from %pS\n", caller);
++		} else if (after == 0) {
++			unsigned long f;
++			int k, busy = 0;
++
++			spin_lock_irqsave(&rknpu_dev->irq_lock, f);
++			for (k = 0; k < rknpu_dev->config->num_irqs; k++)
++				if (rknpu_dev->subcore_datas[k].job)
++					busy++;
++			spin_unlock_irqrestore(&rknpu_dev->irq_lock, f);
++			if (busy) {
++				rknpu_dbg_premature_zero++;
++				LOG_DEV_ERROR(rknpu_dev->dev,
++					      "domain refcount hit 0 with %d job(s) IN FLIGHT — put from %pS\n",
++					      busy, caller);
++			}
++		}
++	}
++
++	return 0;
++}
++
++/* #patch61: explicit state reset — the software equivalent of the reboot.
++ *
++ * Refuses while any core has a job, because freeing a domain out from under live work would strand
++ * its translations. Beyond freeing the domains it also zeroes the refcount and the diagnostic
++ * counters, so a fresh run starts from a known state rather than inheriting a skewed one. Note the
++ * caller must treat every existing buffer AND every regcmd it has built as invalid afterwards: the
++ * IOVAs change, and userspace bakes IOVAs into its programs. */
++int rknpu_iommu_reinit(struct rknpu_device *rknpu_dev)
++{
++	unsigned long flags;
++	int i, busy = 0;
++
++	spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
++	for (i = 0; i < rknpu_dev->config->num_irqs; i++)
++		if (rknpu_dev->subcore_datas[i].job)
++			busy++;
++	spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
++	/* #patch62: ABORT in-flight work rather than refusing.
++	 *
++	 * The first cut returned -EBUSY whenever any core had a job. That made the call useless for
++	 * its entire purpose: a device in the bad state almost always HAS a stuck job — that is what
++	 * being stuck means — so REINIT refused with -EBUSY at exactly the moment it was needed
++	 * (measured: idle device -> ok; wedged device -> -EBUSY). The guard was protecting the caller
++	 * from the case the caller was trying to fix.
++	 *
++	 * So reap first, then re-check. rknpu_reap_all_cores() runs the driver's own timeout_clean
++	 * path, which aborts the jobs and releases the references they hold. If a core STILL reports a
++	 * job after that, something is wedged beyond what this call can safely unpick, and -EBUSY is
++	 * then a truthful answer rather than an unhelpful one. */
++	if (busy) {
++		LOG_INFO("RKNPU: REINIT — %d job(s) in flight, reaping before teardown\n", busy);
++		rknpu_reap_all_cores(rknpu_dev);
++
++		busy = 0;
++		spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
++		for (i = 0; i < rknpu_dev->config->num_irqs; i++)
++			if (rknpu_dev->subcore_datas[i].job)
++				busy++;
++		spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
++
++		if (busy) {
++			LOG_DEV_ERROR(rknpu_dev->dev,
++				      "REINIT: %d job(s) survived the reap — refusing\n",
++				      busy);
++			return -EBUSY;
++		}
++	}
++
++	LOG_INFO("RKNPU: REINIT — freeing all iommu domains and resetting state (was: refcnt=%d underflow=%lu premature_zero=%lu)\n",
++		 atomic_read(&rknpu_dev->iommu_domain_refcount),
++		 rknpu_dbg_domain_underflow, rknpu_dbg_premature_zero);
++
++	rknpu_iommu_free_domains(rknpu_dev);
++	atomic_set(&rknpu_dev->iommu_domain_refcount, 0);
++	rknpu_dbg_refcnt_now = 0;
++	rknpu_dbg_domain_underflow = 0;
++	rknpu_dbg_premature_zero = 0;
++	rknpu_dbg_map_n = 0;
++	rknpu_dbg_unmap_n = 0;
++	rknpu_switch_consec = 0;
+ 
+ 	return 0;
+ }
+@@ -580,7 +1065,16 @@ void rknpu_iommu_free_domains(struct rknpu_device *rknpu_dev)
+ 		if (domain == NULL)
+ 			continue;
+ 
+-		iommu_detach_device(domain, rknpu_dev->dev);
++		/* #patchB3: no iommu_detach_device() -- the core never attached these domains.
++		 * The switch to domain 0 above already moved the hardware off this page table, so
++		 * freeing it here is safe. Release the IOVA allocator we initialised in the switch
++		 * (init_iova_domain + iova_domain_init_rcaches) before the domain goes. */
++		if (domain->iova_cookie) {
++			struct rknpu_iommu_dma_cookie *ck =
++				(struct rknpu_iommu_dma_cookie *)domain->iova_cookie;
++
++			put_iova_domain(&ck->iovad);
++		}
+ 		iommu_domain_free(domain);
+ 
+ 		rknpu_dev->iommu_domains[i] = NULL;
+diff --git a/drivers/rknpu/rknpu_job.c b/drivers/rknpu/rknpu_job.c
+index 57d67d81f..3306e8afe 100644
+--- a/drivers/rknpu/rknpu_job.c
++++ b/drivers/rknpu/rknpu_job.c
+@@ -1,3 +1,4 @@
++/* #patch40: the wd_kick auto-recovery was deleted -- see the note in rknpu_drv.c. */
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+  * Copyright (C) Rockchip Electronics Co., Ltd.
+@@ -15,9 +16,82 @@
+ #include "rknpu_gem.h"
+ #include "rknpu_fence.h"
+ #include "rknpu_mem.h"
++#include <linux/iommu.h>
+ #include "rknpu_iommu.h"
+ #include "rknpu_job.h"
+ 
++/* #patch66: UNMASK the bits the hardware sets when a job fails to dispatch.
++ *
++ * Comparing the PC block for a healthy job against a stalled one, the one register that differs is
++ * INT_RAW_STATUS (0x2c): 0x00000008 healthy, 0xc0000000 stalled — bits 30 and 31 latched. INT_MASK is
++ * 0x300 and does not cover them, so the NPU detects the condition, records it, and delivers no
++ * interrupt. Everything else in the block is identical and correct at the stall (PC_DATA_ADDR holds
++ * the regcmd IOVA, the 0x6 trigger has been consumed, INT_STATUS is 0).
++ *
++ * Setting this ORs extra bits into INT_MASK so the condition can actually be delivered. Two hazards
++ * handled here:
++ *   - RKNPU_INT_CLEAR is 0x1ffff, i.e. bits 0..16 only, so the new bits would NOT be clearable and a
++ *     level-triggered source would storm forever. The same extra bits are therefore OR'd into every
++ *     INT_CLEAR write as well.
++ *   - if it storms anyway, the guard below disarms itself rather than hanging the board.
++ *
++ * 0 = off (default). Try 0xc0000000. */
++unsigned int rknpu_int_mask_extra;
++module_param_named(int_mask_extra, rknpu_int_mask_extra, uint, 0644);
++MODULE_PARM_DESC(int_mask_extra, "OR these bits into INT_MASK/INT_CLEAR (0=off; try 0xc0000000)");
++unsigned long rknpu_int_extra_fired;
++module_param_named(int_extra_fired, rknpu_int_extra_fired, ulong, 0444);
++
++/* #patch47 */
++ktime_t rknpu_prof_last_commit[3];
++/* #patch48 */
++extern unsigned long rknpu_prof_ok_n, rknpu_prof_ok_gap, rknpu_prof_ok_queue;
++/* #patch49 */
++extern unsigned long rknpu_gap_enforced_n, rknpu_gap_enforced_us;
++unsigned int rknpu_min_commit_gap_get(void);
++unsigned int rknpu_prof_mask_get(void);   /* #patch50 */
++extern unsigned int rknpu_commits_since_switch;   /* #patch51 */
++extern ktime_t rknpu_last_switch_time;   /* #patch52 */
++
++
++
++/* #patch (experiment): does the QUEUE stall behind a lost completion interrupt?
++ * rknpu_job_next() only runs from the completion path, so a lost IRQ leaves subcore_data->job
++ * set and the next submit sits on todo_list, never committed -> PC never starts -> the
++ * "accepted but never dispatched" doorbell miss. A deficit of completions vs commits proves it.
++ *   commit  = rknpu_job_subcore_commit() calls  (jobs actually handed to the PC)
++ *   irq     = rknpu_irq_handler() entries       (interrupts that reached the handler)
++ *   nojob   = handler found no job              (spurious / already-reaped)
++ *   unpow   = handler declined, block unpowered (Change 6 guard)
++ *   done    = rknpu_job_done() final completion (interrupt_count reached 0)
++ * Healthy steady state: commit == done, and irq >= commit. */
++static unsigned int rknpu_dbg_healthy_n;   /* #patch: matched-control samples logged */
++/* #patchB4: which task_ctrl signature the HEALTHY control samples. The control MUST match the
++ * stalled job's signature or the comparison is meaningless -- a 1-task pp-on stall (0x7001)
++ * compared against a 2-task pp-on success (0x7002) tells you nothing. Made a live param so the
++ * control can be re-aimed at whatever signature is actually stalling, without a rebuild. */
++unsigned int rknpu_dbg_healthy_ctrl = 0x7001;
++module_param_named(dbg_healthy_ctrl, rknpu_dbg_healthy_ctrl, uint, 0644);
++/* #patch: how often rknpu_job_timeout_clean SOFT-RESETS the NPU and drops the RUNNING job.
++ * It compares ktime_us_delta(now, job->timestamp) >= args->timeout -- MICROseconds against a value every
++ * other site treats as MILLIseconds -- so our 1500 ("ms") is really a 1.5 ms threshold while our jobs run
++ * a median 5.7 ms. Any job still executing when the next submit lands on its core is therefore older than
++ * the threshold, gets the whole NPU reset under it, and is dropped: committed, never completed, no
++ * interrupt. That predicts commit-done == stall count, which is what we measure.
++ *   treap     = timeout_clean reset+dropped a job
++ *   treap_age = age (us) of the job it killed, last occurrence */
++static unsigned long rknpu_cnt_treap;
++static unsigned long rknpu_cnt_treap_age;
++module_param_named(cnt_treap, rknpu_cnt_treap, ulong, 0444);
++module_param_named(cnt_treap_age, rknpu_cnt_treap_age, ulong, 0444);
++static unsigned long rknpu_cnt_commit, rknpu_cnt_irq, rknpu_cnt_nojob,
++                     rknpu_cnt_unpow, rknpu_cnt_done;
++module_param_named(cnt_commit, rknpu_cnt_commit, ulong, 0444);
++module_param_named(cnt_irq,    rknpu_cnt_irq,    ulong, 0444);
++module_param_named(cnt_nojob,  rknpu_cnt_nojob,  ulong, 0444);
++module_param_named(cnt_unpow,  rknpu_cnt_unpow,  ulong, 0444);
++module_param_named(cnt_done,   rknpu_cnt_done,   ulong, 0444);
++
+ #define _REG_READ(base, offset) readl(base + (offset))
+ #define _REG_WRITE(base, value, offset) writel(value, base + (offset))
+ 
+@@ -101,8 +175,20 @@ static void rknpu_job_free(struct rknpu_job *job)
+ 		rknpu_gem_object_put(&task_obj->base);
+ #endif
+ 
+-	if (job->fence)
++	if (job->fence) {
++		/* #patch: a job torn down WITHOUT completing (rknpu_job_timeout_clean /
++		 * rknpu_job_abort) never reaches the RKNPU_JOB_DONE path, so its fence is
++		 * never signalled and every waiter blocks until its OWN timeout expires --
++		 * which defeats the point of waiting on a fence to detect a stalled job.
++		 * Signal it with an error instead, so a waiter wakes immediately and can
++		 * tell a stall from a completion via dma_fence_get_status(). No-op on the
++		 * success path, where the completion IRQ already signalled it. */
++		if (!dma_fence_is_signaled(job->fence)) {
++			dma_fence_set_error(job->fence, -ETIMEDOUT);
++			dma_fence_signal(job->fence);
++		}
+ 		dma_fence_put(job->fence);
++	}
+ 
+ 	if (job->args_owner)
+ 		kfree(job->args);
+@@ -192,10 +278,21 @@ static inline int rknpu_job_wait(struct rknpu_job *job)
+ 
+ 	do {
+ 		ret = wait_event_timeout(subcore_data->job_done_wq,
+-					 job->flags & RKNPU_JOB_DONE ||
++					 job->flags & (RKNPU_JOB_DONE |
++						       RKNPU_JOB_STALLED) ||
+ 						 rknpu_dev->soft_reseting,
+ 					 msecs_to_jiffies(args->timeout));
+ 
++		/* #patch41 (fast-abort): the watchdog woke us because this job has made no
++		 * progress. Force ret=0 and leave the retry loop so we fall into the SAME
++		 * `if (ret <= 0)` path a natural timeout takes -- it samples the PC counter,
++		 * logs, and returns -ETIMEDOUT. Identical outcome to the old behaviour, just
++		 * without waiting args->timeout x 3 for it (measured: 60.6 s). */
++		if (job->flags & RKNPU_JOB_STALLED) {
++			ret = 0;
++			break;
++		}
++
+ 		if (++wait_count >= 3)
+ 			break;
+ 
+@@ -294,6 +391,8 @@ static inline int rknpu_job_subcore_commit_pc(struct rknpu_job *job,
+ 	int pc_task_number_bits = rknpu_dev->config->pc_task_number_bits;
+ 	int i = 0;
+ 	int submit_index = atomic_read(&job->submit_count[core_index]);
++
++	rknpu_cnt_commit++;   /* #patch */
+ 	int max_submit_number = rknpu_dev->config->max_submit_number;
+ 	unsigned long flags;
+ 
+@@ -355,9 +454,11 @@ static inline int rknpu_job_subcore_commit_pc(struct rknpu_job *job,
+ 			  1,
+ 		  RKNPU_OFFSET_PC_DATA_AMOUNT);
+ 
+-	REG_WRITE(last_task->int_mask, RKNPU_OFFSET_INT_MASK);
++	REG_WRITE(last_task->int_mask | rknpu_int_mask_extra,   /* #patch66 */
++		  RKNPU_OFFSET_INT_MASK);
+ 
+-	REG_WRITE(first_task->int_mask, RKNPU_OFFSET_INT_CLEAR);
++	REG_WRITE(first_task->int_mask | rknpu_int_mask_extra,  /* #patch66 */
++		  RKNPU_OFFSET_INT_CLEAR);
+ 
+ 	REG_WRITE(((0x6 | task_pp_en) << pc_task_number_bits) | task_number,
+ 		  RKNPU_OFFSET_PC_TASK_CONTROL);
+@@ -368,9 +469,42 @@ static inline int rknpu_job_subcore_commit_pc(struct rknpu_job *job,
+ 	job->last_task = last_task;
+ 	job->int_mask[core_index] = last_task->int_mask;
+ 
++	/* #patch: snapshot what we WROTE vs what reads BACK, before and after the start pulse.
++	 * Distinguishes "the write never landed" (readback zero/garbage -> ordering, barrier or
++	 * gated clocks) from "it landed and the PC ignored it" (hardware state machine). */
++	job->dbg_wr[0] = first_task->regcmd_addr;
++	job->dbg_wr[1] = (first_task->regcfg_amount + RKNPU_PC_DATA_EXTRA_AMOUNT +
++			  pc_data_amount_scale - 1) / pc_data_amount_scale - 1;
++	job->dbg_wr[2] = last_task->int_mask;
++	job->dbg_wr[3] = ((0x6 | task_pp_en) << pc_task_number_bits) | task_number;
++	job->dbg_wr[4] = (uint32_t)args->task_base_addr;
++	job->dbg_wr[5] = task_number;
++	/* #patch: the sequence userspace stamped into this descriptor (rknpu_task.op_idx, a field the
++	 * driver otherwise ignores). If a STALLED commit reports an OLDER stamp than the ones healthy
++	 * commits are reporting, the kernel read a STALE task array through its kernel mapping. */
++	job->dbg_seq = first_task->op_idx;
++	job->dbg_rd[0] = REG_READ(RKNPU_OFFSET_PC_DATA_ADDR);
++	job->dbg_rd[1] = REG_READ(RKNPU_OFFSET_PC_DATA_AMOUNT);
++	job->dbg_rd[2] = REG_READ(RKNPU_OFFSET_INT_MASK);
++	job->dbg_rd[3] = REG_READ(RKNPU_OFFSET_PC_TASK_CONTROL);
++	job->dbg_rd[4] = REG_READ(RKNPU_OFFSET_PC_DMA_BASE_ADDR);
++	job->dbg_rd[5] = REG_READ(rknpu_dev->config->pc_task_status_offset);
++
+ 	REG_WRITE(0x1, RKNPU_OFFSET_PC_OP_EN);
+ 	REG_WRITE(0x0, RKNPU_OFFSET_PC_OP_EN);
+ 
++	job->dbg_rd[6] = REG_READ(rknpu_dev->config->pc_task_status_offset);
++	/* #patch: full PC/INT block AFTER the start pulse. Map (vendor rknpu_ioctl.h):
++	 *   0x00 VERSION      0x04 VERSION_NUM  0x08 PC_OP_EN     0x10 PC_DATA_ADDR
++	 *   0x14 PC_DATA_AMT  0x20 INT_MASK     0x24 INT_CLEAR    0x28 INT_STATUS
++	 *   0x2c INT_RAW      0x30 PC_TASK_CTRL 0x34 PC_DMA_BASE  0x3c PC_TASK_STATUS
++	 * plus ENABLE_MASK at 0xf008. Everything we WRITE is already verified identical between a
++	 * healthy and a stalled commit; this samples the registers we do NOT write, to see whether the
++	 * PC's own state differs. If nothing differs, the fault is not visible at this level. */
++	{ int _i; for (_i = 0; _i < 16; _i++) job->dbg_blk[_i] = REG_READ(_i * 4);
++	  job->dbg_blk[16] = REG_READ(RKNPU_OFFSET_ENABLE_MASK); }
++	job->dbg_valid = true;
++
+ 	return 0;
+ }
+ 
+@@ -426,6 +560,7 @@ static void rknpu_job_commit(struct rknpu_job *job)
+ 	}
+ }
+ 
++
+ static void rknpu_job_next(struct rknpu_device *rknpu_dev, int core_index)
+ {
+ 	struct rknpu_job *job = NULL;
+@@ -450,9 +585,52 @@ static void rknpu_job_next(struct rknpu_device *rknpu_dev, int core_index)
+ 	list_del_init(&job->head[core_index]);
+ 	subcore_data->job = job;
+ 	job->hw_commit_time = ktime_get();
++	/* #patch47 (profiler): record the gap since the PREVIOUS commit on this core, so a stalled
++	 * job's timeline can be compared against a healthy one's. Two questions this answers:
++	 * does a stall correlate with back-to-back commits (too little settle between jobs), or
++	 * with a long queue delay (submit -> commit)? Both are free here -- job->timestamp and
++	 * hw_commit_time already exist; only the per-core previous-commit time is new. */
++	job->prof_gap_us = rknpu_prof_last_commit[core_index] ?
++		ktime_us_delta(job->hw_commit_time,
++			       rknpu_prof_last_commit[core_index]) : 0;
++	job->prof_queue_us = ktime_us_delta(job->hw_commit_time, job->timestamp);
++	rknpu_prof_last_commit[core_index] = job->hw_commit_time;
+ 	job->hw_recoder_time = job->hw_commit_time;
+ 	spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+ 
++	/* #patch50: shape axis. The timing hypothesis failed its causal test (enforcing spacing
++	 * gave no dose-response and inverted at 1500us), so the working theory is that a short gap
++	 * is a SYMPTOM of which op is running. Log the shape of every commit so the stalled and
++	 * healthy shape distributions can be compared directly. */
++	job->prof_since_switch = rknpu_commits_since_switch++;   /* #patch51 */
++	job->prof_tsince_us = rknpu_last_switch_time ?   /* #patch52 */
++		ktime_us_delta(job->hw_commit_time, rknpu_last_switch_time) : -1;
++	if (rknpu_prof_mask_get() & 2)
++		LOG_ERROR("RKNPU: PROF commit core=%d tn=%u cm=%#x dom=%d sinceswitch=%u tsince=%lldus gap=%lldus\n",
++			  core_index, job->args->task_number,
++			  job->args->core_mask, job->iommu_domain_id,
++			  job->prof_since_switch, job->prof_tsince_us, job->prof_gap_us);
++
++	/* #patch49: enforce a minimum spacing between commits on this core.
++	 *
++	 * Placed here so the enforcement matches where #patch47 MEASURES the gap -- same path, same
++	 * core, apples to apples. udelay() not usleep_range(): this can be reached from the
++	 * completion IRQ. Clamped, and skipped entirely when the knob is 0. */
++	{
++		unsigned int minus = rknpu_min_commit_gap_get();
++
++		if (minus && job->prof_gap_us >= 0 &&
++		    job->prof_gap_us < (s64)minus) {
++			unsigned int need = minus - (unsigned int)job->prof_gap_us;
++
++			if (need > 5000)
++				need = 5000;
++			udelay(need);
++			rknpu_gap_enforced_n++;
++			rknpu_gap_enforced_us += need;
++		}
++	}
++
+ 	if (atomic_dec_and_test(&job->run_count))
+ 		rknpu_job_commit(job);
+ }
+@@ -485,9 +663,50 @@ static void rknpu_job_done(struct rknpu_job *job, int ret, int core_index)
+ 	if (atomic_dec_and_test(&job->interrupt_count)) {
+ 		int use_core_num = job->use_core_num;
+ 
+-		rknpu_iommu_domain_put(rknpu_dev);
++		rknpu_cnt_done++;   /* #patch */
++		if (job->dbg_kick_t)
++			LOG_ERROR("RKNPU:   KICKED JOB COMPLETED %lldus after the kick\n",
++				  ktime_us_delta(ktime_get(), job->dbg_kick_t));
++
++		/* #patch (experiment control): dump a SUCCESSFUL job's commit snapshot every 2000th
++		 * completion, so the stalled-job dump has a same-run baseline to compare against.
++		 * Without this the stalled readback is uninterpretable — we cannot tell an abnormal
++		 * value from simply how the register reads back. */
++		/* MATCHED control: only sample successful jobs with the SAME signature as the stalled
++		 * ones (task_ctrl 0x7002 = ping-pong on, 2 tasks). An unmatched control compared a
++		 * 1-task pp-off job against a 2-task pp-on stall and was uninterpretable. */
++		/* Log the FIRST few matching successes, never a modulo. Sampling every 500th
++		 * completion aliased: the workload repeats a 4-job cycle (one real 0x7002 op plus
++		 * three 0x6001 drain dummies) and 500 %% 4 == 0, so the sampler locked to one phase
++		 * and captured ZERO matching jobs. */
++		if (job->dbg_valid && job->dbg_wr[3] == rknpu_dbg_healthy_ctrl &&
++	    rknpu_dbg_healthy_n < 3 &&
++		    ++rknpu_dbg_healthy_n) {
++			LOG_ERROR("RKNPU: HEALTHY commit snapshot: WROTE data_addr=%#x amount=%#x int_mask=%#x task_ctrl=%#x dma_base=%#x tasks=%u | READBACK data_addr=%#x amount=%#x int_mask=%#x task_ctrl=%#x dma_base=%#x status(pre)=%#x status(post)=%#x\n",
++				  job->dbg_wr[0], job->dbg_wr[1], job->dbg_wr[2],
++				  job->dbg_wr[3], job->dbg_wr[4], job->dbg_wr[5],
++				  job->dbg_rd[0], job->dbg_rd[1], job->dbg_rd[2],
++				  job->dbg_rd[3], job->dbg_rd[4], job->dbg_rd[5],
++				  job->dbg_rd[6]);
++			LOG_ERROR("RKNPU: HEALTHY PCBLK %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x | en=%08x\n",
++				  job->dbg_blk[0], job->dbg_blk[1], job->dbg_blk[2], job->dbg_blk[3],
++				  job->dbg_blk[4], job->dbg_blk[5], job->dbg_blk[6], job->dbg_blk[7],
++				  job->dbg_blk[8], job->dbg_blk[9], job->dbg_blk[10], job->dbg_blk[11],
++				  job->dbg_blk[12], job->dbg_blk[13], job->dbg_blk[14], job->dbg_blk[15],
++				  job->dbg_blk[16]);
++		}
++
++		if (test_and_clear_bit(0, &job->dom_held))   /* #patch64 */
++			rknpu_iommu_domain_put(rknpu_dev);
+ 
+ 		job->flags |= RKNPU_JOB_DONE;
++		/* #patch48: healthy baseline for the profiler — same two quantities the stall path
++		 * records, so the comparison is like-for-like. */
++		if (!(job->flags & RKNPU_JOB_STALLED)) {
++			rknpu_prof_ok_n++;
++			rknpu_prof_ok_gap += (unsigned long)job->prof_gap_us;
++			rknpu_prof_ok_queue += (unsigned long)job->prof_queue_us;
++		}
+ 		job->ret = ret;
+ 
+ 		if (job->fence)
+@@ -541,6 +760,8 @@ static void rknpu_job_schedule(struct rknpu_job *job)
+ 		job->ret = -EINVAL;
+ 		return;
+ 	}
++	/* #patch64: this job now OWNS a domain reference. Exactly one release may act on it. */
++	set_bit(0, &job->dom_held);
+ 
+ 	spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+ 	for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
+@@ -565,7 +786,8 @@ static void rknpu_job_abort(struct rknpu_job *job)
+ 	unsigned long flags;
+ 	int i = 0;
+ 
+-	rknpu_iommu_domain_put(rknpu_dev);
++	if (test_and_clear_bit(0, &job->dom_held))   /* #patch64 */
++		rknpu_iommu_domain_put(rknpu_dev);
+ 
+ 	msleep(100);
+ 
+@@ -573,10 +795,26 @@ static void rknpu_job_abort(struct rknpu_job *job)
+ 	for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
+ 		if (job->args->core_mask & rknpu_core_mask(i)) {
+ 			subcore_data = &rknpu_dev->subcore_datas[i];
+-			if (job == subcore_data->job && !job->irq_entry[i]) {
++			if (job == subcore_data->job) {
++				/* #patch35: clear UNCONDITIONALLY.
++				 *
++				 * Upstream gates this on !job->irq_entry[i], but rknpu_job_cleanup()
++				 * below frees the job either way -- so whenever irq_entry[i] is set
++				 * this left a DANGLING pointer in subcore_data->job. The IRQ handler,
++				 * rknpu_job_next() and the progress watchdog all read that field, so
++				 * the next reader touches freed slab. The resulting corruption panics
++				 * somewhere unrelated seconds later (observed:
++				 * __memcg_kmem_charge_page via fork from dropbear, and
++				 * sg_free_table/__free_pages), which is why it never looked like an
++				 * NPU bug. Reached whenever an aborted job is stuck -- e.g. after
++				 * "switch iommu domain time out".
++				 *
++				 * Keep the task_num adjustment gated as before so the accounting is
++				 * unchanged; only the freed-pointer publication is fixed. */
++				if (!job->irq_entry[i])
++					subcore_data->task_num -=
++						rknpu_get_task_number(job, i);
+ 				subcore_data->job = NULL;
+-				subcore_data->task_num -=
+-					rknpu_get_task_number(job, i);
+ 			}
+ 		}
+ 	}
+@@ -601,7 +839,20 @@ static void rknpu_job_abort(struct rknpu_job *job)
+ 						       job->timestamp));
+ 			}
+ 		}
+-		rknpu_soft_reset(rknpu_dev);
++		/* #patch42: a FAST-ABORTed job (#patch41) also lands here with -ETIMEDOUT, but a
++		 * device-wide rknpu_soft_reset() is the wrong hammer for it. Fast-abort fires
++		 * ~30x more often than the natural 60 s timeout it replaces, and each device-wide
++		 * reset disrupts healthy jobs on the OTHER cores. Measured: turning fast-abort on
++		 * cut submit failures 14 -> 2 but pushed the worst in-kernel wait 61.5 s -> 184.3 s,
++		 * because the extra resets stalled everyone else. Reset only the cores this job
++		 * actually owns; the device-wide path is kept for genuine timeouts. */
++		if (job->flags & RKNPU_JOB_STALLED) {
++			for (i = 0; i < rknpu_dev->config->num_irqs; i++)
++				if (job->args->core_mask & rknpu_core_mask(i))
++					rknpu_soft_reset_core(rknpu_dev, i);
++		} else {
++			rknpu_soft_reset(rknpu_dev);
++		}
+ 	} else {
+ 		LOG_ERROR(
+ 			"job abort, flags: %#x, ret: %d, elapsed time: %lldus\n",
+@@ -646,13 +897,41 @@ static inline irqreturn_t rknpu_irq_handler(int irq, void *data, int core_index)
+ 	uint32_t status = 0;
+ 	unsigned long flags;
+ 
++	/* #patch: NEVER touch NPU MMIO when the block is powered down.
++	 *
++	 * Both paths below access registers unconditionally -- the no-job path does
++	 * REG_WRITE(RKNPU_INT_CLEAR), and the normal path does REG_READ(INT_STATUS).
++	 * rknpu_power_off() is driven by a DEFERRED work item (rknpu_power_off_delay_work),
++	 * so a late or spurious interrupt can arrive after power has gone. The register read
++	 * then takes an external abort and the machine dies instantly -- no console output,
++	 * no ping, requiring a power cycle.
++	 *
++	 * CAPTURED VIA NETCONSOLE 2026-08-26 (this is what that panic looked like):
++	 *   pc : readl+0x4/0x20
++	 *   lr : rknpu_irq_handler.isra.0+0x94/0x2f0
++	 *   Call trace: readl / rknpu_core0_irq_handler / __handle_irq_event_percpu
++	 *               ... el1_interrupt / cpuidle_enter / do_idle
++	 * CPU 0 was IDLE -- i.e. the NPU had finished and powered down, and the IRQ landed after.
++	 *
++	 * power_refcount is an atomic, so unlike power_lock (a mutex) it is safe to read from
++	 * hard-IRQ context. The check is racy in principle but closes the real window, which is
++	 * an interrupt arriving well after power-off. If we are unpowered the NPU cannot be
++	 * asserting anything, so IRQ_NONE is correct and cannot cause a level-IRQ storm. */
++	if (atomic_read(&rknpu_dev->power_refcount) <= 0) {
++		rknpu_cnt_unpow++;   /* #patch */
++		return IRQ_NONE;
++	}
++	rknpu_cnt_irq++;   /* #patch */
++
+ 	subcore_data = &rknpu_dev->subcore_datas[core_index];
+ 
+ 	spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+ 	job = subcore_data->job;
+ 	if (!job) {
++		rknpu_cnt_nojob++;   /* #patch */
+ 		spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+-		REG_WRITE(RKNPU_INT_CLEAR, RKNPU_OFFSET_INT_CLEAR);
++		REG_WRITE(RKNPU_INT_CLEAR | rknpu_int_mask_extra,   /* #patch66 */
++			  RKNPU_OFFSET_INT_CLEAR);
+ 		rknpu_job_next(rknpu_dev, core_index);
+ 		return IRQ_HANDLED;
+ 	}
+@@ -660,6 +939,19 @@ static inline irqreturn_t rknpu_irq_handler(int irq, void *data, int core_index)
+ 	spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+ 
+ 	status = REG_READ(RKNPU_OFFSET_INT_STATUS);
++	/* #patch66: did the previously-masked condition actually get delivered? */
++	if (rknpu_int_mask_extra && (status & rknpu_int_mask_extra)) {
++		if (++rknpu_int_extra_fired <= 8)
++			LOG_ERROR("RKNPU: core %d EXTRA INT delivered: status=%#x raw=%#x task counter=%#x\n",
++				  core_index, status,
++				  REG_READ(RKNPU_OFFSET_INT_RAW_STATUS),
++				  REG_READ(rknpu_dev->config->pc_task_status_offset) &
++					  rknpu_dev->config->pc_task_number_mask);
++		if (rknpu_int_extra_fired > 2000) {
++			rknpu_int_mask_extra = 0;   /* storm guard: disarm, do not hang the board */
++			LOG_ERROR("RKNPU: EXTRA INT storm (>2000) — disarming int_mask_extra\n");
++		}
++	}
+ 
+ 	job->int_status[core_index] = status;
+ 
+@@ -670,11 +962,13 @@ static inline irqreturn_t rknpu_irq_handler(int irq, void *data, int core_index)
+ 			job->int_mask[core_index],
+ 			(REG_READ(rknpu_dev->config->pc_task_status_offset) &
+ 			 rknpu_dev->config->pc_task_number_mask));
+-		REG_WRITE(RKNPU_INT_CLEAR, RKNPU_OFFSET_INT_CLEAR);
++		REG_WRITE(RKNPU_INT_CLEAR | rknpu_int_mask_extra,   /* #patch66 */
++			  RKNPU_OFFSET_INT_CLEAR);
+ 		return IRQ_HANDLED;
+ 	}
+ 
+-	REG_WRITE(RKNPU_INT_CLEAR, RKNPU_OFFSET_INT_CLEAR);
++	REG_WRITE(RKNPU_INT_CLEAR | rknpu_int_mask_extra,   /* #patch66 */
++			  RKNPU_OFFSET_INT_CLEAR);
+ 
+ 	rknpu_job_done(job, 0, core_index);
+ 
+@@ -711,6 +1005,9 @@ static void rknpu_job_timeout_clean(struct rknpu_device *rknpu_dev,
+ 			if (job &&
+ 			    ktime_us_delta(ktime_get(), job->timestamp) >=
+ 				    job->args->timeout) {
++				rknpu_cnt_treap++;   /* #patch */
++				rknpu_cnt_treap_age =
++					ktime_us_delta(ktime_get(), job->timestamp);
+ 				rknpu_soft_reset(rknpu_dev);
+ 
+ 				spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+@@ -718,6 +1015,8 @@ static void rknpu_job_timeout_clean(struct rknpu_device *rknpu_dev,
+ 				spin_unlock_irqrestore(&rknpu_dev->irq_lock,
+ 						       flags);
+ 
++				if (test_and_clear_bit(0, &job->dom_held))   /* #patch64 */
++					rknpu_iommu_domain_put(rknpu_dev); /* #patch: reap the domain ref this timed-out job leaked (job_done/job_abort put; timeout_clean forgot) -> fixes multi-domain switch wedge */
+ 				do {
+ 					schedule_work(&job->cleanup_work);
+ 
+@@ -743,6 +1042,22 @@ static void rknpu_job_timeout_clean(struct rknpu_device *rknpu_dev,
+ 	}
+ }
+ 
++/* #patch54: reap every core's timed-out job, releasing the iommu domain references they hold.
++ *
++ * Exported for the domain-switch escalation in rknpu_iommu.c. rknpu_job_timeout_clean() is not a
++ * watchdog -- it only runs when ANOTHER submit arrives -- so when a stuck job pins the domain
++ * refcount above zero there is nothing that will ever reap it, and every subsequent switch burns
++ * its full 6 s timeout forever. */
++void rknpu_reap_all_cores(struct rknpu_device *rknpu_dev)
++{
++	uint32_t mask = 0;
++	int i;
++
++	for (i = 0; i < rknpu_dev->config->num_irqs; i++)
++		mask |= rknpu_core_mask(i);
++	rknpu_job_timeout_clean(rknpu_dev, mask);
++}
++
+ static int rknpu_submit(struct rknpu_device *rknpu_dev,
+ 			struct rknpu_submit *args)
+ {
+@@ -820,6 +1135,23 @@ static int rknpu_submit(struct rknpu_device *rknpu_dev,
+ #endif
+ 	}
+ 
++	/* #patch39: arm the progress watchdog for EVERY submit, not just NONBLOCK ones.
++	 *
++	 * The arm used to live inside the NONBLOCK branch below, so a BLOCKING submit was never
++	 * observed by the watchdog at all. That is not a corner case: ork_dyn_colsplit() issues
++	 * blocking submits by default ("NO barrier + BLOCKING submit -- EXACTLY the mcworker",
++	 * src/npu/core/colsplit.c:48) and only goes NONBLOCK under ORK_F16_SENTINEL. Its
++	 * ork_dyn_ prefix makes it look like the doorbell path; it is not.
++	 *
++	 * Measured consequence: a 1.5B-Q8 run that stalled 8 times with wd_period_us=1000 recorded
++	 * wd_ticks=0 -- the hrtimer never started once, so the instrumentation built to catch these
++	 * stalls could not see the very path that stalls. A stalled blocking submit then sits in
++	 * rknpu_job_wait() for its full timeout (observed: 60.6 s) with nothing sampling it.
++	 *
++	 * A blocking job is in flight exactly like an async one, so there is no reason to treat it
++	 * differently; the handler still self-disarms once no core has a job. */
++	rknpu_wd_arm(rknpu_dev);
++
+ 	if (args->flags & RKNPU_JOB_NONBLOCK) {
+ 		job->flags |= RKNPU_JOB_ASYNC;
+ 		rknpu_job_timeout_clean(rknpu_dev, job->args->core_mask);
