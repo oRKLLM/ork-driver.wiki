@@ -70,11 +70,29 @@ bailed, drain them when the domain becomes reachable — 4 runs, `deferred=20 re
 reclaim needs a switch into the very domain that is unreachable, so it can never fire in the failure
 it was written for; kept for the visibility, it recovers nothing).
 
-**Still open — the one structural difference left.** The bench names it in its own failure line:
-`weight[K=1536 N=1536 dom=2 imported=1]`. Its weights are **dma-buf imports**; every passing probe
-packs natively. Kernel change 3 exists precisely because `rknpu_gem_prime_import_sg_table()` ignores
-MEM_CREATE's `iommu_domain_id`. Next step: source `dom_scale_probe`'s weights via `ork_dma_alloc` +
-import and re-run the matrix.
+**★★★ ROOT CAUSE (same day, `d1cb00a`): dma-buf IMPORTS are mapped into domain 0.** The bench named
+it in its own failure line — `weight[... imported=1]`. Giving `dom_scale_probe` an `imported` mode
+(pack → `ork_w_dump` → `ork_i8_mm_load_import`) makes the weight SOURCE the only variable:
+
+| weight source | result |
+|---|---|
+| native pack | **PASS**, 600 cycles bit-exact (×2) |
+| **dma-buf import** | **FAIL at cycle 0**, errno=110 on all 3 cores (×2) |
+
+It fails on the FIRST cycle, so scale was never involved — the bench only looked scale-dependent
+because every one of its weights is imported. Mechanism: `rknpu_gem_prime_import_sg_table()` takes
+its IOVA from `sg_dma_address(sgt->sgl)`, and that sg was mapped by `dma_buf_map_attachment()` → the
+**DMA API** → `iommu_get_dma_domain()` → **`default_domain` = domain 0** — while the object is
+*recorded* as domain N. A submit in domain N then resolves an IOVA that exists only in domain 0's
+page table. **This is the THIRD consequence of ch.18**, and the one a `iommu_get_domain_for_dev`
+grep structurally cannot find: the DMA API does it implicitly. Predicted-then-confirmed with zero
+code: imported + `ORK_PIN_DOM=0` (live == default) **PASSES**; imported + multi-domain **FAILS**.
+
+Fix is a genuine design choice (scope the `default_domain` override to the import window — but the
+map happens in DRM core before our hook; or map imports ourselves — but the attachment's own DMA-API
+mapping still burns domain-0 IOVA, the very cap multi-domain exists to escape). Options and
+trade-offs in `DOORBELL_STALL_WIP.md`; **not to be picked blind — ch.18 was chosen unilaterally and
+produced three downstream bugs in this subsystem.**
 
 **Mainline cross-reference (`accel/rocket`).** `rocket_core_reset()` does **no IOMMU work at all** —
 only reset-line assert/deassert; rknpu entangles an IOMMU detach/attach with the hardware reset, and
