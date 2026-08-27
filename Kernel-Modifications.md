@@ -991,3 +991,69 @@ a switch. Interleaved same-boot on the reproducer: n=0 → stalls 2,2,1,2; n=1 �
 inside the ~1 ms window, and **never stall** — while the real op behind them still does. This
 points away from a positional cause and toward the stall tracking the specific op
 (`ork_dyn_colsplit K=1024 N=128`, the same shape every time).
+
+---
+
+## Change 20 — soft reset must reprogram the LIVE domain (fixes the silently-dropped op)
+
+**Files:** `drivers/iommu/rockchip-iommu.c`, `drivers/rknpu/rknpu_reset.c`
+**Patch:** [`attachments/14-soft-reset-live-domain.patch`](attachments/14-soft-reset-live-domain.patch)
+**Kernel build:** `#51` (2026-08-27).
+
+### The bug — a regression introduced by Change 18
+
+`rknpu_soft_reset()` ended with:
+
+```c
+if (rknpu_dev->iommu_en)
+        domain = iommu_get_domain_for_dev(rknpu_dev->dev);
+if (domain) {
+        iommu_detach_device(domain, rknpu_dev->dev);
+        iommu_attach_device(domain, rknpu_dev->dev);   /* re-establish the MMU after the reset */
+}
+```
+
+A hardware soft reset wipes the MMU, so the page table must be reprogrammed afterwards. That code
+was only ever correct because the OLD multi-domain path overwrote `iommu_group->default_domain` on
+every switch, so `iommu_get_domain_for_dev()` happened to return the live domain.
+
+Change 18 deliberately took the IOMMU core out of the switch path. `iommu_get_domain_for_dev()`
+therefore reports the group's **default** domain (domain 0), and this sequence re-attached **domain
+0** while `rknpu_dev->iommu_domain_id` still said domain N. Every IOVA the next job used then
+resolved against the wrong page table, so the job was committed and **never completed** — no
+interrupt, no error, an output buffer left holding its seed.
+
+Symptom: the first int8 op after a mode-transition `ACT_RESET` was silently dropped. It was
+invisible for a long time because it only bites when a non-zero domain is live — single-domain runs
+(`ORK_PIN_DOM=0`) were always clean, and `make test` passed because ~40 earlier tests had already
+made the transition.
+
+### The fix
+
+New exported `rk_iommu_reprogram(dev)`: unconditionally re-enable the MMU from `iommu->domain`,
+which the light switch keeps pointed at the live domain, so the correct page table is restored.
+Unconditional matters — `rk_iommu_switch_domain()` short-circuits when the domain is unchanged, and
+here the domain has NOT changed; the hardware has been wiped. `rknpu_soft_reset()` calls it instead
+of the `iommu_get_domain_for_dev()` detach/attach pair.
+
+### Measured
+
+| | before (#50) | **after (#51)** |
+|---|---|---|
+| standalone `orkd_dom_api` (default) | MISMATCH, 5/5 | **PASS bit-exact, 3/3** |
+| reproducer at `ORK_MM_TIMEOUT=3000` | FAIL 5/5, 2 stalls + 1 swtmo each | **PASS 3/3, stalls=0, swtmo=0** |
+| board `make test` | pass, **1** sentinel miss | pass, **0** sentinel misses |
+
+Zero sentinel misses is the strongest signal: the drop is eliminated, not merely reported.
+`ORK_XSPEC_NORESET=1` is no longer needed and its arm still passes.
+
+### Cross-reference: mainline `accel/rocket`
+
+Worth recording, since it argues the vendor design is the outlier. In mainline,
+**`rocket_core_reset()` performs NO IOMMU operations** — it only asserts/deasserts the reset lines.
+rknpu's soft reset additionally entangles an IOMMU detach/attach with the hardware reset, and that
+extra step is exactly what broke. Rocket also has **no stall detection at all**: no task-counter
+monitoring, no missing-interrupt logic, just a 500 ms `drm_sched` timeout
+(`rocket_job_timedout()` -> `rocket_reset()` -> restart the scheduler). So mainline offers no
+evidence that the RK3588 dispatch stall is a known silicon behaviour — it simply treats
+"unfinished in 500 ms" as generic failure.
