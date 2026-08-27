@@ -1099,3 +1099,61 @@ Benched on #52, 1.5B Q8_0, same configuration as #51:
 Byte-identical to #51. So the "another live-domain divergence" hypothesis is **weakened, not
 confirmed**: four genuine instances of that exact class were found and fixed, and the stall did not
 move. Recorded so the next investigation does not re-run this reasoning.
+
+---
+
+## Change 22 — imports must map into the LIVE domain (★ this is the multi-domain dispatch stall)
+
+**Files:** `drivers/rknpu/{rknpu_gem.c,rknpu_iommu.c,rknpu_drv.c,include/*}`, `drivers/iommu/rockchip-iommu.c`
+**Patch:** [`attachments/16-import-domain-fix.patch`](attachments/16-import-domain-fix.patch)
+**Kernel build:** `#54` (2026-08-27). Pairs with ork-driver `4f8db7f`.
+
+### The bug
+
+The "dispatch stall" — job committed, PC task counter `0x0`, no interrupt, no error — **was never
+silicon**. A dma-buf import's sg is mapped in two places that both got the domain wrong:
+
+1. **DRM core, at attach time.** `dma_buf_map_attachment()` runs inside
+   `DRM_IOCTL_PRIME_FD_TO_HANDLE`, before any rknpu hook, and maps through the **DMA API** —
+   which always targets `iommu_group->default_domain`. Change 18 removed the vendor's
+   `default_domain` overwrite, so from then on **every import mapped into domain 0** while being
+   recorded as domain N.
+2. **Ordering.** Even with (1) fixed, `PRIME_FD_TO_HANDLE` carries **no domain**; the target is named
+   only by the later `MEM_CREATE`, which does **not** re-map an already-imported handle. So the
+   mapping lands wherever the device happened to be.
+
+Native packs were never affected: their `MEM_CREATE` does the switch and the mapping together.
+
+### The fix
+
+- **22a (kernel):** `rknpu_iommu_default_swap()` — scope an override of the core's default domain to
+  the attachment map, in the `.gem_prime_import` wrapper, and to the matching unmap at destroy.
+  Deliberately **not** the vendor's overwrite: that one was permanent, so any core path reattaching
+  "the default" used a domain the driver might free. This lives for one call, under `domain_lock`,
+  and is restored immediately.
+- **22b (kernel + userspace):** `RKNPU_ACT_SET_DOMAIN` (0x102), a switch-only action with no
+  allocation. ork-driver issues it before the PRIME ioctl in both import paths, so the mapping lands
+  in the domain the weight will actually be used in.
+
+### Measured — 1.5B Q8_0 multi-domain `ork_bench` (failing since the start of the investigation)
+
+| | rc | stalls | swtmo | errno=110 | prefill |
+|---|---|---|---|---|---|
+| every kernel #45–#53 | 124 | 21 | 0 | 20 | — |
+| **#54** | **0** | **0** | **0** | **0** | **219.09 / 217.88 tok/s** |
+| pinned (reference) | 0 | 0 | 0 | 0 | 218.30 tok/s |
+
+**Multi-domain now matches single-domain performance exactly**, with coherent output. Board
+`make test`: ALL TESTS PASSED, 0 sentinel misses.
+
+### How it was isolated
+
+`tools/dom_scale_probe.c` made the weight SOURCE the only variable — native packs passed 600 cycles
+bit-exact while dma-buf imports failed at **cycle 0**, and imports passed when pinned to domain 0
+(live == default). That predicted-then-confirmed pair named the mapping domain.
+
+### Note on the tooling
+
+`vm_kbuild.sh` used to install the PREVIOUS image after a failed build, so the board booted a stale
+kernel while the log said "installed". A compile error in this very fix was briefly scored as "the
+fix does not work". It now aborts instead (ork-driver `4f8db7f`).
