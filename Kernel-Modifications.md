@@ -837,3 +837,92 @@ fails to boot, the script documents a microSD rescue path (mount `/dev/nvme0n1p1
    `docker rm` from being lost permanently, with no diff recoverable anywhere else.
 3. **A board measurement is only comparable to another on the same kernel.** Record `uname -r` alongside any
    result that matters.
+
+---
+
+## Change 18 — light IOMMU domain switch (drop the `default_domain` lie and the force-reset)
+
+**Files:** `drivers/iommu/rockchip-iommu.c`, `drivers/rknpu/rknpu_iommu.c`
+**Patch:** [`attachments/12-rk-iommu-light-domain-switch.patch`](attachments/12-rk-iommu-light-domain-switch.patch)
+**Kernel build:** `#46` (2026-08-27). **Validated:** board `make test` **ALL TESTS PASSED**,
+including `orkd_dom_api` (domains 1 and 2, **bit-exact**).
+
+### The defect
+
+`dma-iommu.c` resolves every DMA-API mapping through
+
+```c
+static struct iommu_domain *iommu_get_dma_domain(struct device *dev)
+{ return dev->iommu_group->default_domain; }
+```
+
+so the **DMA API is single-domain by construction**. To make a mapping land in domain N, the vendor
+rknpu driver rewrote the core's notion of the default:
+
+```c
+rknpu_dev->iommu_group->default_domain = dst_domain;
+```
+
+reaching the field through a **private copy of `struct iommu_group`** pasted into the driver. That
+one lie is the origin of `mismatch domain get from iommu_get_domain_for_dev` and of the core
+reattaching a domain the driver may already have freed.
+
+It was also **load-bearing as written**: `iommu_detach_device()` →
+`__iommu_group_set_core_domain()` reattaches `group->default_domain`, and `__iommu_attach_group()`
+returns `-EBUSY` unless `group->domain == group->default_domain`. Deleting the line alone breaks
+switching outright.
+
+Worse, `rk_iommu_attach_device()` → `rk_iommu_enable()` performs a full
+**`rk_iommu_force_reset()`** of every MMU bank. Without the lie, `detach(D1)` bounces the device
+onto the true default before `attach(D2)` — **two** force-resets per switch, in exactly the window
+that races in-flight NPU jobs.
+
+### The change
+
+**`rk_iommu_switch_domain(dev, domain)`** (new, exported) reprograms the page table in place:
+
+```
+enable_stall -> write RK_MMU_DTE_ADDR on every bank -> ZAP_CACHE -> disable_stall
+```
+
+paging left ON, **no force-reset**, and **no IOMMU-core involvement** — so no detach/attach pair,
+no `-EBUSY` dance, no transient domain, and nothing to lie about. It also moves the `rk_iommu`
+between the two domains' `iommus` lists, which the TLB-flush paths walk.
+
+rknpu then:
+1. switches with the new primitive instead of `iommu_detach_device`/`iommu_attach_device`;
+2. initialises **its own** IOVA allocator per domain (`init_iova_domain(&ck->iovad, SZ_4K, 1)` +
+   `iova_domain_init_rcaches()`), replacing the `type |= __IOMMU_DOMAIN_DMA_API` +
+   `iommu_setup_dma_ops()` route whose only real effect was that same iovad init;
+3. resolves the live domain from its **own** bookkeeping (`rknpu_live_domain()`) instead of
+   `iommu_get_domain_for_dev()`, which no longer tracks our switches;
+4. drops the `mismatch domain` check — it could now only fire spuriously;
+5. **deletes** the `default_domain` overwrite, and releases each domain's iovad
+   (`put_iova_domain`) at teardown.
+
+Safe for our workload because ork-driver allocates `NON_CONTIGUOUS | IOMMU_LIMIT_IOVA_ALIGNMENT`
+(`0x403`/`0x40b`), which already took the explicit `iommu_map_sg()`/`iommu_unmap()` path against a
+named domain and never used `dma_map_sg()`.
+
+### Measured
+
+| | kernel #45 | **kernel #46 (this change)** |
+|---|---|---|
+| `mismatch domain` | present | **0** |
+| `switch iommu domain time out`, multi-domain bench | **12** | **0** |
+| pinned prefill / decode tok/s | 217.03 / 11.72 | **217.19, 216.61 / 11.67, 11.67** |
+| `make test` | pass | **pass** (incl. multi-domain bit-exact) |
+
+No performance cost, no correctness cost — ZAP_CACHE alone is sufficient, so `force_reset` was not
+doing necessary work on this path.
+
+### What it does NOT fix
+
+The **dispatch stall** (job committed, `task counter: 0`, no interrupt) is untouched and is now the
+sole blocker: a multi-domain `ork_bench` run still ends `rc=124`, blocked in `rknpu_submit_ioctl`
+with `job iommu domain id: 1, dev iommu domain id: 1` **agreeing** — i.e. the domain machinery is
+out of the picture and the hardware simply never completes the task.
+
+The **refcount wait** in `rknpu_iommu_domain_get_and_switch()` is also unchanged, so
+`switch iommu domain time out` can still occur when a job holds a domain reference (6 seen during
+`make test`, non-fatal — all tests passed). Reducing that is separate work.
