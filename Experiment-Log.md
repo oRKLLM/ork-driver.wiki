@@ -8,6 +8,99 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-08-27 — ★★★ Multi-domain made SAFE (4 kernel changes, 2 silent-corruption classes killed) — the dispatch stall survives all of it
+**Kernel:** `6.1.115-vendor-rk35xx-fence` builds **#45 → #52** ([[Kernel-Modifications]] changes **18–21**).
+**ork-driver:** `657193c` `9c506a9` `05571c5` `32c9158` `5e2b7da` `cad6f2b` `10a9324` `2aebfd1`.
+**Knobs:** `ORK_PIN_DOM` `ORK_DOM_BASE` `ORK_DOM_WASH` `ORK_DOM_RAMP` `ORK_WARM_REPS` `ORK_SUBTRACE` ·
+**kernel params:** `dom_reclaim` `switch_reset` `dbg_healthy_ctrl` `dbg_false_ok`.
+**Probes:** `tools/dom_scale_probe.c` (new), `orkd_dom_api`.
+
+The multi-domain path went from **wedging the board** to **failing safely and loudly** — and two
+classes of *silent wrong output* were found and fixed on the way. The underlying dispatch stall is
+untouched and has now survived fifteen distinct interventions.
+
+| kernel | board wedge | `switch iommu domain time out` | silent wrong data | multi-domain bench |
+|---|---|---|---|---|
+| #45 (vendor multi-domain) | **hard, reboot required** | 12 | — | rc=124 |
+| #46 (ch.18 light switch) | no | **0** | yes | rc=124, 99 stalls |
+| #51 (ch.19+20) | no | 0 | **0** | rc=124, 21 stalls |
+| #52 (ch.21) | no | 0 | 0 | rc=124, 21 stalls |
+| **pinned, any kernel** | — | — | — | **rc=0, 0 stalls, 218–220 tok/s** |
+
+**What shipped.**
+1. **Ch.18 — light domain switch.** `dma-iommu` resolves every mapping through
+   `iommu_group->default_domain`, so the DMA API is single-domain *by construction*; the vendor made
+   domain N reachable by **overwriting the core's default** via a pasted-in copy of `struct
+   iommu_group`. Replaced with `rk_iommu_switch_domain()` = stall → write `DTE_ADDR` → `ZAP_CACHE` →
+   unstall, no `force_reset`, no core involvement, plus a driver-owned IOVA allocator per domain.
+   `mismatch domain` → 0, switch timeouts 12 → 0, **no perf cost** (217.0 → 217.2 tok/s).
+   ZAP alone suffices — `force_reset` was not doing necessary work (verified via `switch_reset=0/1`).
+2. **Ch.19 — reclaim-and-retry.** A stalled job pinned the domain refcount forever, so every later
+   switch burned 6 s and every allocation failed `-EINVAL`. patch54 already reaped but then returned
+   the error anyway. Now reaps on the **first** timeout and **retries**. Unkillable D-state → clean exit.
+3. **Ch.20 — soft reset must reprogram the LIVE domain.** ★ A **regression from ch.18**:
+   `rknpu_soft_reset()` re-established the MMU via `iommu_get_domain_for_dev()`, which after ch.18
+   returns domain **0** — so a reset silently re-attached the wrong page table and the next job was
+   committed and never completed. This was the "first int8 op after an `ACT_RESET` is silently
+   dropped" bug. Fixed with `rk_iommu_reprogram()`.
+4. **Ch.21 — audit of every remaining `iommu_get_domain_for_dev()` caller.** Four more: the per-core
+   reset (the twin ch.20 missed — the path the watchdog drives), the post-map IOTLB flush, and the
+   SRAM/NBUF cache `iommu_map`/`iommu_unmap`. All targeted domain 0.
+5. **ork-driver: two silent-success classes.** `orki_submit1_db()` polled a sentinel and **returned 0
+   on timeout**, so a dropped op was indistinguishable from a completed one. Auditing all six poll
+   sites found a worse one on a **default** path: the fp16 K-split verify in `ork_dyn_end()` — written
+   to stop the accumulate reading a mid-drain partial — **summed the partials anyway** on timeout,
+   doing the exact thing it guards against.
+
+**The reproducer** (replaces multi-minute bench runs): `sudo -E ORK_MM_TIMEOUT=3000 ./orkd_dom_api`
+failed 5/5 in ~3 min with no model load; `ORK_PIN_DOM=0` passed. The short timeout is what makes it
+deterministic — at the 60 s default the same fault merely looks "intermittent" because each
+occurrence costs a minute.
+
+**Ruled out by measurement** (each A/B'd, most repeated): domain **count** (the failing bench uses
+**two**, same as the passing probe — capping is a no-op) · **domain 0's involvement**
+(`ORK_DOM_BASE=1` runs in {1,2,3} and still fails) · **switch/submit race** (kernel logs job-vs-device
+domain: **115 of 121 agree**) · **cycle count** (2000 switch+submit cycles, bit-exact) · **resident
+bytes** (600 cycles at **1024 MiB** across 2 domains, bit-exact — the bench's own profile) ·
+warmup depth (2/3/4) · ping-pong (0x5 vs 0x1) · sacrificial ops at **every** position, count and core
+mask (`ORK_DOM_WASH`, `ORK_DOM_RAMP`, post-`ACT_RESET` drain) · drain on/off · submit timeout
+3 s→60 s (identical, wall time scaling with the timeout) · `switch_reset` full-vs-light ·
+`task_ctrl` readback · `status` bit `0x2000`.
+
+**Still open — the one structural difference left.** The bench names it in its own failure line:
+`weight[K=1536 N=1536 dom=2 imported=1]`. Its weights are **dma-buf imports**; every passing probe
+packs natively. Kernel change 3 exists precisely because `rknpu_gem_prime_import_sg_table()` ignores
+MEM_CREATE's `iommu_domain_id`. Next step: source `dom_scale_probe`'s weights via `ork_dma_alloc` +
+import and re-run the matrix.
+
+**Mainline cross-reference (`accel/rocket`).** `rocket_core_reset()` does **no IOMMU work at all** —
+only reset-line assert/deassert; rknpu entangles an IOMMU detach/attach with the hardware reset, and
+that extra step is exactly what broke in ch.20. Rocket also has **no stall detection**: no
+task-counter monitoring, no missing-interrupt logic, just a 500 ms `drm_sched` timeout → core reset.
+So mainline offers **no evidence that this stall is known silicon behaviour**.
+
+**Reusable lessons.**
+(1) **A matched control kills most "discoveries".** Four single-sample leads died this way
+(`task_ctrl` readback, CNA/DPU `S_STATUS`, `PC_OP_EN`, `INT_RAW_STATUS`). The `task_ctrl` one looked
+decisive — write `0x7001`, read back `0x1001`, trigger bits gone — until a healthy job read back
+`0x1002` from `0x7002`. It is self-clearing. Sample the control at the **same signature**;
+`dbg_healthy_ctrl` exists because a hard-coded `0x7002` gate logged nothing against a `0x7001` stall.
+(2) **Verify the intervention actually ran.** `ORK_DOM_RAMP=3` "had no effect" — and the kernel commit
+counter (15 → 42, +27 = 3 ops × 3 cores × 3 switches) is what makes that a *negative* rather than a
+*no-op*.
+(3) **One trial per boot, until failures stop being destructive.** An early `switch_escalate` A/B was
+uninterpretable because each failure left the next run crashing early (rc=139, 0 stalls) — data that
+looks like a result. Ch.19 is what made same-boot A/B valid again.
+(4) **A dmesg `NO TASK PROGRESS` line is a 120 ms watchdog DETECTION, not a failure.** The residency
+runs show 1–2 with every output bit-exact.
+(5) **Guard everything, including `make test`.** The board hard-faulted and auto-rebooted when a
+`make test` was launched while an A/B still held the NPU; `mt3.sh` did not go through
+`npu_guard.sh`. The NVMe log caught the signature (`job dom 2 / dev dom 0`, `domain_put UNDERFLOW`).
+(6) **Silent success is worse than a wedge.** Two independent poll sites returned 0 on timeout. For a
+model run that is garbage output instead of an error; both now fail loudly.
+
+---
+
 ### 2026-08-25 — ★★★ int4 doorbell "miss" root-caused: the job is accepted and NEVER DISPATCHES
 **Probe:** `tools/re/i4_widek_stall_probe.c` (new). **Kernel:** `6.1.115-vendor-rk35xx-fence` (changes 4+5,
 `CONFIG_ROCKCHIP_RKNPU_FENCE=y`). **Full writeup:** [[NPU-Quirks]] · [[Kernel-Modifications]].
