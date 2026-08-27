@@ -732,6 +732,60 @@ an unrecoverable hang.
 
 ---
 
+## Change 17 — `RKNPU_ACT_REINIT`: clear all IOMMU domain state without rebooting
+
+`rknpu_job_abort()` releases the IOMMU domain reference unconditionally, so with several cores busy it
+drives `iommu_domain_refcount` to zero while other cores are still executing.
+`rknpu_iommu_domain_get_and_switch()` reads a zero count as "safe to switch" and switches domains
+underneath live work. That accumulates across runs until every switch fails
+(`mismatch domain get from iommu_get_domain_for_dev`) and then every allocation fails
+(`rknpu_gem_get_pages: dma map ... fail`). Filed upstream as
+[rockchip-linux/kernel#387](https://github.com/rockchip-linux/kernel/issues/387).
+
+Until that is fixed a **reboot was the only way to clear it** — ~90 s each, and it destroys any in-RAM
+diagnostics. `RKNPU_ACT_REINIT` (`0x101`, outside the vendor action range) is the shortcut: abort
+in-flight jobs, tear down and rebuild every domain, zero the refcount and the diagnostic counters.
+
+Driven from userspace by [`tools/re/npu_reinit.c`](https://github.com/oRKLLM/ork-driver/blob/main/tools/re/npu_reinit.c)
+in ork-driver.
+
+### It must ABORT, not refuse — this was got wrong first
+
+The first cut returned `-EBUSY` whenever any core had a job. That made it useless for its only
+purpose: a device in the bad state almost always HAS a stuck job — that is what being stuck means — so
+it refused at exactly the moment it was needed. Measured: idle device -> `ok`; degraded device ->
+`-EBUSY`. The fix reaps first (`rknpu_reap_all_cores()`, the driver's own `timeout_clean` path, which
+aborts the jobs and releases their references), then re-checks; `-EBUSY` now only comes back if a job
+SURVIVES the reap, which is a truthful answer rather than an unhelpful one.
+
+### Measured
+
+| step | result |
+|---|---|
+| REINIT on an idle device | `ok`, counters zeroed |
+| accumulation over 3 runs | `premature_zero` 29 -> 57 -> 96 |
+| REINIT on the degraded device | **`ok`** (was `-EBUSY` before the fix) |
+| state afterwards | `premature_zero=0 underflow=0 map_n=0` |
+| next run, **no reboot** | `rc=0`, prefill 7.18 tok/s, `createfail=0` |
+
+The counters then accumulate again from zero on the next run (`premature_zero=29`, `map_n=71`),
+confirming real state was reset rather than the display being cleared.
+
+### Caller contract
+
+The reinit changes IOVAs, so **every existing buffer AND every regcmd built against those IOVAs is
+invalid afterwards**. Run it between processes, not inside one. It is manual and explicit — nothing
+fires it automatically.
+
+**This is a workaround, not the fix.** The real repair is to stop the count reaching zero under live
+work: gate `get_and_switch()` on `refcount == 0` **and** no core having a job, or make the domain
+reference per-job. See #387.
+
+Not separately cherry-pickable (it uses the reap helper introduced alongside change 9), so the
+authority is [`99-ALL-current-state.patch`](attachments/kernel-patches/99-ALL-current-state.patch).
+
+---
+
 ## The fence kernel (`6.1.115-vendor-rk35xx-fence`, 2026-08-25)
 
 Built ON THE SBC (`~/kbuild/linux-rockchip`), armbian/linux-rockchip @ `1cd878b3ac49`, changes 1+2+3+4+5,
