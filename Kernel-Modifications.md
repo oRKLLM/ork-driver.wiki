@@ -1057,3 +1057,45 @@ monitoring, no missing-interrupt logic, just a 500 ms `drm_sched` timeout
 (`rocket_job_timedout()` -> `rocket_reset()` -> restart the scheduler). So mainline offers no
 evidence that the RK3588 dispatch stall is a known silicon behaviour — it simply treats
 "unfinished in 500 ms" as generic failure.
+
+---
+
+## Change 21 — audit: every remaining `iommu_get_domain_for_dev()` caller (4 more stale-domain bugs)
+
+**Files:** `drivers/rknpu/{rknpu_gem.c,rknpu_reset.c,rknpu_iommu.c,include/rknpu_iommu.h}`
+**Patch:** [`attachments/15-live-domain-audit.patch`](attachments/15-live-domain-audit.patch)
+**Kernel build:** `#52` (2026-08-27). **Validated:** board `make test` ALL TESTS PASSED, 0 sentinel misses.
+
+Change 18 made `iommu_get_domain_for_dev()` a **known-bad accessor** in this driver: with the IOMMU
+core out of the switch path it reports the group's DEFAULT domain (domain 0), never the live one.
+Change 20 fixed one caller. This is the exhaustive sweep of the rest.
+
+| site | what it did | verdict |
+|---|---|---|
+| `rknpu_iommu.c` `init_domain()` | captures domain 0 at init | **correct** — at init the core's domain IS domain 0 |
+| `rknpu_gem.c:75` | `iommu_flush_iotlb_all()` after a map | **WRONG** — flushed domain 0's IOTLB, leaving stale translations for pages just mapped into domain N |
+| `rknpu_gem.c:504` | `iommu_map()` target, SRAM/NBUF cache buffers | **WRONG** — mapped the cache buffer into domain 0 |
+| `rknpu_gem.c:657` | matching `iommu_unmap()` | **WRONG** — unmapped from domain 0 |
+| `rknpu_reset.c` per-core reset | detach/attach re-establish | **WRONG — the twin of the Change 20 bug, which that change missed** |
+
+The per-core one matters most: it is the path `RKNPU_ACT_RESET_CORE` and the progress watchdog drive,
+so it fires during exactly the multi-domain runs under investigation. Change 20 fixed the
+device-wide `rknpu_soft_reset()` and left its per-core counterpart carrying the identical bug.
+
+Fix: `rknpu_live_domain()` is exported as `rknpu_iommu_live_domain()` (declared in
+`include/rknpu_iommu.h` with a comment stating why the core accessor must not be used), the three
+gem sites use it, and the per-core reset uses `rk_iommu_reprogram()` exactly as Change 20 does.
+
+### These are real bugs, but they are NOT the multi-domain stall
+
+Benched on #52, 1.5B Q8_0, same configuration as #51:
+
+| mode | rc | stalls | swtmo | errno=110 | perf |
+|---|---|---|---|---|---|
+| multi | 124 | 21 | 0 | 20 | — |
+| multi | 124 | 21 | 0 | 20 | — |
+| **pinned** | **0** | **0** | **0** | **0** | **219.94 tok/s** |
+
+Byte-identical to #51. So the "another live-domain divergence" hypothesis is **weakened, not
+confirmed**: four genuine instances of that exact class were found and fixed, and the stall did not
+move. Recorded so the next investigation does not re-run this reasoning.
