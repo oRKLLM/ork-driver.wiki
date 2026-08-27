@@ -8,7 +8,7 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
-### 2026-08-27 — ★★★ Multi-domain made SAFE (4 kernel changes, 2 silent-corruption classes killed) — the dispatch stall survives all of it
+### 2026-08-27 — ★★★ Multi-domain FIXED: the "dispatch stall" was a page-table mismatch, not silicon (6 kernel changes, 2 silent-corruption classes)
 **Kernel:** `6.1.115-vendor-rk35xx-fence` builds **#45 → #52** ([[Kernel-Modifications]] changes **18–21**).
 **ork-driver:** `657193c` `9c506a9` `05571c5` `32c9158` `5e2b7da` `cad6f2b` `10a9324` `2aebfd1`.
 **Knobs:** `ORK_PIN_DOM` `ORK_DOM_BASE` `ORK_DOM_WASH` `ORK_DOM_RAMP` `ORK_WARM_REPS` `ORK_SUBTRACE` ·
@@ -88,11 +88,34 @@ page table. **This is the THIRD consequence of ch.18**, and the one a `iommu_get
 grep structurally cannot find: the DMA API does it implicitly. Predicted-then-confirmed with zero
 code: imported + `ORK_PIN_DOM=0` (live == default) **PASSES**; imported + multi-domain **FAILS**.
 
-Fix is a genuine design choice (scope the `default_domain` override to the import window — but the
-map happens in DRM core before our hook; or map imports ourselves — but the attachment's own DMA-API
-mapping still burns domain-0 IOVA, the very cap multi-domain exists to escape). Options and
-trade-offs in `DOORBELL_STALL_WIP.md`; **not to be picked blind — ch.18 was chosen unilaterally and
-produced three downstream bugs in this subsystem.**
+**★★★ FIXED same day (kernel ch.22, build #54; ork-driver `4f8db7f`).** Two halves, because the sg is
+mapped in two places that both got the domain wrong. **(a)** `dma_buf_map_attachment()` runs inside
+DRM core's `PRIME_FD_TO_HANDLE`, before any rknpu hook, and maps through the DMA API → domain 0. The
+`.gem_prime_import` wrapper is the interception point: scope an override of the core's default domain
+to that one call (and to the matching unmap at destroy), under `domain_lock`, restored immediately —
+**not** the vendor's permanent overwrite, whose exposure was that any core path reattaching "the
+default" used a domain the driver might free. **(b)** `PRIME_FD_TO_HANDLE` carries **no domain** at
+all, and the later `MEM_CREATE` does not re-map an existing handle — so a new switch-only action
+`RKNPU_ACT_SET_DOMAIN` is issued before the PRIME ioctl in both import paths, putting the mapping
+where the weight will be used.
+
+**The multi-domain bench, failing since the start of this investigation, now passes:**
+
+| | rc | stalls | errno=110 | prefill |
+|---|---|---|---|---|
+| every kernel #45–#53 | 124 | 21 | 20 | — |
+| **#54** | **0** | **0** | **0** | **219.09 / 217.88 tok/s** |
+| pinned (reference) | 0 | 0 | 0 | 218.30 tok/s |
+
+**Multi-domain now matches single-domain performance exactly**, output coherent, `make test` green
+with 0 sentinel misses. **The "dispatch stall" was never silicon** — it was a page-table mismatch,
+and the register archaeology that chased it (task counter, `task_ctrl`, `status` bits, interrupt
+masks) was chasing a symptom of software the whole time.
+
+**Seventh lesson, the expensive one:** `vm_kbuild.sh` installed the PREVIOUS image after a failed
+build, so the board booted a stale kernel while the log said "installed" — a compile error in this
+very fix was briefly scored as "the fix does not work". It now aborts on a failed build. **Never let
+a build failure fall through to a deploy step; a stale binary reads as a clean negative.**
 
 **Mainline cross-reference (`accel/rocket`).** `rocket_core_reset()` does **no IOMMU work at all** —
 only reset-line assert/deassert; rknpu entangles an IOMMU detach/attach with the hardware reset, and
