@@ -1,5 +1,11 @@
 # NPU Quirks & Gotchas
 
+> **Vendor-driver behaviour lives on its own page: [[Vendor-Kernel-Behaviour]].** This page is
+> silicon/regcmd behaviour; that one is the shipped `rknpu` driver's own contracts and defects
+> (IOMMU domains, imports, reset, refcounts). Several "hardware stalls" turned out to be entries
+> there — in particular, *job committed / task counter 0x0 / no interrupt* has never once been silicon.
+
+
 Hardware and `rknpu`-driver behaviours that are **silent, order-dependent, or counter-intuitive** — the kind that corrupt output or wedge the NPU without an obvious error, and that a fresh reader would otherwise re-derive the hard way. Each entry: the symptom, the root cause, and the guard ork-driver applies.
 
 > Scope note: perf-tuning levers live in the [Optimization Roadmap](Optimization-Roadmap); register/encoding detail lives in the [regcmd ISA Reference](regcmd-ISA-Reference); userspace safety layers in [Robustness & Defensive Guards](Robustness-and-Defensive-Guards). This page is for *"you must do X first or it breaks, and nothing tells you"* traps.
