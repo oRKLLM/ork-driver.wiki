@@ -65,7 +65,10 @@ bytes** (600 cycles at **1024 MiB** across 2 domains, bit-exact — the bench's 
 warmup depth (2/3/4) · ping-pong (0x5 vs 0x1) · sacrificial ops at **every** position, count and core
 mask (`ORK_DOM_WASH`, `ORK_DOM_RAMP`, post-`ACT_RESET` drain) · drain on/off · submit timeout
 3 s→60 s (identical, wall time scaling with the timeout) · `switch_reset` full-vs-light ·
-`task_ctrl` readback · `status` bit `0x2000`.
+`task_ctrl` readback · `status` bit `0x2000` · **deferred GEM reclaim** (queue objects whose destroy
+bailed, drain them when the domain becomes reachable — 4 runs, `deferred=20 reclaimed=0` every time:
+reclaim needs a switch into the very domain that is unreachable, so it can never fire in the failure
+it was written for; kept for the visibility, it recovers nothing).
 
 **Still open — the one structural difference left.** The bench names it in its own failure line:
 `weight[K=1536 N=1536 dom=2 imported=1]`. Its weights are **dma-buf imports**; every passing probe
