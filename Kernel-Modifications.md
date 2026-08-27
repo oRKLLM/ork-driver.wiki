@@ -1157,3 +1157,39 @@ bit-exact while dma-buf imports failed at **cycle 0**, and imports passed when p
 `vm_kbuild.sh` used to install the PREVIOUS image after a failed build, so the board booted a stale
 kernel while the log said "installed". A compile error in this very fix was briefly scored as "the
 fix does not work". It now aborts instead (ork-driver `4f8db7f`).
+
+---
+
+## Change 23 — the progress watchdog is a DEVELOPER tool: default off
+
+**File:** `drivers/rknpu/rknpu_drv.c` · **Patch:** [`attachments/17-watchdog-default-off.patch`](attachments/17-watchdog-default-off.patch)
+**Kernel build:** `#55` (2026-08-27).
+
+`rknpu_wd_period_us` defaulted to `10000`, so stall detection re-armed on every boot. It was written
+to chase "job committed, PC task counter `0x0`, no interrupt" — which turned out to be **our own**
+multi-domain page-table bugs (changes 20–22), not hardware. Mainline `accel/rocket` carries no stall
+detection at all and does not need any.
+
+With those fixed the watchdog should never fire, so leaving it armed only buys a 100 Hz timer and the
+risk of **misreading a slow-but-healthy job**: the threshold is `wd_samples * wd_period_us` ≈ 120 ms,
+and a cold weight-DMA can exceed that and still complete bit-exact (measured — several detections per
+suite run with every output bit-exact).
+
+It stays valuable for developers, because a wedge-prone shape can still hang the NPU and a hang costs
+a reboot — or, for wide 27B prefill, a **physical SPI reflash**. So it is opt-in, in two stages:
+
+```sh
+echo 10000 > /sys/module/rknpu/parameters/wd_period_us   # detect + log
+echo 2000  > /sys/module/rknpu/parameters/wd_abort_ms    # AND fail the submit (opt-in on top)
+```
+
+`wd_abort_ms` was already 0 by default — abort is the dangerous half and stays strictly opt-in on top
+of detection. The counters (`cnt_commit`/`cnt_done`/`cnt_irq`) remain always-on and free; they are
+what actually localised the bug this was built for.
+
+Recovery mechanisms stay armed (`dom_reclaim=1`, `switch_escalate=3`) — unlike detection, they only
+act on a failure that has already happened.
+
+**Validated:** kernel #55, board `make test` **ALL TESTS PASSED**, 0 sentinel misses. Note a dmesg
+"0 stalls" is now trivially true with detection off; the evidence that nothing was dropped is the
+**0 sentinel misses**, a userspace guard that fires regardless of the kernel watchdog.
