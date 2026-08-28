@@ -10,7 +10,10 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ### 2026-08-28 — ★★★ Is the redesign necessary? A/B says YES: vendor+5-fixes cannot run multi-domain
 **Kernels:** `#56` (armbian base + only the five upstream fixes) vs `#57` (the full redesign).
-Same board, same workload, same session. **PR:** [rockchip-linux/kernel#388](https://github.com/rockchip-linux/kernel/pull/388).
+Same board, same workload, same session.
+**Outcome:** [#388](https://github.com/rockchip-linux/kernel/pull/388) (5 fixes only) was **closed**
+and replaced by [**#390**](https://github.com/rockchip-linux/kernel/pull/390), which carries those
+five plus the rework and closes [#387](https://github.com/rockchip-linux/kernel/issues/387).
 
 The redesign ([[Kernel-Modifications]] changes 18–23) had never been tested against the alternative:
 keep the vendor architecture and apply only the five reference-counting fixes. Both arms were built

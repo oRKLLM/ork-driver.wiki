@@ -6,7 +6,13 @@ shipped, independent of our patches. This is a distinct category from:
 - **[[NPU-Quirks]]** — silicon/regcmd behaviour (what the hardware does).
 - **[[Kernel-Modifications]]** — the changelog of *our* patches (what we changed and why).
 
-Read this before touching anything IOMMU-, submit- or reset-related in the driver. Several entries
+Read this before touching anything IOMMU-, submit- or reset-related in the driver.
+
+**Upstream status:** the fixes for §1–§5 below are proposed as
+[rockchip-linux/kernel#390](https://github.com/rockchip-linux/kernel/pull/390) (closes
+[#387](https://github.com/rockchip-linux/kernel/issues/387)); branch `rknpu-iommu-rework` in
+[`oRKLLM/rk3588-kernel`](https://github.com/oRKLLM/rk3588-kernel). If that lands, most of this page
+becomes history rather than a warning. Several entries
 below cost multiple days each, and most are invisible until you are already deep in a wrong theory.
 
 ---

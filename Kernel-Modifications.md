@@ -1196,38 +1196,42 @@ act on a failure that has already happened.
 
 ---
 
-## Where the kernel work actually lives (and what is NOT in git)
+## Where the kernel work lives
 
-**Read this before assuming anything is backed up.**
-
-| what | where | has git history? |
+| what | where | upstream |
 |---|---|---|
-| The five upstream-ready fixes | [`oRKLLM/rk3588-kernel`](https://github.com/oRKLLM/rk3588-kernel) branch `rknpu-iommu-fixes`, PR [rockchip-linux/kernel#388](https://github.com/rockchip-linux/kernel/pull/388) | **yes** — 5 commits on `develop-6.1` |
-| The multi-domain redesign + diagnostics (changes 18–23) | the SBC's working tree at `~/kbuild/linux-rockchip`, plus the patch attachments here | **NO** |
+| The five reference-counting / teardown fixes | [`oRKLLM/rk3588-kernel`](https://github.com/oRKLLM/rk3588-kernel) branch `rknpu-iommu-fixes` | PR [#388](https://github.com/rockchip-linux/kernel/pull/388) — **closed, superseded** |
+| Those five **plus** the multi-domain rework (changes 18–22) | same repo, branch `rknpu-iommu-rework` | PR [**#390**](https://github.com/rockchip-linux/kernel/pull/390) — **open**, closes [#387](https://github.com/rockchip-linux/kernel/issues/387) |
+| Diagnostics (watchdog, counters, probes — change 23 and friends) | the SBC working tree + attachment 18 below | not proposed upstream |
 
-The board tree is a **shallow (depth-1), detached-HEAD clone of armbian/linux-rockchip with 13
-uncommitted modified files and zero commits of our own**. There is no branch and no history. If that
-board is lost, the attachments on this page are the only copy — which is why
+Both branches are forks of the **vendor** tree (`rockchip-linux/kernel`, `develop-6.1`), not the
+armbian distro copy, so they carry correct history and can serve PRs.
+
+**#388 was closed in favour of #390** because the five fixes alone are *not sufficient* for
+multi-domain use — see the A/B in the [[Experiment-Log]] entry for 2026-08-28. #390 contains those
+five commits unchanged plus five more that take `rk_iommu_force_reset()` out of the switch path.
+
+### Build status of #390
+
+`drivers/iommu/` and `drivers/rknpu/` compile against `develop-6.1` with no errors and no warnings,
+and a full `Image` links with `rk_iommu_switch_domain` / `rk_iommu_reprogram` correctly exported.
+It has **not** been booted on `develop-6.1` itself — the runtime testing was on the armbian 6.1 tree,
+whose rknpu driver is byte-identical (0/0/0 differing lines in `rknpu_job.c`, `rknpu_gem.c`,
+`rknpu_reset.c`; 2 in `rknpu_iommu.c`), though its `rockchip-iommu.c` differs by 61 lines.
+
+Two pre-existing build failures in that tree with an armbian-derived config, neither caused by the
+series: `drivers/input/touchscreen/focaltech_touch` (`mm_segment_t`/`get_fs`) and a `modules_check`
+module name conflict.
+
+### Still only on the SBC
+
+The **diagnostics** and the **`rk3588s.dtsi` SRAM enabler** are not in either branch. The dtsi is
+excluded deliberately: it is unrelated to the domain work, and vendor vs armbian differ by 1442 lines
+there, so it must be re-derived rather than copied.
 [`attachments/18-full-working-tree-2026-08-27.patch`](attachments/18-full-working-tree-2026-08-27.patch)
-exists: one authoritative 13-file snapshot of the complete state (kernel `#55`), including
-`rk3588s.dtsi`, which **no earlier attachment covered**. Attachments 12–17 are per-change scoped
-diffs taken at different times, so they overlap and are not a clean applicable series.
+remains the one authoritative snapshot of the complete SBC state including the dtsi.
 
-### Why the redesign is not in the fork yet
-
-It was developed against **armbian**'s 6.1 tree, and the two trees differ where it matters:
-
-| file | vendor `develop-6.1` vs armbian | consequence |
-|---|---|---|
-| `drivers/rknpu/*.c` | 0–2 differing lines | ports cleanly (this is why PR #388 was straightforward) |
-| `drivers/iommu/rockchip-iommu.c` | **61** differing lines | the light switch needs a real port |
-| `arch/arm64/boot/dts/rockchip/rk3588s.dtsi` | **1442** differing lines | the SRAM enabler must be re-derived, not copied |
-
-So porting it is genuine work plus a vendor-tree build to verify, not a cherry-pick. Committing an
-unbuilt 2000-line port onto a base it was never compiled against would be worse than leaving it
-where it is and saying so.
-
-### The SRAM enabler (the piece with no prior backup)
+### The SRAM enabler (still not upstream)
 
 Gives the NPU the 956 KB `rkvdec0_sram` block, which is otherwise unused by the NPU:
 
