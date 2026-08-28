@@ -1231,13 +1231,28 @@ there, so it must be re-derived rather than copied.
 [`attachments/18-full-working-tree-2026-08-27.patch`](attachments/18-full-working-tree-2026-08-27.patch)
 remains the one authoritative snapshot of the complete SBC state including the dtsi.
 
-### The SRAM enabler (still not upstream)
+### The SRAM enabler — OPTIONAL, and not intended for mainstream
 
-Gives the NPU the 956 KB `rkvdec0_sram` block, which is otherwise unused by the NPU:
+**This is an opt-in experiment, not part of the NPU fixes.** It is unrelated to the multi-domain
+work, it is deliberately excluded from PR #390, and it should not be proposed upstream: it is a
+resource-allocation *policy* choice, not a defect fix — it takes on-chip SRAM away from the hardware
+video decoders. On a board doing inference that is a reasonable trade; as a general default it is not.
+
+**Its value is also unproven for our workload.** `ORK_SRAM_REGCMD` was A/B'd on 2026-08-26 and showed
+**no measurable effect**; an initial apparent win was a false positive caught by the A-B-A control.
+
+**Packaging caveat (open):** as carried on the SBC it is a patched `rk3588s.dtsi`, i.e. compiled into
+the kernel image — so it is NOT optional for anyone running that kernel. The correct form for an
+optional feature is a **device tree overlay** (`.dtbo`) enabled per board through `overlays=` in
+`armbianEnv.txt`: opt-in, reversible by removing one line, and it survives kernel package upgrades
+without carrying a patch. If this is ever shipped, it should be converted to an overlay first.
+
+What it does — gives the NPU the 956 KB `rkvdec0_sram` block, which is otherwise unused by the NPU:
 
 - `rknpu`: add `rockchip,sram = <&rkvdec0_sram>`
 - `rkvdec0` / `rkvdec1`: drop their `rockchip,sram` references
 - `syssram`: merge `rkvdec0_sram` (`0x0 0x78000`) and `rkvdec1_sram` (`0x78000 0x77000`) into a
   single `rkvdec0_sram` of `0x0 0xef000`
 
-Pairs with `CONFIG_ROCKCHIP_RKNPU_SRAM=y`. Reversible; it takes SRAM away from the video decoders.
+Pairs with `CONFIG_ROCKCHIP_RKNPU_SRAM=y`. (0x78000 = 480 KiB and 0x77000 = 476 KiB merge into
+0xef000 = 956 KiB.) Reversible, but only by rebuilding the kernel while it lives in the dtsi.
