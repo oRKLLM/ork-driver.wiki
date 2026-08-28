@@ -8,6 +8,55 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-08-28 — ★★★ Is the redesign necessary? A/B says YES: vendor+5-fixes cannot run multi-domain
+**Kernels:** `#56` (armbian base + only the five upstream fixes) vs `#57` (the full redesign).
+Same board, same workload, same session. **PR:** [rockchip-linux/kernel#388](https://github.com/rockchip-linux/kernel/pull/388).
+
+The redesign ([[Kernel-Modifications]] changes 18–23) had never been tested against the alternative:
+keep the vendor architecture and apply only the five reference-counting fixes. Both arms were built
+on the armbian tree — the rknpu driver is 0–2 differing lines from vendor `develop-6.1`, so "vendor
+architecture" is what the armbian tree already contains, and this avoids booting an untested
+vendor-tree kernel on a board whose recovery needs SSH.
+
+| | Arm A: vendor + 5 fixes (#56) | Arm B: redesign (#57) |
+|---|---|---|
+| `dom_scale_probe` native, multi-domain | PASS | PASS |
+| `dom_scale_probe` **imported**, multi-domain | **PASS** | PASS |
+| `orkd_dom_api` standalone | PASS | PASS |
+| **1.5B multi-domain bench** | **rc=124, 20 × errno=110 — FAIL** | **rc=0, 0 errors, 216.94 tok/s** |
+| bench repeat | **took the board down** | — |
+| pinned (control) | rc=0, 213.06 tok/s | rc=0, 218.61 tok/s |
+
+**The probes pass on both arms — only the real workload discriminates.** Worth remembering: a probe
+that reproduces a defect is not the same as a probe that can *clear* one.
+
+**Why Arm A dies** (persistent NVMe log, previous boot):
+
+```
+rk_iommu fdab9000.iommu: Error during raw reset. MMU_DTE_ADDR is not functioning
+iommu driver failed to attach a compatible domain
+WARNING: CPU: 5 PID: 7555 at drivers/iommu/iommu.c:2116 __iommu_attach_group+0x9c/0xac
+Comm: ork_bench  Hardware name: Radxa ROCK 5B (DT)
+```
+
+The vendor switch is `iommu_detach_device()` + `iommu_attach_device()`, and
+`rk_iommu_attach_device()` → `rk_iommu_enable()` → **`rk_iommu_force_reset()`**. Under concurrent
+load the force-reset fails its DTE_ADDR readback, the attach then fails, and the core leaves the
+device attached to nothing. This is the mechanism the very first diagnostic patch (#patch30)
+suspected and that the light switch removes by never force-resetting on a switch.
+
+**So the redesign's purpose is now empirical, not theoretical:** it exists to take
+`rk_iommu_force_reset()` out of the domain-switch path. The five fixes are **necessary but not
+sufficient** — they remove the refcount wedge (swtmo 12 → 0, no more `mismatch domain`), and the
+force-reset failure is what remains.
+
+**Consequence for packaging:** the five fixes live entirely in `drivers/rknpu/`, which builds as a
+module, so they can ship as a **DKMS package** with no kernel replacement. The redesign touches
+`drivers/iommu/rockchip-iommu.c`, which is built-in — it requires shipping a kernel. That is a real
+cost, and this A/B is what justifies paying it.
+
+---
+
 ### 2026-08-27 — ★★★ Multi-domain FIXED: the "dispatch stall" was a page-table mismatch, not silicon (6 kernel changes, 2 silent-corruption classes)
 **Kernel:** `6.1.115-vendor-rk35xx-fence` builds **#45 → #52** ([[Kernel-Modifications]] changes **18–21**).
 **ork-driver:** `657193c` `9c506a9` `05571c5` `32c9158` `5e2b7da` `cad6f2b` `10a9324` `2aebfd1`.
