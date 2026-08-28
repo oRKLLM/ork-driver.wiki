@@ -1193,3 +1193,47 @@ act on a failure that has already happened.
 **Validated:** kernel #55, board `make test` **ALL TESTS PASSED**, 0 sentinel misses. Note a dmesg
 "0 stalls" is now trivially true with detection off; the evidence that nothing was dropped is the
 **0 sentinel misses**, a userspace guard that fires regardless of the kernel watchdog.
+
+---
+
+## Where the kernel work actually lives (and what is NOT in git)
+
+**Read this before assuming anything is backed up.**
+
+| what | where | has git history? |
+|---|---|---|
+| The five upstream-ready fixes | [`oRKLLM/rk3588-kernel`](https://github.com/oRKLLM/rk3588-kernel) branch `rknpu-iommu-fixes`, PR [rockchip-linux/kernel#388](https://github.com/rockchip-linux/kernel/pull/388) | **yes** — 5 commits on `develop-6.1` |
+| The multi-domain redesign + diagnostics (changes 18–23) | the SBC's working tree at `~/kbuild/linux-rockchip`, plus the patch attachments here | **NO** |
+
+The board tree is a **shallow (depth-1), detached-HEAD clone of armbian/linux-rockchip with 13
+uncommitted modified files and zero commits of our own**. There is no branch and no history. If that
+board is lost, the attachments on this page are the only copy — which is why
+[`attachments/18-full-working-tree-2026-08-27.patch`](attachments/18-full-working-tree-2026-08-27.patch)
+exists: one authoritative 13-file snapshot of the complete state (kernel `#55`), including
+`rk3588s.dtsi`, which **no earlier attachment covered**. Attachments 12–17 are per-change scoped
+diffs taken at different times, so they overlap and are not a clean applicable series.
+
+### Why the redesign is not in the fork yet
+
+It was developed against **armbian**'s 6.1 tree, and the two trees differ where it matters:
+
+| file | vendor `develop-6.1` vs armbian | consequence |
+|---|---|---|
+| `drivers/rknpu/*.c` | 0–2 differing lines | ports cleanly (this is why PR #388 was straightforward) |
+| `drivers/iommu/rockchip-iommu.c` | **61** differing lines | the light switch needs a real port |
+| `arch/arm64/boot/dts/rockchip/rk3588s.dtsi` | **1442** differing lines | the SRAM enabler must be re-derived, not copied |
+
+So porting it is genuine work plus a vendor-tree build to verify, not a cherry-pick. Committing an
+unbuilt 2000-line port onto a base it was never compiled against would be worse than leaving it
+where it is and saying so.
+
+### The SRAM enabler (the piece with no prior backup)
+
+Gives the NPU the 956 KB `rkvdec0_sram` block, which is otherwise unused by the NPU:
+
+- `rknpu`: add `rockchip,sram = <&rkvdec0_sram>`
+- `rkvdec0` / `rkvdec1`: drop their `rockchip,sram` references
+- `syssram`: merge `rkvdec0_sram` (`0x0 0x78000`) and `rkvdec1_sram` (`0x78000 0x77000`) into a
+  single `rkvdec0_sram` of `0x0 0xef000`
+
+Pairs with `CONFIG_ROCKCHIP_RKNPU_SRAM=y`. Reversible; it takes SRAM away from the video decoders.
