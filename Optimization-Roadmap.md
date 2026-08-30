@@ -689,13 +689,12 @@ knobs; ork-driver `f968b56`, fork `diverged-history` `58f52c75f`).
   header is a header-local *definition* that satisfies includers (`ork__spine_unit_loop`); and typedefs /
   preprocessor lines are skipped (`ork_slice_caps` is a struct tag, not a function). Verified on both BSD and
   GNU `sed`/`grep`: clean at 286 declared / 476 defined, and rc=1 when the stub is removed.
-- 🔶 **`dom_dirty` is int4-only.** Set at the two int4 doorbell drop sites (one gated `mc_dt == DT_I4`), so an
+- ✅ **`dom_dirty` is int4-only** *(fixed 2026-08-30, `5751e06`)*. Set at the two int4 doorbell drop sites (one gated `mc_dt == DT_I4`), so an
   **int8/fp16** doorbell drop never arms `ork_dom_flush_if_dirty` — a stuck job can still stall the next
   `switch iommu domain` for the full 60 s. Latent only because the per-domain attention pool removed the
   switching that exposed it.
-  **Fix written, NOT hardware-validated** — branch `wip/dom-dirty-dtype-agnostic` (`2f4a405`); the board
-  wedged before `make test` returned a result, so it must not be fast-forwarded into `main` until a board
-  run passes and `tests/sbc_attest.txt` is refreshed in the same commit (all four files are `ATTEST_SRCS`).
+  **Landed and board-validated** on `6.1.115-vendor-rk35xx-fence` (`make test` ALL TESTS PASSED, attest
+  refreshed in the same commit).
   **The finding that makes this more than a one-word change:** simply arming the flag for int8/fp16 would be
   *worse than the bug*. `rknpu_job_timeout_clean` reaps a job only once it has aged past **its own** submit
   timeout, and the doorbell dtypes differ by **40×** — int4 submits bounded (`orki_i4_submit_tmo_ms`, ~1500 ms)
