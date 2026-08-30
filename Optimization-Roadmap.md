@@ -689,13 +689,25 @@ knobs; ork-driver `f968b56`, fork `diverged-history` `58f52c75f`).
   header is a header-local *definition* that satisfies includers (`ork__spine_unit_loop`); and typedefs /
   preprocessor lines are skipped (`ork_slice_caps` is a struct tag, not a function). Verified on both BSD and
   GNU `sed`/`grep`: clean at 286 declared / 476 defined, and rc=1 when the stub is removed.
-- ⬜ **`dom_dirty` is int4-only.** Set at the two int4 doorbell drop sites (one gated `mc_dt == DT_I4`), so an
+- 🔶 **`dom_dirty` is int4-only.** Set at the two int4 doorbell drop sites (one gated `mc_dt == DT_I4`), so an
   **int8/fp16** doorbell drop never arms `ork_dom_flush_if_dirty` — a stuck job can still stall the next
   `switch iommu domain` for the full 60 s. Latent only because the per-domain attention pool removed the
   switching that exposed it.
+  **Fix written, NOT hardware-validated** — branch `wip/dom-dirty-dtype-agnostic` (`2f4a405`); the board
+  wedged before `make test` returned a result, so it must not be fast-forwarded into `main` until a board
+  run passes and `tests/sbc_attest.txt` is refreshed in the same commit (all four files are `ATTEST_SRCS`).
+  **The finding that makes this more than a one-word change:** simply arming the flag for int8/fp16 would be
+  *worse than the bug*. `rknpu_job_timeout_clean` reaps a job only once it has aged past **its own** submit
+  timeout, and the doorbell dtypes differ by **40×** — int4 submits bounded (`orki_i4_submit_tmo_ms`, ~1500 ms)
+  while int8/fp16 submit with `orki_mm_timeout_ms` (**60000 ms** default). The flush's wait was hard-coded to
+  the int4 number, so an int8 drop would wait 1.7 s, find nothing reapable, clear `dom_dirty`, and let the
+  switch wedge anyway — with the defect now *invisible*. The wait therefore has to be keyed to the dropped
+  job's recorded timeout (new `dom_dirty_ms`, capped by `ORK_DOM_REAP_MAX_MS`); int4's proven path is unchanged.
+  Also corrects the `internal.h` comment claiming `ACT_RESET` "aborts+clears stuck jobs" — `domain.c` states
+  the opposite ("ACT_RESET can't") and is the version that actually worked.
 
 **B. Discoverability**
-- ⬜ **The GDN verdict is invisible from `main`** — `grep -i gdn OPS_REGISTRY.md AGENTS.md` = **0 hits**; it
+- ✅ **The GDN verdict is invisible from `main`** *(fixed 2026-08-30, `c425f00`)* — `grep -i gdn OPS_REGISTRY.md AGENTS.md` = **0 hits**; it
   lives only on branch `feat/gdn` (`GDN_ON_NPU_WIP.md`). A fresh investigation on 2026-08-19 nearly rebuilt
   `ork_gdn_scan_f32` from scratch before finding it. Add a registry row pointing at the branch. (Recap: the
   on-NPU GDN scan is coherent and byte-identical end-to-end but **1.9× slower (0.8B Q8) → 4.8× (9B Q4)** than
@@ -703,6 +715,14 @@ knobs; ork-driver `f968b56`, fork `diverged-history` `58f52c75f`).
   the scan** that ggml's solve-free per-token recurrence never pays; plus small-matmul submit overhead; plus
   **no scale crossover** — GDN state is a cache-resident 128×128/head, unlike Mamba-2's memory-bound recurrence
   that gave SSM its 2×.)
+  **Done — and the gap was wider than this item recorded.** The registry had no *sequence-scan section at all*,
+  so `ork_ssm_scan_f32` was missing too, despite being on `main`, default-on above the fork's `nh>=64` gate
+  (`ggml-ork.cpp:9844`), and covered by `test_ssd_chunk_npu` in `make test`. Both now have rows: **Mamba-2/SSD
+  = PROVEN** (byte-coherent, ~2x at Q8_0 2.7B) and **GDN = WIP** (coherent, loses ~1.9x@0.8B / ~4.8x@9B). They
+  are deliberately two rows: the SSD result does **not** transfer — GDN's chunked form adds a CPU UT-solve
+  (38% of scan) the CPU recurrence skips, and its state fits cache, so there is no crossover to cross.
+  `check-registry` rejected the first draft for citing `test_gdn_chunk_npu`, which lives on `feat/gdn` and
+  cannot be run from `main`; the row was reworded to say it has no probe in this tree rather than exempted.
 - ⬜ Fold the two scratch WIP docs in the fork (`NF4_ROUTE_WIP.md`, `FP16_BMM_DOMAIN_WIP.md`) into wiki pages,
   then delete them (AGENTS: don't commit stale scratch). Also unpublished: experiment-log entries for
   big+little (PARITY), int4 expert-coalesce (1.6× at the matmul, unwired), GPTQ (unvalidated, task #56 — now
