@@ -3,7 +3,7 @@
 What each precision datapath implements, and — the part that matters — **which blanks are real**.
 
 Generated from the source tree by `tools/precision_matrix.sh` (`make matrix`); the same table is in
-README.md. Function counts: `i8=179  f16=65  i4=62  i16=22`.
+README.md. Function counts: `i8=167  f16=73  i4=74  i16=22`.
 
 | capability | i8 | f16 | i4 | i16 |
 |---|:--:|:--:|:--:|:--:|
@@ -11,8 +11,8 @@ README.md. Function counts: `i8=179  f16=65  i4=62  i16=22`.
 | output stage (requant) | ✅ | ✅ | — | ✅ |
 | fused-act output stage | ✅ | — | — | — |
 | pack weights | ✅ | ✅ | ✅ | — |
-| load / .orkpack persist | ✅ | — | ✅ | — |
-| zero-copy import / adopt | ✅ | — | ✅ | — |
+| load / .orkpack persist | ✅ | ✅ | ✅ | — |
+| zero-copy import / adopt | ✅ | ✅ | ✅ | — |
 | quantise from f32 | ✅ | — | ✅ | — |
 | run — single core | ✅ | ✅ | ✅ | — |
 | run — multicore | ✅ | ✅† | ✅ | — |
@@ -47,7 +47,7 @@ blanks by *why*:
 |---|---|
 | **int4 — every SDP/activation row** (fused-act stage, fused matmul+activation, SDP activations, elementwise mul/add, per-channel multiply, requant output stage) | RK3588 is **W8A8 or W4A4 symmetric**; W4A8 is not a hardware mode. int4 activations are int4, and the SDP LUT op consumes int8/int16 — so there is no int4 activation path to write. See `npu-int4-datapath-symmetric` and the Exp log. |
 | **int16 — pack / load / import / quantise from f32 / slice / fold / KV** | int16 is the **activation** precision, the accuracy tier between int8 and fp16 for SDP ops. It is not a weight-storage tier: nothing packs int16 weights, so none of the weight-side machinery applies. |
-| **fp16 — .orkpack persist, zero-copy import, quantise from f32** | the on-disk pack format is int8/int4. fp16 weights are transient (attention operands, dynamic GEMM), not resident, so there is nothing to persist or import. |
+| **fp16 — quantise from f32** | fp16 is not a quantised tier: f32 → fp16 is a cast, not a fit, so there is no quantiser to write. Persist and zero-copy import are **no longer blanks** — see "Corrected 2026-08-30" below. |
 | **int8 — MoE expert coalescing** | experts are packed NF4/int4 by the auto-profile, so the coalesced-expert path is int4's by construction. |
 
 ### Genuinely open — someone could implement these
@@ -85,3 +85,59 @@ AGENTS.md §"Documentation review on every commit". If the matrix is ever load-b
 orientation, the fix is not better names (they cannot express "one function, two dtypes" at all) but
 probe-anchoring it like `OPS_REGISTRY.md`: a cell is ✅ because a test drives that dtype through the public
 API, which is blind to which file implements it and claims "proven on hardware" instead of "a symbol exists".
+
+---
+
+## Corrected 2026-08-30 — fp16 persist and import are no longer blanks
+
+This page previously carried the blanks as *by design*:
+
+> **fp16 — .orkpack persist, zero-copy import, quantise from f32** — the on-disk pack format is
+> int8/int4. fp16 weights are transient (attention operands, dynamic GEMM), not resident, so there is
+> nothing to persist or import.
+
+The last clause was **wrong**, and wrong in the direction this page warns about: it explained a gap as
+a design decision when it was a missing implementation. fp16 weights are packed NPU-resident tiles
+exactly like int8 ones, and `ork_w_dump` has always been dtype-agnostic — so the *write* half worked
+and only the read-back was absent. [ork-driver#1](https://github.com/oRKLLM/ork-driver/issues/1)
+identified it; `7d515bf` closed it with `ork_f16_mm_load` / `ork_f16_mm_load_import`.
+
+Two cells flip. The "quantise from f32" blank stays, and its real reason is narrower than the old
+note: f32 → fp16 is a **cast, not a fit**, so there is no quantiser to write.
+
+### One cell is now over-reported, and the classifier cannot fix it
+
+`zero-copy import / adopt` reads ✅ for f16, but that row conflates two different things:
+
+| | dma-buf import (`*_load_import`) | daemon adopt (`ork_i8_mm_import` → `ORKD_IMPORT`) |
+|---|:--:|:--:|
+| i8 | ✅ | ✅ |
+| **f16** | ✅ | **—** |
+| i4 | ✅ | — |
+
+fp16 has the import; it does not have the daemon-routed adopt, because `ORKD_IMPORT` is int8-hardcoded
+end to end (wire struct, `orkd_handle_import`, `orkd_import_i8`). Supporting fp16 there is an orkd
+**protocol** change, not a driver addition. int4 is in the same position, so the row over-reports for
+both — it always did, and adding fp16 to it just made that visible.
+
+The generator classifies by the dtype token in a symbol name, so it cannot split a row whose two
+halves share a naming pattern. This is precisely the failure the page's own closing note describes:
+*"the fix is not better names (they cannot express 'one function, two dtypes' at all) but
+probe-anchoring it like `OPS_REGISTRY.md`."* Recorded here rather than silently accepted.
+
+### Verification
+
+`test_f16_load` (in `make test`) asserts the property that matters for a persist format: a loaded
+weight computes **bit-identical** output to the packed weight it came from — exact equality, not a
+tolerance, since both run the same kernel on the same tiles. Shapes are chosen so a plausible-but-wrong
+un-tiler diverges rather than merely degrading:
+
+```
+M=8 K=512   N=64     blob=    64 KB : load bit-exact, load_import bit-exact   single tile
+M=8 K=4096  N=64     blob=   512 KB : load bit-exact, load_import bit-exact   K-slice (Sk=2)
+M=8 K=512   N=16384  blob= 16384 KB : load bit-exact, load_import bit-exact   wide-N (Sn=2, Sn-major walk)
+M=8 K=1568  N=80     blob=   248 KB : load bit-exact, load_import bit-exact   non-pow2 K, partial page pad
+```
+
+It also checks that a wrong-size blob is refused rather than mis-sliced — the failure mode a
+size-tolerant loader would turn into silent garbage.
