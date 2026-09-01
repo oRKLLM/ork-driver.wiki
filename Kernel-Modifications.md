@@ -1256,3 +1256,60 @@ What it does — gives the NPU the 956 KB `rkvdec0_sram` block, which is otherwi
 
 Pairs with `CONFIG_ROCKCHIP_RKNPU_SRAM=y`. (0x78000 = 480 KiB and 0x77000 = 476 KiB merge into
 0xef000 = 956 KiB.) Reversible, but only by rebuilding the kernel while it lives in the dtsi.
+
+---
+
+## What the board is actually running — `#59` (2026-09-01)
+
+**Record this with any measurement.** The board runs a locally-built kernel that is **ahead of every
+merged branch**, and that has been a hidden variable in this project before. As of 2026-09-01:
+
+```
+6.1.115-vendor-rk35xx-fence #59 SMP Tue Sep  1 02:29:04 UTC 2026
+```
+
+### It is NOT any PR branch
+
+The build source is the **board's own tree** (`~/kbuild/linux-rockchip`), which `tools/util/vm_kbuild.sh`
+syncs *from the board* into the build VM. That tree is the **diagnostic** tree: ~49 numbered hunks
+(`#patch29`–`#patch70`, `#patchB1`–`#patchB12`), most of which exist in **neither** `develop-6.1` nor the
+clean fork branches. `oRKLLM/rk3588-kernel`'s branches carry only the upstreamable subset.
+
+So: **a result measured on `#59` is not a result about any PR.** Two consequences worth stating plainly:
+
+- Nothing here is merged to `develop-6.1`. `rknpu-job-list-uaf` (PR #2, issue #1) and
+  `rknpu-null-domain-guard` (PR #4, issue #3) are both open.
+- The reverse also holds: the fork branches contain a *cleaner* form of some fixes than the board. The
+  null-domain guard is the example — the board reached it as `#patch33/34`, and the fork branch reworks it
+  into a single `rknpu_iommu_cookie()` accessor.
+
+### The delta that matters for #59 vs #58
+
+| hunk | what | where it lives |
+|---|---|---|
+| `#patch67` | unlink an aborted job from the core `todo_list` before freeing it | PR #2 (as a rewritten commit) |
+| `#patch68` | NULL-guard `iommu_flush_iotlb_all()` in `rknpu_gem_create()` | PR #4 |
+| `#patch33/34` | NULL-check the IOMMU cookie (map/unmap) | PR #4, reworked into one accessor |
+| `#patch69/70` | GEM-destroy bail counter + deferred reclaim of objects whose destroy could not switch domains | **neither** — another agent's in-progress work, present in the board tree |
+
+**`#patch69/70` are not mine and are not in either PR.** They were already in the board tree when `#59`
+was built, and because the build syncs from the board, `#59` carries them. I did **not** verify whether
+`#58` also had them, so `#58` → `#59` should not be treated as a clean single-variable step.
+
+### The trap this documents
+
+`vm_kbuild.sh` builds from the *board's* tree, not from a git branch. So any edit another agent leaves in
+`~/kbuild/linux-rockchip` is silently included in the next kernel anyone builds, and attributed to
+whatever that person thought they were testing. Before treating a kernel build as validating a specific
+change, diff the board tree against the branch you think you are testing — the patch markers
+(`grep -ohE "#patch[0-9A-Za-z]+" drivers/rknpu/*.c drivers/iommu/rockchip-iommu.c | sort -u`) are the
+cheapest inventory.
+
+### Validation status of `#59`
+
+ork-driver `make test` **ALL TESTS PASSED**, 0 oops, 0 null-domain warnings. That covers the composite
+tree, not the PRs in isolation. Neither reported crash was reproduced — both need a submit or a teardown
+racing a domain switch, which the suite does not construct.
+
+`ramoops`/pstore **is** now registered on this board (`pstore: Registered ramoops as persistent store
+backend`), so the next panic should survive the reboot rather than needing netconsole to catch it.
