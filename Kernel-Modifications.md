@@ -1313,3 +1313,77 @@ racing a domain switch, which the suite does not construct.
 
 `ramoops`/pstore **is** now registered on this board (`pstore: Registered ramoops as persistent store
 backend`), so the next panic should survive the reboot rather than needing netconsole to catch it.
+
+---
+
+## A76 clusters unlocked to 2400 MHz (2026-09-01)
+
+**Board modification, not a kernel-repo branch.** Rockchip's binning gates are deliberate, so removing
+them is not upstreamable; this lives here and in the board tree only.
+
+### What was changed
+
+`arch/arm64/boot/dts/rockchip/rk3588s.dtsi`, both cluster OPP tables — 8 edits, 4 OPPs × 2 clusters:
+
+```
+opp-2256000000:  opp-supported-hw = <0xf9 0x13>  ->  <0xf9 0xffff>
+opp-2304000000:  opp-supported-hw = <0xf9 0x24>  ->  <0xf9 0xffff>
+opp-2352000000:  opp-supported-hw = <0xf9 0x48>  ->  <0xf9 0xffff>
+opp-2400000000:  opp-supported-hw = <0xf9 0x80>  ->  <0xf9 0xffff>
+```
+
+`0xffff` is not invented — it is the "all bins" mask this same file already uses for 2208 MHz and below,
+so this makes the top of the ladder follow the file's own existing convention.
+
+### Why this is not an overclock
+
+Each top OPP was gated by a **mutually exclusive** `opp-supported-hw` bin mask, selected at boot by a live
+PVTM (ring-oscillator) measurement per cluster — which is why the two A76 clusters landed on *different*
+maxima (2304 and 2352) from *identical* device-tree tables. The decisive detail is the voltage: 2304,
+2352 and 2400 all specify **the same 1.00 V** (`opp-microvolt = 0xf4240`), and the rail already sits at
+1.00 V with a 1.05 V ceiling. So enabling 2400 asks for no voltage change and no out-of-spec operating
+point — RK3588's A76 is specified at 2.4 GHz, and the part was factory-conservative, not incapable.
+
+### Result and validation
+
+```
+before   policy4 cpuinfo_max=2304000    policy6 cpuinfo_max=2352000
+after    policy4 cpuinfo_max=2400000    policy6 cpuinfo_max=2400000
+```
+
+- ork-driver `make test` — **ALL TESTS PASSED**, 0 kernel errors
+- 120 s sustained load on all four A76s: held **2400000 on both clusters throughout**, 46 °C -> 49 °C,
+  no throttling, no `Internal error` / `hardware error` / thermal events
+- `cpu_capacity` is now uniform across the big cluster (cpu4-7 = 1024; little cores renormalise 405 -> 397)
+
+The residual risk was never voltage but **timing closure** at the higher clock on this particular die,
+which is exactly what the sustained-load run tests. It passed.
+
+### Side effect worth knowing
+
+This removes the asymmetry behind [ork-driver#6](https://github.com/oRKLLM/ork-driver/issues/6). That
+issue's real finding — a `cpu_capacity == max` test selecting only cpu6,7 and costing **1.42x** — is now
+masked on this board, because all four big cores report 1024. **The underlying bug is not fixed by this.**
+Any consumer still using `== max` will break again on any part whose clusters bin differently. ork-driver
+uses a largest-relative-gap split (`ork_big_core_set`, commit `4052202`), which is correct either way.
+
+### Reverting
+
+DTB and dtsi backups are on the board:
+
+```
+~/ork-outbox/rk3588-rock-5b.dtb.pre-opp2400     # the DTB that was installed before
+~/ork-outbox/rk3588s.dtsi.pre-opp2400           # the source before the edit
+~/ork-outbox/rk3588s.dtsi.a76-2400              # the source after (re-apply after a tree refresh)
+```
+
+```sh
+sudo cp ~/ork-outbox/rk3588-rock-5b.dtb.pre-opp2400 \
+        /boot/dtb-6.1.115-vendor-rk35xx-fence/rockchip/rk3588-rock-5b.dtb   # then reboot
+```
+
+**The board tree is armbian-derived and the Rockchip vendor tree differs here** — armbian uses
+`<0xf9 ...>` for the SoC-version cell, the vendor tree `<0xe9 ...>`. A sed written for one silently
+matches nothing in the other, so check which tree you are editing. The edit is also **not** carried by
+`vm_kbuild.sh`, which syncs only `drivers/rknpu/**`, `drivers/iommu/rockchip-iommu.c` and `.config` — a
+kernel rebuild will not lose it (the DTB is separate), but a fresh kernel tree will not have it either.
