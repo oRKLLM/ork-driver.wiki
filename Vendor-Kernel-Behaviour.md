@@ -147,8 +147,22 @@ must keep it set.
 - **`MEM_CREATE errno=22` at low IOVA is a stuck domain refcount, not memory pressure.**
 - **A dmesg `NO TASK PROGRESS` line is a watchdog DETECTION** (120 ms threshold), not a failure. A
   cold weight-DMA can exceed it and still complete bit-exact.
-- **"Job committed, task counter `0x0`, no interrupt, no error" does NOT imply silicon.** Every
-  instance we chased turned out to be a page-table mismatch. Suspect the domain before the hardware.
+- **"Job committed, task counter `0x0`, no interrupt, no error" does NOT imply silicon.** It never has
+  been, in this project. But it is **not always a page-table mismatch either** — that was true of every
+  instance until 2026-09-03, and the rule as previously written ("every instance was a page-table
+  mismatch") sent this investigation down the wrong path for a while. The counterexample: an async
+  submit whose completion interrupt was **dropped because the block had been powered down under the
+  running job**, with the domains matching perfectly (`submit_dom == weight_dom`). See
+  *Kernel-Modifications* → `#patch73`.
+
+  Order to check, cheapest first:
+  1. `cat /sys/kernel/debug/rknpu/counters` — `unpow` nonzero means completions are being dropped;
+     `blocked_slow` nonzero means a core has an owner it will never release.
+  2. `dmesg | grep "NOT dispatching"` — names the stuck owner (flags, age, `int_cnt`, `run_cnt`).
+     `int_cnt` still 1 with `run_cnt` 0 means dispatched-but-never-completed, not a page-table problem.
+  3. Only then compare submit vs weight domain.
+
+  Suspect the domain before the hardware — but suspect job accounting before the domain.
 - **`job iommu domain id` vs `dev iommu domain id`** in the job-wait log is a cheap mismatch check —
   but it compares the driver's bookkeeping on both sides, not the hardware page table.
 - **Mainline `accel/rocket` has no stall detection at all** — no task-counter monitoring, no
