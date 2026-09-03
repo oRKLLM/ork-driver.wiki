@@ -1514,11 +1514,44 @@ its 4 call sites are switchable at zero cost with
 
 ### #patch72 — re-drive the queue after a soft reset
 
-**Not** the fix for the above, and it should not be recorded as one. It closes a **real but separate**
-hole: `rknpu_job_next()` bails out while `soft_reseting` is set, and nothing re-promotes the queue
-afterwards, so work can sit on `todo_list` indefinitely following a reset. It did not fix the
-`f16colsplit` stall — it only made the stuck owner observable, which is how `#patch73` was found. Still
-board-only; worth landing on its own merits.
+**Fixes** [rk3588-kernel#7](https://github.com/oRKLLM/rk3588-kernel/issues/7) ·
+**PR** [rk3588-kernel#8](https://github.com/oRKLLM/rk3588-kernel/pull/8) ·
+branch `rknpu-redrive-after-reset`. Independent of `#patch73`.
+
+**Not** the fix for the stall above, and it should not be recorded as one. It closes two **real but
+separate** holes around `soft_reseting`:
+
+1. **The window.** `rknpu_job_next()` returns immediately for every core while `soft_reseting` is set,
+   and its only callers are the completion path, `rknpu_job_schedule()` and `rknpu_job_timeout_clean()`.
+   A job declined inside that window is never re-driven — the reset clears the flag, but the core is
+   idle, so no completion interrupt is coming to call `job_next()` again, and the job sits on
+   `todo_list` forever. The realistic way in is `rknpu_job_timeout_clean()`, which calls
+   `rknpu_soft_reset()` from *inside* the submit path: a late completion for the timed-out job arrives
+   during the reset, clears `subcore_data->job`, is declined, and strands whatever is queued behind it.
+2. **The failure path.** `soft_reseting` is left **true** when reset assert/deassert fails, so dispatch
+   is disabled for the whole device permanently. A failed reset does not degrade the NPU, it silently
+   stops it. **This one needs no race.**
+
+**Placement matters** (the board's first version had it wrong on both counts): re-drive **after**
+`state_init()`, because committing a job before it programs a half-initialised block, and **after**
+dropping `reset_lock`, because a commit can lead back into `rknpu_soft_reset()`, whose `mutex_trylock()`
+would then fail and *silently skip a reset that was needed*.
+
+#### What the measurement actually says
+
+**56 soft resets across a full suite pass, `cnt_stranded` = 0 and `cnt_reset_declined` = 0.** The race
+window does **not** open in our workload. Hole 1 is clear in the code but has never been observed biting
+us — do not cite it as the cause of a stall you are chasing. Hole 2 needs no window and is plain from
+the code.
+
+Two always-on counters make it visible if it ever does open: `cnt_stranded` (jobs found queued on an
+idle core when dispatch came back — each would have hung) and `cnt_reset_declined` (dispatch attempts
+refused because a reset was running). Both on the reset path, so free.
+
+⚠ **Do not try to force the window with tiny submit timeouts.** `ORK_MM_TIMEOUT=5` on `test_matmul`
+**wedged the board twice** through reset thrash, and it did not open the window either — both counters
+were still 0. This is the reset-thrash hazard *Vendor-Kernel-Behaviour* already warns about; it cost two
+recoveries here for no information.
 
 ### Dead ends, recorded so they are not re-tried
 
