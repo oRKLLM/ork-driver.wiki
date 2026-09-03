@@ -1387,3 +1387,142 @@ sudo cp ~/ork-outbox/rk3588-rock-5b.dtb.pre-opp2400 \
 matches nothing in the other, so check which tree you are editing. The edit is also **not** carried by
 `vm_kbuild.sh`, which syncs only `drivers/rknpu/**`, `drivers/iommu/rockchip-iommu.c` and `.config` — a
 kernel rebuild will not lose it (the DTB is separate), but a fresh kernel tree will not have it either.
+
+---
+
+## #patch73 — an async job must own its own power reference (kernel #62 onward)
+
+**Fixes** [rk3588-kernel#5](https://github.com/oRKLLM/rk3588-kernel/issues/5) ·
+**PR** [rk3588-kernel#6](https://github.com/oRKLLM/rk3588-kernel/pull/6) ·
+branches `rknpu-nonblock-power` (fix) and `rknpu-job-counters` (fix + instrumentation).
+
+### The bug
+
+`RKNPU_IOCTL()` brackets every ioctl in `rknpu_power_get()` / `rknpu_power_put_delay()`, so a submit's
+power reference is scoped to **the ioctl call**:
+
+```c
+#define RKNPU_IOCTL(func) ... {
+        rknpu_power_get(rknpu_dev);
+        ret = func(dev, data, file_priv);
+        rknpu_power_put_delay(rknpu_dev);
+        return ret; }
+```
+
+For a **blocking** submit that is exactly right — the ioctl does not return until `rknpu_job_wait()` has
+seen the job finish, so the reference covers the whole job. For a **NONBLOCK** submit it is wrong by
+construction: the ioctl returns the moment the job is committed, the refcount falls to zero,
+`rknpu_power_off_delay_work()` fires, and the block is powered down **underneath a live job**.
+
+The completion interrupt then arrives at an unpowered block. Two endings, and this project hit both:
+
+1. **Unguarded — the machine dies.** The handler's first `readl()` of the core's register window takes an
+   external abort, no console output, no recovery but a power cycle (`pc : readl+0x4/0x20`,
+   `lr : rknpu_irq_handler`). Fixed 2026-08-27 by a `power_refcount <= 0` bail.
+2. **Guarded — a core wedges forever.** The interrupt is simply dropped. `interrupt_count` is decremented
+   in exactly one place, `rknpu_job_done()`, reached from exactly one place, the IRQ handler. So the
+   completion is never accounted: `subcore_data->job` stays set, that core is owned forever, and every
+   later submit lands in `todo_list` behind a job that will never finish.
+
+So the 2026-08-27 guard **converted a fatal oops into a silent wedge**. Both are one root cause. That
+commit called the interrupt "late or spurious"; it was neither — it was a **real completion for a job
+still running**, and the reference should never have been dropped. Corrected here.
+
+### Evidence
+
+```
+core 0: NOT dispatching -- still owned by job (flags 0x2, age 60313754us, int_cnt 1, run_cnt 0)
+```
+
+`flags 0x2` = `RKNPU_JOB_NONBLOCK`, `run_cnt 0` = dispatched, `int_cnt 1` = never completed. And
+`cnt_unpow = 3441` completion interrupts dropped in one session.
+
+### The fix
+
+Give the job its own reference — the same shape as `#patch64`'s `dom_held` for IOMMU domains. A
+`pwr_held` bit, taken at the NONBLOCK branch, released in **`rknpu_job_free()`**.
+
+Three placement details that are easy to get wrong, and I got two of them wrong first:
+
+- **Not `rknpu_job_done()`** — `rknpu_job_timeout_clean()` tears down a stale async job by scheduling
+  `cleanup_work` directly, reaching neither `job_done()` nor `job_abort()`. `job_free()` is the one point
+  every job passes through exactly once.
+- **Context** — `rknpu_power_put_delay()` takes `power_lock`, a **mutex**, and `job_done()` runs in hard
+  IRQ. My first version released there: sleep-in-atomic.
+- **Conditional** — the early-error paths in `rknpu_job_submit()` call `job_free()` before the reference
+  is ever taken, so `test_and_clear_bit` is doing real work, not decoration.
+
+The IRQ guard stays as belt-and-braces for a genuinely spurious interrupt.
+
+### Result
+
+| | before | after |
+|---|---|---|
+| dropped completion interrupts (`cnt_unpow`) | 3441 | **0** |
+| interrupts / completions | — | 109035 / 109035 |
+| stuck-owner reports | present | 0 |
+| `test_f16colsplit` in the suite | wedged ~1 run in 2 | **4/4 bit-exact** |
+
+`test_f16colsplit` is **un-quarantined** in ork-driver as of this patch and now runs in `make test`. On a
+kernel without `#patch73` it fails roughly every other run.
+
+### ⚠ This is a counterexample to a standing project rule
+
+*Vendor-Kernel-Behaviour* says: *"job committed, PC task counter 0x0, no interrupt, no error" has NEVER
+once been silicon; every instance was a page-table mismatch.* At this stall the domains **matched**
+(`submit_dom=0 weight_dom=0`) and it was not a page-table problem at all. The rule is still a good first
+bet, but it is no longer exhaustive — **check `cnt_unpow` and the stuck-owner log before assuming
+domains.**
+
+---
+
+## #patch71 / #patch72 — the instrumentation that found it
+
+Both were board-only for a while; `#patch71` is now committed as `rknpu-job-counters`.
+
+### #patch71 — job counters and the stuck-owner detector
+
+Seven counters that separate the three ways a submit can produce no output: **never committed** /
+**committed, no interrupt** / **completed, wrote elsewhere**. Plus a report naming a job that owns a core
+it will never release (flags, age, `interrupt_count`, `run_count`, capped at 16 lines).
+
+**Cost, and how it is gated.** `commit` / `irq` / `done` / `next_blocked` are per-job — ~85k increments
+per suite pass across three cores — so they are **off by default behind a static key**: when off the call
+sites are patched to a nop, not a branch on a flag. Verified: counters stay flat at 0 through a full
+workload with the gate off.
+
+`unpow` / `nojob` / `blocked_slow` are **never gated**. Their paths are not taken on a healthy driver
+(all read 0 across a full suite), so the increment is free, and each names a specific defect. **`cnt_unpow`
+is the standing regression canary for `#patch73` — if it is ever nonzero again, that bug is back.**
+
+Control uses the driver's own debugfs facility, live, no reboot and no module reload:
+
+```sh
+echo on    > /sys/kernel/debug/rknpu/counters   # start counting
+cat          /sys/kernel/debug/rknpu/counters   # labelled dump + gate state
+echo reset > /sys/kernel/debug/rknpu/counters   # zero them
+```
+
+Raw values stay at `/sys/module/rknpu/parameters/cnt_*` for programmatic readers, with **`dbg_on`**
+alongside saying whether collection is on. That flag is not optional: ork-driver's doorbell probe
+classifies a stall from these counters, and without it a gated-off zero reads as "never committed" —
+a confident wrong answer at exactly the moment someone is root-causing a wedge.
+
+The other debug surface already in the driver: `LOG_DEBUG` is `pr_devel`, and with `CONFIG_DYNAMIC_DEBUG=y`
+its 4 call sites are switchable at zero cost with
+`echo 'module rknpu +p' > /sys/kernel/debug/dynamic_debug/control`.
+
+### #patch72 — re-drive the queue after a soft reset
+
+**Not** the fix for the above, and it should not be recorded as one. It closes a **real but separate**
+hole: `rknpu_job_next()` bails out while `soft_reseting` is set, and nothing re-promotes the queue
+afterwards, so work can sit on `todo_list` indefinitely following a reset. It did not fix the
+`f16colsplit` stall — it only made the stuck owner observable, which is how `#patch73` was found. Still
+board-only; worth landing on its own merits.
+
+### Dead ends, recorded so they are not re-tried
+
+- **Prior fault state** — falsified. It reproduced in a boot with `job faults = 0`.
+- **A bad mode left by a predecessor test** — falsified. A 36-test prefix (the exact suite predecessors)
+  survived at every N.
+- **Domain placement** — falsified. `ORK_PIN_DOM=0`, 0 switches, and matching domains at the stall.
