@@ -1415,10 +1415,58 @@ load — both halves scale together, which is what contention looks like and wha
 **Landed from this investigation:** scoped big-core placement of the doorbell caller (worth 1.13× decode,
 1.28× → 1.40× on the one model whose recipe routes decode to the NPU). See the entry above.
 
-**Next, if pursued:** attack per-call host cost, not bandwidth. The precompiled-regcmd cache (`ork_pc_*`,
-measured 6.03× lower per-token build cost) targets exactly the `begin` half and already exists; the `end`
-half is drain + accumulate + writeback, where the K-slice accumulate rendezvouses through the NPU thread
-pool and is the obvious suspect under a busy consumer.
+### DONE 2026-09-04 — precompiled regcmd on the decode path, 1.47× on the FFN layer
+
+`ork_pc_*` compiles the regcmd **once** and per call only refreshes A and submits, so the ~314 µs/call of
+synth + validate + memcpy + bsync + descriptors + K-slice accumulate becomes **~5 µs**. It pays with
+single-core hardware time (`core_mask=1`) and still wins, because host dominated hardware 3.4:1.
+
+Per-call, probe, same weight: down **0.460 → 0.321 ms** (1.43×), gate/up 0.450 → 0.322 (1.40×),
+**q/k/v/o 0.377 → 0.108 (3.49×)**.
+
+Wired into the FFN decode handler (`ORK_FFN_PC=1`), qwen3-0.6b route 2, P=512 G=48:
+
+| | PC off | PC on | |
+|---|---|---|---|
+| Gate+Up | 858 µs | **647** | 1.33× |
+| Down | 743 µs | **410** | 1.81× |
+| host-silu | 44 µs | 67 | the mirror copies (below) |
+| **per layer** | **1673 µs** | **1139** | **1.47×** |
+| decode | 6.30 | **7.23–7.57** tok/s | ~1.15–1.20× |
+
+**Two contract details that dictate the integration.** `ork_pc_compile` CAPTURES the A pointer and BAKES
+C's address into the program — so A must be a persistent buffer and C must come from `ork_dma_alloc`,
+hence a per-layer cache rather than per-call mallocs. And **DMA memory is uncached**: reading the outputs
+with a scalar loop cost 6144 uncached accesses and blew host-silu 45 → 311 µs, eating most of the win. One
+burst `memcpy` into cached mirrors costs ~20 µs and buys back 544.
+
+**Scope, plainly:** this improves **route 2 only**, and route 2 is not the recipe for any model measured.
+The 0.6b's recipe is CPU decode (16.56 vs route 2's 7.5), and the 0.8b — the one model that *does* route
+decode to the NPU — is on route **1**, which never enters this handler (measured identical, 3.75 both
+ways). **The larger prize is the generic per-node M==1 matmul path**, where the same probe measured
+**3.49×** on the q/k/v/o shape and which is what route 1 actually uses.
+
+### ⚠ SRAM PLACEMENT IS NOT UNIFORM — and getting it wrong HARD-WEDGES the board
+
+Cost a plug power-cycle on 2026-09-04. On-chip SRAM is fine for buffers the **NPU** reads and fatal for
+buffers the **KERNEL** reads:
+
+| buffer | flags | SRAM? |
+|---|---|---|
+| regcmd (`c->regcmd`, `c->mrc[i]`, `ork_pc` pool) | `0x403` — NPU-read | **safe** |
+| task descriptors (`c->task`, `c->mtk[i]`, `ork_pc` tk) | `0x40b` — carries `RKNPU_MEM_KERNEL_MAPPING` | **HARD WEDGE** (no ping) |
+
+`ork_pc_compile` had this right all along — it SRAM-requests its regcmd pool and nothing else. **Never add
+`TRY_ALLOC_SRAM` to a `0x40b` buffer.**
+
+Also, honestly: `c->mrc` now carries `TRY_ALLOC_SRAM` but the debugfs bitmap shows it still **failing over
+to DRAM** (1 × 4 KB in use during a run against a 978 KB free region), so regcmd-in-SRAM is currently a
+**no-op**. The flag is right; why it does not take is unresolved and is NOT counted as part of the win
+above.
+
+**And one design trap:** `ork_pc_run` used to build its descriptors in `c->task`, the buffer the doorbell
+also uses. Fine for regime A (a fixed chain owning the NPU), instant reset-storm the moment a precompiled
+chain interleaves with ordinary submits. The chain now owns its descriptor array.
 
 **Hard constraint:** `ORK_NO_BF=1` **declines the batched chain outright** (`S>=2` returns nonzero), so any
 plan that depends on batching depends on `Bf` being present on the weights — relevant if compact orkpacks
