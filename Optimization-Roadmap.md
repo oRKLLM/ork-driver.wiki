@@ -1303,3 +1303,50 @@ No file now dispatches on a dtype it doesn't own, and the `i8/` folder no longer
 
 **Sequencing:** do it AFTER the int4 doorbell stall is root-caused — the investigation is touching these
 exact files, and a large move mid-investigation would invalidate the in-flight A/Bs.
+
+---
+
+## NEXT: replicate the S=6 (~20 GB/s) weight-DMA rate on the CRITICAL PATH
+
+**The headline gap, measured 2026-09-04.** `decode_bw_probe` shows the NPU reaching **~20 GB/s** batching
+S=6 independent M=1 matmuls — against a ~22 GB/s LPDDR4X ceiling and the CPU's ~9.4 GB/s effective. The
+FFN decode handler, on the *same shapes*, gets **7.2 GB/s** (gate+up) and **3.5 GB/s** (down). So there is
+**1.75–2.4× sitting on the floor**, and the task is to make the critical path achieve what the probe does.
+
+Why this is the top item: dispatch is **not** the wall (48 µs of 1819 µs/layer, 2.6% — the doorbell floor
+of ~5 µs dispatch / ~16 µs per task is already negligible), and the hardware is **not** the wall (see
+above). It is implementation. Closing it is the difference between decode-on-NPU being a 2.8× loss and
+being plausibly competitive, since 3 concurrent streams already beat the CPU's effective rate.
+
+Measured reference points (K=1024 N=3072 and K=3072 N=1024, 3 MB each, M=1):
+
+| S | GB/s (gate/up shape) | GB/s (down shape) |
+|---|---|---|
+| 1 | 8.62 | 8.81 |
+| 2 | 12.74 | 12.65 |
+| 3 | 15.05 | 15.08 |
+| 6 | 19.87 | 20.17 |
+
+**Disproven causes for the handler's gap — do NOT re-try:**
+- *wide-K* — down's exact shape (K=3072, past the ks=2048 slice threshold) reaches 8.81 GB/s in isolation.
+- *missing `Bf`* — `ORK_NO_BF=1` still gives 8.28 GB/s at S=1.
+- *the submit mechanism* — the probe's S=1 short-circuits to the same `ork_i8_mm_run` the handler calls.
+
+**Leading untested hypothesis: pipelining.** The probe runs submits back-to-back in a tight loop, so
+consecutive weight streams overlap; the handler interleaves host work (silu, dequant, ggml graph walking)
+between submits and starts each one cold. The S=1→S=3 aggregate (8.7 → 15.3 GB/s, i.e. three tasks in
+619 µs against 1083 µs serial) is a **1.75× concurrency win**, which is the same factor gate+up is short
+by. Test it before restructuring anything.
+
+**Hard constraint:** `ORK_NO_BF=1` **declines the batched chain outright** (`S>=2` returns nonzero), so any
+plan that depends on batching depends on `Bf` being present on the weights — relevant if compact orkpacks
+are built without it.
+
+**Structural limit to design around:** `down` has no independent peer in its dependency step (it consumes
+`silu(gate)*up`), so it cannot be batched with anything — reaching S>1 for it requires N-tiling, which
+means re-packing an orkpack-resident weight. `[q,k,v]` gives S=3 and `[gate,up]` gives S=2 for free.
+
+> **Measurement discipline for this work:** decode tok/s on this board has a **~9% run-to-run spread**
+> (5.12–5.58 observed for the same config), so per-change deltas under ~10% are NOT signal. Use the
+> per-hop GB/s from `ORK_FFN_PROF` and `decode_bw_probe`, which are stable, rather than end-to-end tok/s.
+> PPL, by contrast, is bit-deterministic here and safe for quality deltas.
