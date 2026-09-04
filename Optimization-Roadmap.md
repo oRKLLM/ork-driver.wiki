@@ -1327,16 +1327,34 @@ Measured reference points (K=1024 N=3072 and K=3072 N=1024, 3 MB each, M=1):
 | 3 | 15.05 | 15.08 |
 | 6 | 19.87 | 20.17 |
 
-**Disproven causes for the handler's gap — do NOT re-try:**
-- *wide-K* — down's exact shape (K=3072, past the ks=2048 slice threshold) reaches 8.81 GB/s in isolation.
-- *missing `Bf`* — `ORK_NO_BF=1` still gives 8.28 GB/s at S=1.
-- *the submit mechanism* — the probe's S=1 short-circuits to the same `ork_i8_mm_run` the handler calls.
+### EIGHT disproven causes — do NOT re-try any of these
 
-**Leading untested hypothesis: pipelining.** The probe runs submits back-to-back in a tight loop, so
-consecutive weight streams overlap; the handler interleaves host work (silu, dequant, ggml graph walking)
-between submits and starts each one cold. The S=1→S=3 aggregate (8.7 → 15.3 GB/s, i.e. three tasks in
-619 µs against 1083 µs serial) is a **1.75× concurrency win**, which is the same factor gate+up is short
-by. Test it before restructuring anything.
+Investigated 2026-09-04. The probe and the handler make the **identical call** (`ork_i8_mm_run`) at the
+**identical shape** on a **3 MB weight**, and differ 357 µs vs 1009 µs. Everything below was tested and
+does not explain it:
+
+| # | hypothesis | test | result |
+|---|---|---|---|
+| 1 | wide-K (K=3072 past the ks=2048 slice threshold) | probe at down's exact shape | 8.81 GB/s — no |
+| 2 | missing `Bf` full-K buffer | `ORK_NO_BF=1` in the probe | 8.28 GB/s — no |
+| 3 | submit mechanism differs | probe's S=1 short-circuits to the same `ork_i8_mm_run` | identical call — no |
+| 4 | working set / IOMMU-TLB thrash (84 distinct 3 MB weights per token vs the probe's 6) | `nw` sweep 6 → 24 → 48 | 9.75 → 9.07 → 8.83 GB/s, only 9% — no |
+| 5 | zero-copy import of mmap'd pack pages vs fresh DMA | `ORK_NO_IMPORT=1` (bcreate copy load) | 6.2/3.0 vs 6.3/3.1 — no |
+| 6 | CPU/DRAM contention from ggml's 4 threads | probe with 4 streaming-memcpy contenders | 7.48 vs 7.43 GB/s — no |
+| 7 | fresh per-call buffers defeating a per-buffer cache | `ORK_BW_FRESH=1` (malloc/free A and C every rep) | 7.43 vs 7.47 GB/s — no |
+| 8 | mode thrash from alternating chain → plain-int8 every layer | `ORK_MIXED_NOTHRASH=1`; `ORK_DEBUG_RESET` counts 56 resets over 224 layer-calls (~1 per 4, not per call) | 6.3/3.3 vs 6.3/3.1 — no |
+
+**Pipelining (was the leading hypothesis) is also effectively ruled out** by #6 and #7 plus the timer
+layout: the handler has only ~45 µs of host work between 877–1008 µs submits, so there is no room for a
+2× effect, and the PROF timers bracket only the calls themselves (verified by reading them — the byte
+accounting `2*K*Nff` and `Nff*Kd` is correct).
+
+**So the cause is genuinely unknown.** What is established: it is not the shape, not the weight form, not
+the buffers, not the surrounding CPU load, not the mode transitions, and not batching. The next probe
+should decompose *inside* `ork_i8_mm_run` — where does the 1009 µs go: the ioctl, the doorbell poll, the
+host copy-back, or the hardware itself? `ORK_PROFILE=1` and the `npu/core/prof.c` counters are the tools;
+comparing their breakdown between probe and handler contexts at the same shape is the one comparison not
+yet made.
 
 **Hard constraint:** `ORK_NO_BF=1` **declines the batched chain outright** (`S>=2` returns nonzero), so any
 plan that depends on batching depends on `Bf` being present on the weights — relevant if compact orkpacks
