@@ -1384,13 +1384,41 @@ cannot oversubscribe a threadpool, so the prefill rationale does not apply. Meas
 1005–1009 → 1091 µs, decode 5.58 → 5.45 across 3 trials each, decode stable to 0.00 tok/s so 2.3% is
 signal) and was reverted. Only the fix that measures is kept.
 
-### Still open
+### CLOSED 2026-09-04 — there is no bandwidth gap. It is host CPU work, and the NPU never waits.
 
-Down is **3.8 GB/s** where the probe reaches **8.8** at the same shape, so roughly half the original gap
-remains. It is now visible in the phase split rather than hidden: compare the handler's `begin`/`end`
-against the probe's per shape. One caveat when doing so — the handler's doorbell counters average q, k, v,
-o and down (5 calls/layer at route 2, n=320 per 64 layer-calls), so they are **not** directly comparable
-to a single-shape probe run; isolate a shape before concluding.
+Isolated to the down shape (K=3072, N=1024, Sk=3, 3 jobs/call) in both contexts, with kernel-side
+per-job hardware time (**#patch74**, summed in `rknpu_job_done`) and `ork_dyn_end` split into its wait and
+post-processing halves:
+
+| | probe | FFN handler | |
+|---|---|---|---|
+| kernel hardware / job | 150.9 µs | 146.2 µs | **identical (3%)** |
+| **wait for hardware** | **0.0 µs** | **0.0 µs** | **never waits** |
+| `begin` (synth + bsync + ioctl) | 255.8 µs | 346.6 µs | 1.36× |
+| `end` (drain + K-slice accum + writeback + free) | 158.5 µs | 289.9 µs | 1.83× |
+
+**1. The wait is ZERO.** By the time `ork_dyn_end` starts polling, the hardware has already finished —
+`begin` overlaps it. The "sentinel poll" was never waiting on the NPU, so reading `end` as hardware time
+was simply wrong.
+
+**2. The hardware is not the variable.** Kernel per-job time agrees to 3% across the two contexts, and in
+an earlier run the consumer was *faster* (113.8 vs 143.9 µs/job). **Every "achieved GB/s" number in this
+investigation was measuring CPU time to set up and tear down a submit while the NPU sat idle.** 3 MB /
+158 µs = "8.8 GB/s" is a host-cost artifact, not a DMA rate — and the S=1→S=6 "scaling to ~20 GB/s" was
+that host cost amortised over more tasks.
+
+**3. So this roadmap item's premise was wrong.** There is no ~20 GB/s to replicate on the critical path.
+The real target is the driver's **per-call host path**: regcmd synth, bsync, ioctl, drain, the K-slice
+accumulate, writeback. The residual 1.4–1.8× is that host work running slower under the consumer's CPU
+load — both halves scale together, which is what contention looks like and what a DMA problem does not.
+
+**Landed from this investigation:** scoped big-core placement of the doorbell caller (worth 1.13× decode,
+1.28× → 1.40× on the one model whose recipe routes decode to the NPU). See the entry above.
+
+**Next, if pursued:** attack per-call host cost, not bandwidth. The precompiled-regcmd cache (`ork_pc_*`,
+measured 6.03× lower per-token build cost) targets exactly the `begin` half and already exists; the `end`
+half is drain + accumulate + writeback, where the K-slice accumulate rendezvouses through the NPU thread
+pool and is the obvious suspect under a busy consumer.
 
 **Hard constraint:** `ORK_NO_BF=1` **declines the batched chain outright** (`S>=2` returns nonzero), so any
 plan that depends on batching depends on `Bf` being present on the weights — relevant if compact orkpacks
