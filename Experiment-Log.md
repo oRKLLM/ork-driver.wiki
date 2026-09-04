@@ -8,6 +8,54 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-09-03 — ★★★★ KV quantization is a 4× attention TAX, not a bandwidth win — and it explains the "serving gap"
+**Full page:** [[Exp-2026-09-03-KV-Cache-Quantization]]
+
+Hypothesis was that attention is memory-bound (2.0 FLOP/byte before reuse vs ~15 machine balance), so
+halving KV bytes should roughly halve the attention term. **Refuted — it went 4.2× the other way.** The
+cost is dequant inside the flash-attention inner loop; FA tiles, so the no-reuse traffic bound was never
+approached and there was no bandwidth wall to hit.
+
+`llama-bench -p 400,2000 -n 0 -r 3 -t 4 -b 512 -ub 512 -ngl 99 -dev ORK -fa on`, int4 `.orkpack`,
+`GGML_DISABLE_VULKAN=1`. Slope = per-token cost of one extra token of context.
+
+| type_k | type_v | pp400 | pp2000 | slope | vs f16 |
+|--------|--------|-------|--------|-------|--------|
+| f16 | f16 | **227.07** | **130.19** | **0.00205** | 1.0× |
+| q8_0 | q8_0 | 167.20 | 56.27 | 0.00737 | 3.6× |
+| q8_0 | f16 | 161.25 | 40.36 | 0.01161 | 5.7× |
+| f16 | q8_0 | 145.72 | 35.55 | 0.01329 | 6.5× |
+
+**Two penalties stack:** quantising at all (3.6×), *plus* mismatching the pair (~1.7× more — both mixed
+pairs are worse than **both** matched pairs). At 4000 tokens f16→q8_0 is −68%. **Not the GPU:** the q8_0
+arm never touches Vulkan and pays the same as TurboQuant on the Mali.
+
+**TurboQuant** (measured through oRKLLM — turbo needs `ggml_vk_set_mode`, llama-bench can't reach it;
+types verified live via `[CPAR-DBG]`): `(q8_0,turbo3)` 91.60/41.10/24.48 vs matched `(turbo3,turbo3)`
+69.57/40.80/24.96 at 402/1975/3943. The mixed-pair penalty **does not transfer to turbo** — turbo-on-K is
+24% worse short, a wash long. oRKLLM's `never lead with turbo K` policy is right on speed as well as
+quality. (A 2-point fit projected an 11% matched win at 4000; measured 2%. Projection recorded as wrong.)
+
+**Side result — [llama.cpp-rockchip#6](https://github.com/oRKLLM/llama.cpp-rockchip/issues/6) closed as a
+false lead.** The reported ~2.6× "oRKLLM worker vs bare process" gap **was this setting**: the served path
+ran `(q8_0,turbo3)` while every probe ran f16/f16, and the exclusion table varied `n_ctx` but never the KV
+dtypes. With KV matched, served **beats** the CLI (244.66/136.30/85.59 vs 227.07/130.19/84.56) and the
+slopes are identical. There is no serving overhead. Read `[CPAR-DBG]` before comparing two processes.
+
+**Correction carried on the full page:** the ~365 µs "submit floor" cited in ggml-ork's `supports_op` (and
+[[Exp-2026-06-12-Submit-Floor-Profiling]]) is the **blocking** mcworker path. The non-blocking doorbell
+costs **~5 µs to start a loop and ~nothing while spinning** (ggml-ork.cpp:398 measures chained doorbell at
+M=1 as 1.18× per-channel). So `ORK_MINM` and the M=1-decode-is-CPU policy are both calibrated against a
+cost the doorbell does not pay — worth re-deriving.
+
+**Open:** decode unmeasured (bandwidth-bound, could be a turbo *win*); `ORK_ATTN` unmeasured and is the
+largest remaining prefill lever (attention is ~70% of prefill at 4000 tokens even on f16, ~56 GFLOP/s).
+
+Filed: [llama.cpp-rockchip#7](https://github.com/oRKLLM/llama.cpp-rockchip/issues/7),
+[oRKLLM#1](https://github.com/oRKLLM/oRKLLM/issues/1).
+
+---
+
 ### 2026-08-28 — ★★★ Is the redesign necessary? A/B says YES: vendor+5-fixes cannot run multi-domain
 **Kernels:** `#56` (armbian base + only the five upstream fixes) vs `#57` (the full redesign).
 Same board, same workload, same session.
