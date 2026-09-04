@@ -72,11 +72,11 @@ chain and M=1 group fusion.
 | qwen3-0.6b-f16 | 28 / 1024 / 3072 / 1024 | **15.70** | 5.19–5.25 | 5.12–5.58 | **0** |
 | qwen3-1.7b f16 **and** q8_0 | 28 / 2048 / 12288 / 1024 | **10.21** | — | 10.36 | **0** (tie) |
 | qwen2.5-1.5b-instruct-q8_0 | 28 / 1536 / 17920 / 256 | **11.51** | — | 11.48 | **0** (tie) |
-| **qwen3.5-0.8b-bf16** | 24 / 1024 / 3584 / **0** | 2.44 | **3.13** | 3.13 | **1 — NPU WINS 1.28×** |
+| **qwen3.5-0.8b-bf16** | 24 / 1024 / 3584 / **0** | 2.44 | **3.40** | 3.13 | **1 — NPU WINS 1.40×** |
 | mamba2-130m-f16 | 24 / 0 / 0 / 0 | **64.88–67.77** | — | 36.30 | 0, *unkeyable* |
 | mamba2-2.7b-q8 | 64 / 0 / 0 / 0 | **6.47** | — | 6.09 | 0, *unkeyable* |
 
-**qwen3.5-0.8b is the first model where decode-on-NPU pays** — 2.44 → 3.13 tok/s, reproducible to
+**qwen3.5-0.8b is the first model where decode-on-NPU pays** — 2.44 → 3.40 tok/s (was 3.13 before the doorbell big-core fix), reproducible to
 **±0.4% across 3 trials** (far outside the ~9% band seen on the 0.6b; noise is config-dependent). Route 1
 == route 2 (3.13 both), so the win is **M==1 acceptance alone** and the fused FFN chain contributes
 nothing — the row says route 1. `attn_kv=0` marks the GDN/linear-attention architecture, whose CPU decode

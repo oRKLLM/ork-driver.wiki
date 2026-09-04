@@ -1349,12 +1349,48 @@ layout: the handler has only ~45 µs of host work between 877–1008 µs submits
 2× effect, and the PROF timers bracket only the calls themselves (verified by reading them — the byte
 accounting `2*K*Nff` and `Nff*Kd` is correct).
 
-**So the cause is genuinely unknown.** What is established: it is not the shape, not the weight form, not
-the buffers, not the surrounding CPU load, not the mode transitions, and not batching. The next probe
-should decompose *inside* `ork_i8_mm_run` — where does the 1009 µs go: the ioctl, the doorbell poll, the
-host copy-back, or the hardware itself? `ORK_PROFILE=1` and the `npu/core/prof.c` counters are the tools;
-comparing their breakdown between probe and handler contexts at the same shape is the one comparison not
-yet made.
+### PARTIALLY ROOT-CAUSED 2026-09-04 — and the framing was wrong
+
+Doorbell phase timers (`begin` = regcmd synth + bsync + NONBLOCK ioctl, `end` = sentinel poll +
+writeback) were added at the `run_multicore` call site, because the existing `orki_mc_*` counters cover
+only the M>1 mcworker and this regime had **no breakdown at all**. The first reading reframed everything:
+
+    PROBE, down shape, S=1:  total 414 us  =  begin 255.7 (62%)  +  end 158.1 (38%)
+
+**The "achieved bandwidth" figures were never pure DMA.** 62% of an M=1 call is host-side. The real
+hardware rate is 3 MB / 158 µs ≈ **19 GB/s at S=1** — already near the ~22 GB/s ceiling. So the S=1→S=6
+"scaling to 20 GB/s" was **amortising per-call host cost across more tasks, not the NPU speeding up**, and
+the question was never "why is the DMA slow" but "why is the host half slow".
+
+**Cause found for the host half: core placement.** The M=1 path is NONBLOCK, so `begin` AND `end`'s
+spin-poll both run on the CALLING thread — but `orki_pin_big_core()` sits *after* the multi-core branch in
+`orki_run`, so it is only reached on the single-core fall-through. And ggml-ork sets `ORK_NO_AFFINITY=1`
+in direct mode for a measured **prefill** reason (worker pinning oversubscribes the `-t 4` threadpool,
+136 → 213 t/s at M=228), applied process-wide. Right for prefill, wrong for M=1 decode.
+
+Fixed by splitting the question: `ork_big_core_set()` keeps honouring the flag (its callers pin for life),
+and a new `orki_big_core_mask()` ignores it for **scoped** save/widen/restore around one call — which
+cannot oversubscribe a threadpool, so the prefill rationale does not apply. Measured:
+
+| | before | after |
+|---|---|---|
+| doorbell `begin` | 654.7 µs | **350.3 µs** (1.87×) |
+| Down | 1032 µs / 3.0 GB/s | **820 µs / 3.8 GB/s** |
+| per layer | 2079 µs | **1884 µs** |
+| decode (0.6b route 2) | 4.93 | **5.58** tok/s |
+| decode (0.8b route 1, the recipe winner) | 3.13 | **3.40** tok/s → margin 1.28× → **1.40×** |
+
+**NOT applied to the `run_chain_i8` doorbell** — the same change there measured *worse* (gate+up
+1005–1009 → 1091 µs, decode 5.58 → 5.45 across 3 trials each, decode stable to 0.00 tok/s so 2.3% is
+signal) and was reverted. Only the fix that measures is kept.
+
+### Still open
+
+Down is **3.8 GB/s** where the probe reaches **8.8** at the same shape, so roughly half the original gap
+remains. It is now visible in the phase split rather than hidden: compare the handler's `begin`/`end`
+against the probe's per shape. One caveat when doing so — the handler's doorbell counters average q, k, v,
+o and down (5 calls/layer at route 2, n=320 per 64 layer-calls), so they are **not** directly comparable
+to a single-shape probe run; isolate a shape before concluding.
 
 **Hard constraint:** `ORK_NO_BF=1` **declines the batched chain outright** (`S>=2` returns nonzero), so any
 plan that depends on batching depends on `Bf` being present on the weights — relevant if compact orkpacks
