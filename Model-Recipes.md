@@ -27,6 +27,11 @@ token, whether all big-core governors were `performance`, and an FNV-64 of `unam
 measured value > the built-in default. Today one field is live (`min_m`); per-shape `{K, N, min_m}` is
 expressible (`K=N=0` = global) but unpopulated.
 
+The record carries the resolved **decode route** — a single ordered decision (`0` CPU, `1` dense M=1 on
+NPU, `2` + fused FFN chain and M=1 group fusion), *not* a set of independent switches. Each level implies
+the ones below, so a contradictory combination cannot be expressed. `ORK_DECODE_ROUTE` overrides for A/B;
+`ORK_M1_NPU`/`ORK_FFN_DEC` remain as deprecated aliases that can only RAISE the route.
+
 **Human tier (this page).** The recommended recipe, plus the *file* properties — which matter more than
 any knob (see the quantization recipe below).
 
@@ -87,11 +92,17 @@ Recipe: **the standing default.** Do not enable the decode-on-NPU paths.
 |---|---|---|
 | **default (decode on CPU)** | **15.70** | **31.4913** |
 | `ORK_FFN_CHAIN=1` (prefill FFN chain) | — | 31.5320 (+0.13%), wall +28% |
-| `ORK_M1_NPU=1` | 5.25 | — |
-| `+ ORK_FFN_DEC=1` | 5.43 | — |
-| `+ ORK_FUSE_MINM=1` | 5.58 | — |
+| decode route 1 (dense M=1 on NPU) | 5.19–5.25 | — |
+| decode route 2 (+ fused FFN chain, q/k/v+gate/up fusion) | 5.12–5.58 | — |
 
-Every decode-on-NPU config is a 2.8–3× regression. `ORK_FFN_CHAIN`'s quality cost is negligible
+Every decode-on-NPU config is a **2.8–3× regression**.
+
+> ⚠ **decode tok/s here has a ~9% run-to-run spread** (5.12–5.58 observed for the same config across
+> runs), so the difference between routes 1 and 2 is NOT resolved by this measurement, and per-change
+> deltas under ~10% are not signal. Earlier revisions of this page quoted "+2.8%" for q/k/v fusion and
+> "+3.4%" for the FFN chain as if they were wins; both sit inside the noise band and are withdrawn. Use
+> `ORK_FFN_PROF`'s per-hop GB/s (stable) for routing decisions, not end-to-end tok/s. PPL is
+> bit-deterministic here and is safe for quality deltas. `ORK_FFN_CHAIN`'s quality cost is negligible
 (+0.13%) but it is 28% slower — it is blocked on speed, not the per-channel requant concession its
 comment describes.
 
