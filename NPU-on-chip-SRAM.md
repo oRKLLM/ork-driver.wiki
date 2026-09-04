@@ -68,3 +68,59 @@ stayed (real capability).
   differently there.
 
 Not a lever for the int8 weight-DMA path.
+
+
+---
+
+## Re-verified 2026-09-04 — SRAM still works; it is just SLOWER than DRAM
+
+Two questions came up: did our kernel work (patches #patch64…#patch74, the IOMMU rework) break SRAM, and
+why did we ever measure only ~3 GB/s from something on-chip? `sram_bw_probe` on kernel 6.1.115 #72:
+
+```
+SRAM total=956KiB free=764KiB          (weight tile=128KiB, ORK_WEIGHT_SRAM=1)
+after pack:  SRAM free=636KiB          consumed exactly 128KiB -> weight IS in SRAM
+[1] NPU solo:       3049 submits/s
+[2] CPU DRAM solo:  10.5 GB/s
+[3] concurrent:     NPU 2821 (93% of solo) | CPU 8.8 GB/s (85% of solo)
+==> SHARED memory controller (partition limited — both degrade under contention)
+```
+
+**NOT broken.** The allocation lands, the free pool drops by exactly the request, and `destroy` restores it.
+Nothing in the kernel work regressed it. (A separate observation that day — `c->mrc` carrying
+`TRY_ALLOC_SRAM` and *not* landing — is one allocation failing over, not the capability being gone. Do not
+conflate the two.)
+
+### Why on-chip SRAM is SLOWER than DRAM here
+
+This is the counterintuitive part, and it is the reason every SRAM lever has come out flat:
+
+| path | bandwidth |
+|---|---|
+| CPU ↔ DRAM | **10.5 GB/s** (measured 2026-09-04) |
+| CPU ↔ SRAM, cacheable | ~3 GB/s |
+| CPU ↔ SRAM, uncached | ~1.2 GB/s |
+
+- `syssram` is a **system SRAM block, not a cache** — a narrow port on an interconnect path sized for
+  firmware/control buffers.
+- RK3588's DRAM is a **wide multi-channel LPDDR4X/5** interface. Width and channel parallelism beat
+  proximity for anything *streamed*.
+- The **mapping** dominates: uncached kills burst coalescing (1.2), cacheable triples it (3), and it is
+  still 3.5× under DRAM.
+
+**So on-chip buys LATENCY and freedom from DRAM contention — never throughput.** Corollaries, all measured:
+
+- **Weights in SRAM: flat.** They are streamed, and 956 KiB cannot hold a real layer anyway.
+- **regcmd in SRAM: no measurable effect** (A/B 2026-08-26; an apparent win was a false positive caught by
+  an A-B-A control). The NPU reads a regcmd **once per submit — 108 registers, ~432 bytes** — latency-bound
+  and invisible against a ~150 µs job, while any CPU *writes* to it get slower.
+- **Task descriptors in SRAM: HARD WEDGE** (2026-09-04, plug power-cycle to recover) *and* counterproductive
+  by construction — the CPU rewrites descriptors every call, and CPU→SRAM is the slow direction. See the
+  SRAM rule in *Optimization-Roadmap*: `0x403` NPU-read is SRAM-safe, `0x40b` kernel-read is not.
+- **Same phenomenon from the other side:** the precompiled-chain work needs its outputs in DMA memory, which
+  is uncached. Reading them with a scalar loop cost 6144 uncached accesses — host-silu 45 → 311 µs — fixed
+  by one burst `memcpy` into a cached mirror. **Never scalar-read uncached memory in a hot loop.**
+
+And per row [3]: even with the weight in SRAM the NPU and CPU still degrade each other (93% / 85%), so SRAM
+is **not** a separate memory path in practice. That closes the "partition the NPU onto SRAM while the CPU
+uses DRAM" idea on measurement rather than theory.
