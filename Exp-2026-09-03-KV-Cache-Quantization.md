@@ -117,10 +117,17 @@ decode is a net loss ("~197 submits/token × 365 µs ≈ 72 ms before any comput
 path** (`run_i8`).
 
 It does **not** describe the **non-blocking doorbell** (`ork_submit_async` / `ork_dyn_begin_mc`,
-`ork_mm_run_sliced`, `run_i4_bchain_db`), which post-dates that profiling (see
-[2026-08-25 int4 doorbell entry](Experiment-Log)). On the doorbell the cost is **~5 µs to start a loop and
-~nothing while it is spinning**; `ggml-ork.cpp:398` independently measures chained doorbell at M=1 as
-**1.18× the per-channel cost**.
+`ork_mm_run_sliced`, `run_i4_bchain_db`). **This wiki already carried the correct figures** — they were on
+record before this experiment and I failed to cite them:
+
+| record | measurement |
+|---|---|
+| [[Exp-2026-06-21-Mixture-of-Experts-PC-Chaining-and-Scheduler-Programming]] (`tools/chain_probe`, RK3588, S=8 int8 256×64, 200 iters) | 8 separate submits **58.1 µs/matmul** → 1 chained submit **5.2 µs/matmul**, **11.21×**, "zero CPU intervention" |
+| [[Exp-2026-07-16-Dynamic-Submit-API-and-Doorbell]] | NONBLOCK doorbell progress overhead is **"a few µs/op"**; the ~167 µs `linger` default is the **NONBLOCK submit**, not a per-op cost |
+| `ggml-ork.cpp:398` | chained doorbell at M=1 measured at **1.18× the per-channel cost** |
+
+i.e. **~5 µs per op inside a chain, and no per-op submit cost at all while the doorbell is spinning** —
+against 58.1 µs/matmul unchained and the ~365-496 µs blocking-path floor.
 
 **Consequence:** any argument that multiplies 365 µs by a submit count is measuring the wrong path — which
 includes the justification for `ORK_MINM` and for routing M=1 decode to CPU. Both are calibrated against a

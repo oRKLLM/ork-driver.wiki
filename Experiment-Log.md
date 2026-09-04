@@ -43,10 +43,12 @@ dtypes. With KV matched, served **beats** the CLI (244.66/136.30/85.59 vs 227.07
 slopes are identical. There is no serving overhead. Read `[CPAR-DBG]` before comparing two processes.
 
 **Correction carried on the full page:** the ~365 µs "submit floor" cited in ggml-ork's `supports_op` (and
-[[Exp-2026-06-12-Submit-Floor-Profiling]]) is the **blocking** mcworker path. The non-blocking doorbell
-costs **~5 µs to start a loop and ~nothing while spinning** (ggml-ork.cpp:398 measures chained doorbell at
-M=1 as 1.18× per-channel). So `ORK_MINM` and the M=1-decode-is-CPU policy are both calibrated against a
-cost the doorbell does not pay — worth re-deriving.
+[[Exp-2026-06-12-Submit-Floor-Profiling]]) is the **blocking** mcworker path. The chained/doorbell figures
+were **already on record in this wiki**: [[Exp-2026-06-21-Mixture-of-Experts-PC-Chaining-and-Scheduler-Programming]]
+measured **58.1 → 5.2 µs/matmul (11.21×)** going from 8 separate submits to 1 chained submit with "zero CPU
+intervention", and [[Exp-2026-07-16-Dynamic-Submit-API-and-Doorbell]] puts NONBLOCK per-op progress overhead
+at "a few µs/op" (its ~167 µs is the NONBLOCK *submit*, not a per-op cost). So `ORK_MINM` and the
+M=1-decode-is-CPU policy are both calibrated against a cost the doorbell does not pay — worth re-deriving.
 
 **Open:** decode unmeasured (bandwidth-bound, could be a turbo *win*); `ORK_ATTN` unmeasured and is the
 largest remaining prefill lever (attention is ~70% of prefill at 4000 tokens even on f16, ~56 GFLOP/s).
