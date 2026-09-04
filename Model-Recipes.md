@@ -61,7 +61,39 @@ balanced optimum**; Q4_K 26.8 / 7.42.
 
 ---
 
-## Per-model recipes
+## The measured table — one row per model
+
+All measured 2026-09-04 on rk3588 (A76 @2400 MHz, kernel 6.1.115 #70, governors performance),
+`ork_bench` P=512 G=32, decode tok/s. Route 0 = decode on CPU, 1 = dense M==1 on NPU, 2 = + fused FFN
+chain and M=1 group fusion.
+
+| model | fingerprint (n_layer/n_embd/n_ff/attn_kv) | route 0 | route 1 | route 2 | recipe |
+|---|---|---|---|---|---|
+| qwen3-0.6b-f16 | 28 / 1024 / 3072 / 1024 | **15.70** | 5.19–5.25 | 5.12–5.58 | **0** |
+| qwen3-1.7b f16 **and** q8_0 | 28 / 2048 / 12288 / 1024 | **10.21** | — | 10.36 | **0** (tie) |
+| qwen2.5-1.5b-instruct-q8_0 | 28 / 1536 / 17920 / 256 | **11.51** | — | 11.48 | **0** (tie) |
+| **qwen3.5-0.8b-bf16** | 24 / 1024 / 3584 / **0** | 2.44 | **3.13** | 3.13 | **1 — NPU WINS 1.28×** |
+| mamba2-130m-f16 | 24 / 0 / 0 / 0 | **64.88–67.77** | — | 36.30 | 0, *unkeyable* |
+| mamba2-2.7b-q8 | 64 / 0 / 0 / 0 | **6.47** | — | 6.09 | 0, *unkeyable* |
+
+**qwen3.5-0.8b is the first model where decode-on-NPU pays** — 2.44 → 3.13 tok/s, reproducible to
+**±0.4% across 3 trials** (far outside the ~9% band seen on the 0.6b; noise is config-dependent). Route 1
+== route 2 (3.13 both), so the win is **M==1 acceptance alone** and the fused FFN chain contributes
+nothing — the row says route 1. `attn_kv=0` marks the GDN/linear-attention architecture, whose CPU decode
+baseline is unusually low (2.44 vs 10–15 for the dense models), leaving headroom the others don't have.
+This divergence is exactly what the table exists for; a single global default would have hidden it.
+
+**One row covers qwen3-1.7b f16 AND q8_0** — identical fingerprints. That validates keying on *shape*
+rather than name: source precision doesn't change the routing answer, so re-quantizing a model inherits
+its recipe automatically.
+
+**The Mamba rows are deliberately absent from the table.** Their fingerprint collapses to `n_layer` alone
+(SSM models have no `attn_q`/`ffn_gate`/`attn_k` tensors), so a row would risk colliding with any future
+model of the same depth and applying the wrong recipe. A guard rejects such keys and falls through to the
+default — which both measured as best anyway, so nothing is lost. Giving them real rows needs SSM-specific
+fields in the key.
+
+## Per-model detail
 
 ### qwen3-1.7B-w8a8 — the reference model
 
