@@ -620,7 +620,15 @@ Follow-on to the M-fold (output-stationary) prefill matmul: the fold is **weight
 - **Cross-core sharing is impossible.** CBUF is **per-core** — the big-conv capture reused *within each core's own* `task_number=15` stream, never shared. A multi-core M-split would 3× the weight loads.
 - **Measured HW-chain per-tile cost (the decisive number).** `ORK_TRACE` proved both `run_chain_i8` paths (M=1 and M=128) issue **one submit with `task_number=S`** — genuine single-ioctl HW chains (an early "doorbell rings per task → 7 µs/task" reading was the wrong axis, with weight re-stream folded in). `chain_marginal_probe` isolates the true cost by sweeping weight size (S=32, M=1, N=32..1024): **`per_task = 4.38 µs floor + weight_DMA at 10.8 GB/s`**. The slope being *exactly DRAM bandwidth* proves the bulk is weight re-stream (removable by reuse); the irreducible floor is **~4.4 µs** (chain transition + host per-tile handling).
 - **Verdict at the measured floor.** `ws_model` @ 4.4 µs (chained/overlapped): **WS-chip ×0.98–1.03 = dead heat** with the fold; @ 4.0 µs → ×1.07–1.13 (modest win, best on wide ops / large M like ffn-gate). WS-dram still loses (×0.78). So weight-stationary is **break-even**, tipping to a real win only if (a) the per-tile floor is partly reducible host overhead a **lean chain submit** (bypassing the `ork_dyn` wrapper) can shave below ~4 µs, and it grows with M.
-- **Still gated on two unproven mechanisms** (neither settled by the transition number): **cross-task `WEIGHT_REUSE` for a K-tiled matmul weight** (conv proves reuse composes with chaining, but for a small whole filter), and **on-chip int32 accumulator retention across chained tasks** (the sole thing separating WS-chip from the WS-dram wash).
+- ~~Still gated on two unproven mechanisms~~ — **both settled 2026-09-05** ([[Exp-2026-09-05 Session Findings|Exp-2026-09-05-Session-Findings]]):
+  **(a) cross-task `WEIGHT_REUSE` for an int8 matmul weight is PROVEN** on the colsplit M-tile path
+  (`ORK_MTILE_WR=1`) — bit-exact vs a CPU reference, 15% at N=512 to **34% (1.52×) at N=8192**, and it does
+  NOT require the weight to fit `WEIGHT_BANK` (it works at 32 MB). The fold path's "computes wrong" is a
+  property of that path's baked K=3584 N=1216 regcmd, not of the bit.
+  **(b) on-chip accumulator retention is moot** — K-slicing is monotonically WORSE (0.96/0.65/0.39× at
+  S=2/4/8) in NPU time alone, because the output stage scales with S, so free accumulation would recover at
+  most 0.39×. The weight-stationary framing was the wrong one: reuse across **M-tiles at whole K** needs no
+  K-tiling and no accumulation at all.
 - **Incidental finding — `run_chain_i8` HW-chain envelope** (`chain_shape_probe`): chains iff **`K%512==0 && K≤4096`** (board-confirmed exactly); else `rc=-3` → correct fall-back to per-task `run_i8` (the `synth_i8(sched=1)` K-schedule is only valid there). Not a bug.
 - **If pursued:** (1) lean single-`task_number=N` chain submit to measure the floor without the `ork_dyn` host wrapper; (2) WR=1 correctness on a resident matmul tile; (3) cross-task on-chip accumulator retention. Probes: `tools/re/{ws_model,chain_marginal_probe,chain_shape_probe}.c` (+ superseded `ws_xition_probe.c`, `gen_bigconv.py`); ork-driver commits `0924a5d`,`7a7628b`,`c68dcc3`,`767b323`,`babb3be`,`c6a938a`.
 

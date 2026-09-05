@@ -25,6 +25,7 @@ and why the driver is shaped this way*.
   + full-K single-submit), the NPU/RAM-BW telemetry showing decode is idle/parallelism-bound (not
   memory-bound), and the optimization levers.
 - **[Experiment Log](Experiment-Log)** — a running blog of NPU experiments across the open stack
+- **[Session findings 2026-09-05](Exp-2026-09-05-Session-Findings)** — memory hierarchy, engine dispatch and weight reuse: what is closed, what paid (`WEIGHT_REUSE` 1.52×), and the method traps that nearly produced false results
   (ork-driver → ggml-ork → llama.cpp), most recent on top. Each entry has a benchmark table and links
   to a full writeup with the actual code (commit + symbol + env-knob), method, and verdict.
 - **[Optimization Roadmap](Optimization-Roadmap)** — the prioritized next-steps for closing the

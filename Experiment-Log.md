@@ -8,8 +8,12 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
-### 2026-09-05 — ♻️ #39 REOPENED: HW WEIGHT_REUSE is bit-exact and ~15% faster on the colsplit M-tile path
-**Probe:** `tools/wreuse_probe.c` · **knob:** `ORK_MTILE_WR=1` (`src/npu/core/colsplit.c`, `dyn.c`)
+### 2026-09-05 — ♻️ #39 REOPENED: HW WEIGHT_REUSE is bit-exact and up to 1.52× on the colsplit M-tile path
+**Session index:** [[Exp-2026-09-05 Session Findings|Exp-2026-09-05-Session-Findings]] · **Probe:** `tools/wreuse_probe.c` · **knob:** `ORK_MTILE_WR=1` (`src/npu/core/colsplit.c`, `dyn.c`)
+
+**Context that makes this less surprising than it first looks:** the same bit is *already default-on for
+int4* (`ORK_I4_WREUSE`, bit-exact, ~8-15% — see [[Performance]]). The mechanism was never in doubt; what
+was in doubt was whether it could be used for an int8 matmul weight.
 
 #39 closed cross-tile weight reuse as "not achievable on RK3588": setting `WEIGHT_REUSE` (`0x1040` b13)
 skipped the weight re-DMA but **computed wrong**. That verdict was reached entirely on the **fold** path,
