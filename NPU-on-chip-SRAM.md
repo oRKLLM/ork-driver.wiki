@@ -158,12 +158,31 @@ component of a delta is a noise signature, not a mechanism.
 **Placement is NOT the doubt.** `ORK_SRAM_REGCMD=1` genuinely places it — the driver prints
 `956 KB of the regcmd landed in on-chip SRAM`. The capability works; it just does not pay.
 
-**And the right reason it does not pay** (an earlier draft of this page argued it from bandwidth, which is
-the wrong argument for this case — a descriptor ring is not bandwidth-bound, and `syssram` is *designed*
-for descriptor rings): the NPU reads a regcmd **once per submit, 432 bytes** — a few hundred nanoseconds
-against a 130–150 µs job. `syssram`'s real purpose is being available at low latency when DRAM is not (boot,
-suspend/resume, self-refresh), not shaving sub-microsecond fetches off work three orders of magnitude
-longer. There is nothing to win, however well-suited the storage class is.
+**Why it does not pay — corrected twice, so take the third version.**
+
+*Wrong argument #1 (bandwidth):* `syssram` is only 1.2–3 GB/s. True, but irrelevant — a descriptor ring is
+not bandwidth-bound, and `syssram` is *designed* for descriptor rings. Bandwidth kills weights-in-SRAM, not
+this.
+
+*Wrong argument #2 (read once):* "the NPU reads a regcmd once per submit, so there is nothing to win."
+**False, and the code proves it.** `ork_dyn_halt` writes `0x0014 = amount 0` into a **not-yet-executed**
+program's regcmd **after** the submit, flushes it, and the sequencer stops there. An in-flight halt cannot
+work if the chain were slurped at submit time. Per AGENTS.md the kernel programs the PC from the FIRST task
+only and **the hardware walks the chain per task**, fetching each program's `0x0010` (next regcmd addr) and
+`0x0014` (next register-amount) as it reaches it. So regcmd reads are **per task, at task-load time, on the
+sequencer's path.**
+
+*The actual reason — overlap:* **ping-pong** (`RKNPU_JOB_PINGPONG`, `1<<2`) double-buffers the register
+banks and "swaps them the instant a task's register config is done", so task N+1's registers load **while
+task N computes**. The fetch is on the sequencer's path but OFF the critical path, so where it lives is
+invisible. That is consistent with the flat measurements and, unlike the first two arguments, does not
+contradict how the chain demonstrably behaves.
+
+**Falsifiable prediction this makes — UNTESTED:** with ping-pong **off** the register load should be
+exposed, and SRAM placement should then matter. We run ping-pong off deliberately for **any chain carrying
+a LUT** (`submit flags = RKNPU_JOB_PC = 0x1`, not `0x5`, because it races the LUT's SRAM-commit side
+effect — see *NPU-Quirks*). So the fused SDP/LUT chains are the one place `ORK_SRAM_REGCMD` might pay, and
+nobody has measured it there. Everything above was measured with ping-pong ON.
 
 > **Measurement rule for this board:** these probe timings and decode tok/s carry roughly 10% run-to-run
 > spread. A single A/B here is worthless. Use ≥3 trials, or A-B-A. Two separate investigations have now
