@@ -611,7 +611,40 @@ primitive](#tier-11); it's the concrete engine behind [Heterogeneous-Serving-and
   scale would mix in the e.V sum). Then wire the resident buffers into the decode KV-cache lifecycle + lift the
   gate. Folds into the 12d dispatcher (resident KV + concurrent heads).
 
-## <a name="tier-13"></a>Tier 13 — Weight-stationary matmul dataflow (reuse via `WEIGHT_REUSE`) ⚖️ BREAK-EVEN (modeled + measured 2026-07-30)
+## <a name="tier-13"></a>Tier 13 — Weight-stationary matmul dataflow (reuse via `WEIGHT_REUSE`) ⬜ **REOPENED 2026-09-05 — a narrow envelope is PROVEN and worth up to 1.52×; needs characterising before it can ship**
+
+### ⬜ BACKLOG — productionising cross-M-tile `WEIGHT_REUSE`
+
+**What is proven** (`tools/wreuse_probe.c`, `ORK_MTILE_WR=1`, gated to `K==4096 && Sn==1`): on the colsplit
+M-tile path the bit is **bit-exact against an exact int32 CPU reference** and worth **26.4% at N=2048 rising
+to 33.3% (1.5×) at N=8192**, the saving equal to the skipped weight bytes at 10.5 GB/s. `make test` passes
+with the gate on. This is wide-N prefill — the shape colsplit actually runs in production.
+
+**What blocks shipping it:** applied outside the gate it computes WRONG — `make test` fails three
+`test_matmul` goldens (`{256,3584,3584}`, `{256,2048,2048}`, `{96,3584,18944}`). **K=3584 has the same
+`mcap`=64 as K=4096 and still fails**, so the boundary is NOT M-tile geometry and is not understood.
+
+**Work items, in order:**
+1. **Characterise the envelope.** Sweep K ∈ {512…4096} × N × Sn with the probe's CPU-reference check and map
+   exactly where reuse is correct. Until the boundary has a *mechanism*, any gate is a superstition that
+   happens to pass the suite. Start from what distinguishes K=4096 from K=3584 at equal `mcap` — candidates:
+   the synthesised `0x1040` value itself, `Sk` (K-slice count), the `nt_sz` weight-tile alignment, or whether
+   `K` is a power of two.
+2. **Replace the hardcoded gate** (`K==4096 && Sn==1`) with the derived predicate from (1).
+3. **Default it on inside the envelope** — `make test` + `ork_ppl` for quality, not just the probe.
+4. **Measure end-to-end**, not per-matmul: 1.5× on the wide-N projections is worth far less than 1.5× overall,
+   and the prefill share is what decides whether this matters. Use `ork_bench`, per Benchmark Standards.
+5. **Then reconsider the int4 path** — reuse is already default-on there (`ORK_I4_WREUSE`); if the int8
+   envelope has a mechanism, it may widen int4's "within an expert only" restriction too.
+
+**Do NOT widen the gate without re-running `make test` on the SBC.** The failure mode is silent wrong output,
+which the probe caught only because it checks against a CPU reference.
+
+Full record: [[Exp-2026-09-05 Session Findings|Exp-2026-09-05-Session-Findings]] · Experiment Log 2026-09-05.
+
+---
+
+### Original 2026-07-30 investigation (superseded in part by the above)
 
 Follow-on to the M-fold (output-stationary) prefill matmul: the fold is **weight-DMA-bound** — every M-tile submit re-streams the whole `K×N` weight. The question: can a **weight-stationary** dataflow (keep the weight CBUF-resident, reuse it across M-tiles via the `0x1040` `WEIGHT_REUSE` bit, host/on-chip K-accumulate) read each weight byte from DRAM once and win? Investigated end-to-end **board-free first, then measured** (`tools/re/ws_model.c` + three board probes). **Verdict: it sits right AT break-even — not the clear loss an early mis-measurement implied, not a clear win.** Not pursued yet; documented so the next attempt starts from the real numbers.
 
