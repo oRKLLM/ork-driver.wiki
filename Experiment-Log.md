@@ -8,6 +8,41 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-09-05 — ❌ On-chip SRAM: every lever measured flat, and WHY was wrong three times
+**Full page:** [[NPU on-chip SRAM|NPU-on-chip-SRAM]]
+
+The 956 KB `syssram` block (DTB Change 1) has been a standing "next lever" since 2026-06-26. It is now
+closed, and the closing is more instructive than the verdict — this page existed but was **never linked
+from this log**, which is why the same ground was re-covered three times in one session.
+
+| lever | result | why |
+|---|---|---|
+| weights in SRAM | **flat** (1100 vs 1099 µs; 17373 vs 17411) | streamed, and 956 KB holds no real layer |
+| `ORK_SRAM_REGCMD` | **flat** (A/B 2026-08-26, re-confirmed 2026-09-04) | ~1 KB against **115 µs/program** |
+| task descriptors in SRAM | **HARD WEDGE** — no ping, plug power-cycle | `0x40b` carries `KERNEL_MAPPING`; the kernel reads them |
+| SRAM ∥ DRAM for aggregate bandwidth | **flat** — 90%/78% vs 90%/77% concurrent, 3 trials | same LPDDR controller; a storage class, not a second port |
+
+**Placement is not the doubt** — the driver prints `956 KB of the regcmd landed in on-chip SRAM`, and a
+weight alloc drops the pool by exactly its size. It works. It just buys nothing.
+
+**Three wrong explanations, each killed by the next measurement:** (1) *bandwidth* (1.2–3 GB/s vs DRAM's
+measured 10.5) — true but irrelevant, a descriptor ring is not bandwidth-bound and `syssram` is *designed*
+for descriptor rings; (2) *"read once per submit"* — **false**, `ork_dyn_halt` rewrites a not-yet-executed
+program's `0x0014` **after** submit and the sequencer honours it, proving reads are per-task at walk time;
+(3) *"ping-pong hides the fetch, so it should pay with ping-pong off"* — **tested and falsified**, a 2×2 on
+a real 6-program single-core chain is flat in all four cells, and ping-pong itself is flat too, so the
+fetch was never on the critical path in either mode. What survives is magnitude: ~1 KB against 115 µs.
+
+**Two false-positive "wins", both killed by replication** (2026-08-26 and 2026-09-04). The second one's
+tell: the single-shot delta included *kernel hardware time* improving 15%, which regcmd placement cannot
+plausibly cause. **A physically implausible component of a delta is a noise signature, not a mechanism.**
+These probe timings carry ~10% run-to-run spread — a single A/B here is worthless; use ≥3 trials or A-B-A.
+
+**What SRAM is actually good for here:** memory that costs no DRAM/IOVA (the one deliberate use in-tree —
+`ork_pc_compile` parks its regcmd pool there), and low latency for small always-available objects. We have
+no latency bottleneck: the M=1 per-call cost is CPU work (synth, bsync, descriptors). **Verdict:** ❌ do not
+spend more on it without a mechanism predicting a win in *latency of a small hot object*.
+
 ### 2026-09-03 — ★★★★ KV quantization is a 4× attention TAX, not a bandwidth win — and it explains the "serving gap"
 **Full page:** [[Exp-2026-09-03-KV-Cache-Quantization]]
 
