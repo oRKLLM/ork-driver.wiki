@@ -124,3 +124,47 @@ This is the counterintuitive part, and it is the reason every SRAM lever has com
 And per row [3]: even with the weight in SRAM the NPU and CPU still degrade each other (93% / 85%), so SRAM
 is **not** a separate memory path in practice. That closes the "partition the NPU onto SRAM while the CPU
 uses DRAM" idea on measurement rather than theory.
+
+
+## ⚠ `ORK_SRAM_REGCMD` false positive — reproduced a SECOND time, 2026-09-04
+
+The 2026-08-26 entry says an apparent win was "a false positive caught by the A-B-A control". That trap
+caught a second person, so it is worth spelling out.
+
+Re-tested at M=1 decode (down shape, K=3072 N=1024) with the doorbell phase split, which the original A/B
+did not have. **The single-shot A/B looked like a clear win:**
+
+| | DRAM | SRAM |
+|---|---|---|
+| total | 0.461 ms | 0.403 ms (1.14×) |
+| begin | 249.4 µs | 220.3 |
+| end (post) | 134.6 µs | 105.6 (1.27×) |
+| kernel hw/job | 148.6 µs | 129.6 (1.15×) |
+
+**Three-trial replication reversed it completely:**
+
+| trial | DRAM | SRAM |
+|---|---|---|
+| 1 | 0.408 | 0.458 |
+| 2 | 0.421 | 0.432 |
+| 3 | 0.401 | 0.431 |
+
+Ranges overlap entirely (DRAM 0.401–0.461, SRAM 0.403–0.458). **Verdict unchanged: no measurable effect.**
+
+**The tell that should have stopped it earlier:** the single-shot showed *kernel hardware time* improving
+15%. Where the regcmd lives cannot plausibly speed the NPU's compute by 15% — a physically implausible
+component of a delta is a noise signature, not a mechanism.
+
+**Placement is NOT the doubt.** `ORK_SRAM_REGCMD=1` genuinely places it — the driver prints
+`956 KB of the regcmd landed in on-chip SRAM`. The capability works; it just does not pay.
+
+**And the right reason it does not pay** (an earlier draft of this page argued it from bandwidth, which is
+the wrong argument for this case — a descriptor ring is not bandwidth-bound, and `syssram` is *designed*
+for descriptor rings): the NPU reads a regcmd **once per submit, 432 bytes** — a few hundred nanoseconds
+against a 130–150 µs job. `syssram`'s real purpose is being available at low latency when DRAM is not (boot,
+suspend/resume, self-refresh), not shaving sub-microsecond fetches off work three orders of magnitude
+longer. There is nothing to win, however well-suited the storage class is.
+
+> **Measurement rule for this board:** these probe timings and decode tok/s carry roughly 10% run-to-run
+> spread. A single A/B here is worthless. Use ≥3 trials, or A-B-A. Two separate investigations have now
+> produced an apparent SRAM win that vanished on replication.
