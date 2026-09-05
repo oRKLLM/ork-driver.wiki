@@ -46,9 +46,26 @@ WEIGHT_BANK" is not supported here either; what distinguishes this path from the
 - **"Matches base" is not "is correct".** The A/B was extended to check both arms against an exact CPU
   reference on a strided sample covering every output tile.
 
+**It composes with N-tiling, and the gain GROWS with N** (colsplit already splits N across the 3 cores; each
+core reuses its own segment's weight):
+
+| N | weight | base µs | reuse µs | gain |
+|---|---|---|---|---|
+| 512 | 2 MB | 1555.7 | 1321.8 | −15.0% |
+| 1024 | 4 MB | 2009.4 | 1636.3 | −18.6% |
+| 2048 | 8 MB | 3128.5 | 2292.9 | −26.7% |
+| 4096 | 16 MB | 5188.7 | 3607.2 | −30.5% |
+| 8192 | 32 MB | 9347.7 | 6160.0 | **−34.1% (1.52×)** |
+
+Bit-exact and CPU-reference-verified at every size. The mechanism is confirmed quantitatively at scale: at
+N=8192 the skipped weight is 4096×2731×3 tiles ≈ **33.5 MB per core**, saving 3188 µs — i.e. **10.5 GB/s**,
+exactly the known single-core weight-stream rate. It asymptotes toward the 4× weight-traffic reduction that
+4 M-tiles allow, bounded by the non-weight part of the op.
+
 **Status:** #39's "definitively closed" stands for the **fold** path and for cross-*op* reuse; it does **not**
-hold for cross-**M-tile** reuse on the colsplit path. Open: why this path tolerates reuse above the nominal
-bank capacity, whether it composes with N-tiling, and whether it is safe enough to default on.
+hold for cross-**M-tile** reuse on the colsplit path, which is where wide-N prefill actually runs. Open: why
+this path tolerates reuse far above the nominal bank capacity, and whether it is safe to default on (needs
+`make test` + a real end-to-end prefill, not just a probe).
 
 ---
 
