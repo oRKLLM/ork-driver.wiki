@@ -208,8 +208,9 @@ W4A4 perplexity study or future wider-IOVA / DDR5 silicon where the dispatch flo
 - **Expert-parallel** (whole experts one-per-core, the coalesce path) = **1.6×** on the matmuls vs per-expert
   colsplit (which is floor-bound ≈ 1×) — DRAM-contention-capped below the ideal 3×. Still far below CPU.
 - **DEAD/flat** (all measured): submit-coalescing (ioctls were never the wall), SRAM-as-transfer-bus
-  (CPU↔SRAM is uncached ~1.2 GB/s → cacheable ~3 GB/s, and 956 KiB is too small; the feed isn't the
-  bottleneck), M-pad reduction, and a blocking+single-verify "poll fix". The floor is fixed-function
+  (CPU↔SRAM is uncached ~1.2 GB/s → true cacheable+flush ~3 GB/s, and 956 KiB is too small; the feed isn't
+  the bottleneck — note it IS a confirmed *separate port*, 104% retention under DRAM saturation, so the kill
+  is size and feed rate, NOT contention; see [[NPU-on-chip-SRAM]]), M-pad reduction, and a blocking+single-verify "poll fix". The floor is fixed-function
   per-program setup — no memory/feed trick touches it (fixed-function NVDLA has no persistent-kernel escape
   hatch, unlike GPU grouped-GEMM).
 

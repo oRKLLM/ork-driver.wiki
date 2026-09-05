@@ -20,14 +20,23 @@ from this log**, which is why the same ground was re-covered three times in one 
 | weights in SRAM | **flat** (1100 vs 1099 µs; 17373 vs 17411) | streamed, and 956 KB holds no real layer |
 | `ORK_SRAM_REGCMD` | **flat** (A/B 2026-08-26, re-confirmed 2026-09-04) | ~1 KB against **115 µs/program** |
 | task descriptors in SRAM | **HARD WEDGE** — no ping, plug power-cycle | `0x40b` carries `KERNEL_MAPPING`; the kernel reads them |
-| SRAM ∥ DRAM for aggregate bandwidth | **flat** — 90%/78% vs 90%/77% concurrent, 3 trials | same LPDDR controller; a storage class, not a second port |
+| NPU **weight** in SRAM ∥ CPU on DRAM | **flat** — 90%/78% vs 90%/77% concurrent, 3 trials | NPU side is submit-overhead-bound, so placement cannot move it |
+| **CPU→SRAM ∥ 3 cores saturating DRAM** (2026-08-11) | **separate port CONFIRMED — 104%** (2.89→2.99 GB/s, unaffected) | SRAM traffic does not spend DRAM's budget; additivity is real |
 
 **Placement is not the doubt** — the driver prints `956 KB of the regcmd landed in on-chip SRAM`, and a
 weight alloc drops the pool by exactly its size. It works. It just buys nothing.
 
+**Do not read the flat weight row as "SRAM is not a separate port."** It is one — measured, 2026-08-11.
+A 2026-09-05 revision of the topic page asserted the opposite ("same LPDDR controller"), invented to
+explain the flat row; it was corrected once the original probes (`test_sram_bw`, `test_sram_npubw`,
+`test_sram_pipe`) were found. The unclosed gap in BOTH directions: the 2026-08-11 saturation was CPU
+threads, and the 2026-09-05 NPU side was not weight-bandwidth-bound, so *NPU-read ‖ CPU-write* has never
+been measured airtight.
+
 **Three wrong explanations, each killed by the next measurement:** (1) *bandwidth* (1.2–3 GB/s vs DRAM's
-measured 10.5) — true but irrelevant, a descriptor ring is not bandwidth-bound and `syssram` is *designed*
-for descriptor rings; (2) *"read once per submit"* — **false**, `ork_dyn_halt` rewrites a not-yet-executed
+measured 10.5 — and note the 1.2 is the **uncached mapping**, where SRAM and DRAM are identical, not a
+property of SRAM) — true but irrelevant, a descriptor ring is not bandwidth-bound and `syssram` is
+*designed* for descriptor rings; (2) *"read once per submit"* — **false**, `ork_dyn_halt` rewrites a not-yet-executed
 program's `0x0014` **after** submit and the sequencer honours it, proving reads are per-task at walk time;
 (3) *"ping-pong hides the fetch, so it should pay with ping-pong off"* — **tested and falsified**, a 2×2 on
 a real 6-program single-core chain is flat in all four cells, and ping-pong itself is flat too, so the

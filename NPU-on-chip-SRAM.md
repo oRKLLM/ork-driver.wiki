@@ -214,7 +214,7 @@ false-positive "wins", both killed by replication. The knob works, places 956 KB
 > produced an apparent SRAM win that vanished on replication.
 
 
-## No aggregate-bandwidth win from SRAM+DRAM — measured 2026-09-05
+## Aggregate bandwidth: SRAM IS a separate port, but the NPU-weight case is flat — 2026-08-11 / 2026-09-05
 
 A recurring hope is that running the NPU out of SRAM while the CPU streams DRAM raises *aggregate*
 bandwidth, since they would use different memories. `sram_bw_probe`, 3 trials each, concurrent throughput
@@ -229,15 +229,45 @@ as a percentage of each engine's solo rate:
 the ~1.7× aggregate comes from *having two engines*, not from SRAM. A single trial had suggested SRAM was
 worse (98/84 → 90/77); replication showed that was noise as well.
 
-**Why:** `syssram` is behind the same fabric and the same memory controller —
-*"The NPU, Mali GPU and CPU share a single LPDDR controller (~20–30 GB/s aggregate on RK3588)"*
-([Heterogeneous-Serving-and-Scheduling](Heterogeneous-Serving-and-Scheduling)). It is a different storage
-class, not a second port. The aggregate-bandwidth result that IS recorded belongs to the **CPU+GPU+NPU
-tensor split** ([Performance](Performance)) — that is engine count, and a genuinely separate consumer.
+**Why it is flat here is NOT "SRAM shares the DRAM controller."** That explanation was written on
+2026-09-05 and is **wrong** — it was directly falsified on 2026-08-11:
+
+> **SRAM IS a separate port (confirmed, A76 core 4): CPU→SRAM cacheable+flush held at 104%
+> (2.89 → 2.99 GB/s) while three big cores saturated DRAM — completely unaffected.**
+
+So SRAM traffic genuinely does *not* spend DRAM's budget, and additivity is real. What the 2026-09-05
+table above shows is narrower: **placing the NPU's weight in SRAM does not help**, and the ~90%/~80%
+mutual degradation is therefore *not* DRAM-bus contention being relieved. Two candidate explanations, both
+open:
+
+- the NPU side at this size is **submit-overhead-bound, not weight-bandwidth-bound** (measured 2026-08-11:
+  ~331 µs for what should be ~18 µs of streaming — ~95% overhead), so weight placement cannot move it; and
+- the residual mutual slowdown may be fabric/interconnect or scheduler contention that is shared even when
+  the *memories* are not.
+
+Do not resolve this by assertion again — it needs a probe where the NPU side is demonstrably
+weight-bandwidth-bound. Note the 2026-08-11 separate-port test also has an unclosed caveat of its own: the
+DRAM saturation was **CPU threads, not the NPU**, so the exact *NPU-weight-read ‖ CPU-SRAM-write* case has
+never been measured airtight in either direction.
+
+**And the CPU-side numbers are about the mapping, not the memory.** Through the default uncached
+(`pgprot_noncached`) mapping, SRAM and DRAM are **identical** — 1.19 GB/s write both. The "~3 GB/s" figure
+is the true CPU→SRAM *feed* ceiling once the data actually lands (write-combine 3.17; cacheable + `dc cvac`
+flush 2.77), and it is affinity-**insensitive** (A55 ≈ A76), unlike the ~21 GB/s cacheable write-only
+number, which is a **cache illusion** (writes sitting in L1/L2). Any claim that "on-chip SRAM is slower than
+DRAM because it is a narrow port" is unfounded — see [[Performance]] and the
+`test_sram_bw` / `test_sram_npubw` / `test_sram_pipe` probes (2026-08-11).
+
+The separate CPU+GPU+NPU **tensor-split** aggregate result ([Performance](Performance)) is a different
+lever again — that one is engine count.
 
 ### So what IS on-chip SRAM good for here?
 
-Being straight: **for this workload, nothing measurable.** Its only real properties are
+Being straight: **for the weight and regcmd cases, nothing measurable.** The one role that measured
+*real* and is still open is an **activation pipe**: separate port (confirmed), contention-free, but it
+feeds at only ~3 GB/s and holds ~700 KiB usable. It pays only if the activation traffic routed through it
+is worth ≤3 GB/s and the DRAM contention avoided is worth more than the slow feed. Weights are out on
+**size**, not bandwidth (700 KiB usable vs 9.67 GiB resident = 0.007%). Its other properties are
 
 1. **Memory that costs no DRAM and no IOVA.** The one deliberate use in the tree — `ork_pc_compile` parks
    its regcmd pool there because it is "otherwise-unused memory, so residing there frees DRAM/IOVA for the
