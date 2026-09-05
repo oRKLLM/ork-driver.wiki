@@ -184,6 +184,42 @@ Both the primitive and the shader were checked before blaming the hardware:
 A production kernel would beat 17.5, but not by 18×. The conclusion is robust to shader quality: **for int8
 GEMM the NPU is roughly an order of magnitude ahead of Mali on this SoC.**
 
+## Accumulator retention — chased, and CLOSED negative (no RE needed)
+
+The reasoning that led here: the M-tile cap is CBUF-capacity-driven (`cap×K` ≈ const — measured 704@K512,
+320@K1024, 128@K2048, 64@K4096), so weight traffic for M rows is `M·K²·N/const` — quadratic in K. Splitting
+K into S slices should cut weight traffic by S, and the only thing standing in the way is that ork
+host-sums the S partials (`npu.c:123`, `chain.c:400/614`). Hence: is on-chip accumulator retention the
+missing mechanism worth reverse-engineering?
+
+**Measured first, before touching the output stage** (`tools/ksplit_accum_probe.c`, M=704 K=4096 N=1024,
+every arm verified bit-exact against the single-task result):
+
+| S | NPU-only time | GMAC/s | vs single |
+|---|---|---|---|
+| 1 (single K=4096 task) | **5.31 ms** | **555.8** | 1.00× |
+| 2 | 5.58 ms | 529.6 | 0.96× |
+| 4 | 8.13 ms | 363.3 | 0.65× |
+| 8 | 13.69 ms | 215.7 | 0.39× |
+
+**K-slicing is monotonically WORSE, and that is the NPU time alone — before any accumulation cost.** Adding
+the host sum (5.07 ms at S=8) takes it to 0.28×. So even if accumulator retention were completely free it
+would recover at most 0.39×, i.e. it cannot make K-slicing win. **The mechanism is not worth
+reverse-engineering: there is nothing behind it.**
+
+**Why the premise was wrong.** Weight traffic *does* fall with S, but the **output stage** cost scales
+*with* S: every slice produces a full M×N int32 cube, so S=8 writes 23 MB of partials instead of 2.9 MB and
+does 8× the output-stage work. That swamps the weight saving. The cost model is not weight-DMA alone —
+it is weight-DMA **plus per-output-element work that K-slicing multiplies**. This is the concrete reason
+behind Tier 13's break-even result and behind the vendor never K-slicing either.
+
+### Correction: the NPU is faster at compute than earlier numbers in this page implied
+
+The single-task path reaches **555.8 GMAC/s = 1.11 TOPS = 18.5% of the 6 TOPS nameplate** (2 TOPS/core × 3),
+against the 322 GMAC/s measured earlier through `ork_i8_mm_run_chain` with T chained tasks. **The chained
+path understates NPU compute by ~1.7×**; large-M `ork_i8_mm_run` is the right shape to quote. Consequently
+the NPU-vs-Mali int8 GEMM gap is **32×** (555.8 vs 17.5 GMAC/s), not the 18× stated above.
+
 ## L3 cache for weight residency — no, for three independent reasons
 
 - **The NPU is a non-coherent DMA master.** `/proc/device-tree/npu@fdab0000` has **no `dma-coherent`
