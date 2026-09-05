@@ -212,3 +212,42 @@ false-positive "wins", both killed by replication. The knob works, places 956 KB
 > **Measurement rule for this board:** these probe timings and decode tok/s carry roughly 10% run-to-run
 > spread. A single A/B here is worthless. Use ≥3 trials, or A-B-A. Two separate investigations have now
 > produced an apparent SRAM win that vanished on replication.
+
+
+## No aggregate-bandwidth win from SRAM+DRAM — measured 2026-09-05
+
+A recurring hope is that running the NPU out of SRAM while the CPU streams DRAM raises *aggregate*
+bandwidth, since they would use different memories. `sram_bw_probe`, 3 trials each, concurrent throughput
+as a percentage of each engine's solo rate:
+
+| weight in | t1 | t2 | t3 |
+|---|---|---|---|
+| DRAM | 90% / 78% | 90% / 85% | 90% / 78% |
+| SRAM | 90% / 77% | 89% / 84% | 97% / 76% |
+
+**Identical within noise.** Both configurations degrade the same under contention (~90% NPU, ~80% CPU), so
+the ~1.7× aggregate comes from *having two engines*, not from SRAM. A single trial had suggested SRAM was
+worse (98/84 → 90/77); replication showed that was noise as well.
+
+**Why:** `syssram` is behind the same fabric and the same memory controller —
+*"The NPU, Mali GPU and CPU share a single LPDDR controller (~20–30 GB/s aggregate on RK3588)"*
+([Heterogeneous-Serving-and-Scheduling](Heterogeneous-Serving-and-Scheduling)). It is a different storage
+class, not a second port. The aggregate-bandwidth result that IS recorded belongs to the **CPU+GPU+NPU
+tensor split** ([Performance](Performance)) — that is engine count, and a genuinely separate consumer.
+
+### So what IS on-chip SRAM good for here?
+
+Being straight: **for this workload, nothing measurable.** Its only real properties are
+
+1. **Memory that costs no DRAM and no IOVA.** The one deliberate use in the tree — `ork_pc_compile` parks
+   its regcmd pool there because it is "otherwise-unused memory, so residing there frees DRAM/IOVA for the
+   rest of the pipeline". Real, but 956 KB against the 4 GiB IOVA window is **0.02%**; it matters only at
+   the edge.
+2. **Low latency for small always-available objects** — which is what `syssram` is designed for, and we
+   have no latency bottleneck: the M=1 per-call cost is CPU work (synth, bsync, descriptors), not memory
+   latency.
+
+Every lever tried against it has measured flat or worse — weights (streamed, and 956 KB holds no real
+layer), regcmd (negligible against 115 µs/program), descriptors (hard wedge; kernel-read), and the
+partition above. Do not spend more on it without a mechanism that predicts a win in *latency of a small
+hot object*, which is the only thing it is actually better at.
