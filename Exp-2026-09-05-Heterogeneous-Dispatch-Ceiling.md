@@ -1,8 +1,17 @@
 # Exp-2026-09-05 — Heterogeneous dispatch: the bus ceiling is ~30 GB/s, and two engines already reach it
 
 **Question:** decode is weight-streaming work. If CPU + NPU together beat either alone, does adding the
-Mali GPU as a third engine beat *that*? **Answer: no.** The DDR controller saturates at ~30 GB/s / ~88–90%
-load, CPU+NPU already reach 29.3 GB/s of it, and a third engine only redistributes the same total.
+Mali GPU as a third engine beat *that*?
+
+**Answer: it depends entirely on whether the third engine's work is memory-bound or compute-bound.**
+
+- **Memory-bound third engine: NO GAIN.** The DDR controller saturates at ~30 GB/s / ~88–90% load, CPU+NPU
+  already reach 29.3 GB/s of it, and a third memory client only redistributes the same total.
+- **Compute-bound third engine: GENUINELY ADDITIVE.** Mali running a compute-bound kernel (DMC 0%) beside a
+  CPU+NPU pair saturating the bus at 88% cost **0.7%** of their throughput and lost **0.1%** of its own.
+
+The two resources are separate, so heterogeneous work overlaps for free. The homogeneous result below is
+the special case, not the rule.
 
 **Kernel** `6.1.115-vendor-rk35xx-fence`, board `10.3.0.236`, DMC 2112 MHz.
 **Probes:** `tools/engine_mix_probe.c`, `tools/vk_bw_probe.c` (+ `tools/vkbw.comp`).
@@ -70,8 +79,51 @@ Mali was run concurrently (Vulkan compute streaming) while the CPU+NPU sweep was
 CPU and NPU. Every configuration in the sweep was depressed proportionally (a single CPU core dropped
 6.91 → 4.33 GB/s) while DMC stayed pinned near saturation regardless of how many engines were demanding.
 
-**So a third engine does not beat two. It cannot: the bus is the binding constraint, and two engines
-already reach ~98% of what it will deliver.**
+**So a third engine doing MEMORY work does not beat two.** The bus is the binding constraint and two
+engines already reach ~98% of what it will deliver.
+
+## But a compute-bound third engine IS additive
+
+The test above is homogeneous — every engine streaming. Repeat it with Mali running a **compute-bound**
+kernel instead (four independent dependent-integer chains per invocation, one `uint` written; measured
+**DMC avg 0%**, so it is genuinely memory-free):
+
+| | solo | concurrent | retention |
+|---|---|---|---|
+| Mali compute | 7978.1 Mit/s | 7970.2 Mit/s | **99.9%** |
+| CPU+NPU memory (GEMV) | 29.30 GB/s | 29.10 GB/s | **99.3%** |
+
+**Both sides keep essentially everything**, against a bus already at 88%. Compare the same GPU doing
+*memory* work, which cut CPU+NPU to 16.92 GB/s (58%). Same engine, same board — the only variable is which
+resource its work consumes.
+
+### Additivity is proportional to how memory-free the "compute" work really is
+
+The NPU can be made compute-bound too, by raising M so one weight stream is amortised over many rows
+(`ORK_MIX_NPU_M=256`, K=1024, N=160 → 97.9 GMAC/s at **DMC 16%**, versus 63% at M=1). But it is only
+*partially* memory-free: at M=256 each task still reads A (256 KiB) and writes C (160 KiB) against 160 KiB
+of weight. The result tracks that exactly:
+
+| config | CPU retention | NPU retention | DMC |
+|---|---|---|---|
+| CPU1 + NPU(M=256) | 95% | **96%** | 35% |
+| CPU2 + NPU(M=256) | 96% | 79% | 52% |
+| CPU3 + NPU(M=256) | 92% | 61% | 67% |
+
+**Additivity holds while the bus has headroom and erodes as it fills.** Mali's truly memory-free kernel
+stayed additive even at 88%; the NPU's partially-memory-free one starts losing past ~50%.
+
+> **The rule:** engines are additive when they contend for *different* resources and zero-sum when they
+> contend for the same one. "How many engines" is the wrong question; "what does each engine's work
+> consume" is the right one. Any dispatch decision should be made on the *resource profile* of the op, not
+> on engine count.
+
+### Caveat on the M>1 accounting
+
+At M>1 the `GB/s` column counts **weight bytes only**, while the NPU also moves A and C — at M=256 that is
+256 + 160 KiB against 160 KiB of weight, so the column undercounts NPU DRAM traffic ~3.6×. DMC is the
+arbiter there, not the sum. (This is the same class of error as the retracted 37.4 GB/s figure; the metric
+is kept because it is the right one at M=1, which is the decode shape.)
 
 ## What this means for heterogeneous decode dispatch
 
@@ -79,13 +131,14 @@ already reach ~98% of what it will deliver.**
   A 1.7B Q8_0 (~1.7 GB/token) tops out near ~17 tok/s; the measured 12.8 is already **~73% of the wall**.
   A 7B Q8_0 (~7 GB/token) tops out near ~4.3 tok/s, and the recorded 0.89 is **~20%** — so the headroom is
   model-dependent, and largest exactly where decode is slowest.
-- **The lever is memory-level parallelism, not engine count.** Single-engine decode leaves the bus 40–80%
-  idle because it is latency-bound. CPU+NPU together already close that to ~98%. Adding Mali adds demand to
-  an already-saturated bus.
-- **Where a third engine could still earn its place** is not bandwidth but *work placement*: an op Mali can
-  do with fewer DRAM bytes, or one that keeps data on-chip. That is a scheduling question — which engine
-  does a given op for the fewest bytes — not an aggregate-bandwidth question. Nothing here argues Mali is
-  useless; it argues Mali cannot add *bandwidth*.
+- **For memory-bound work the lever is memory-level parallelism, not engine count.** Single-engine decode
+  leaves the bus 40–80% idle because it is latency-bound; CPU+NPU together close that to ~98%.
+- **For a mixed workload, a third engine is real throughput.** A compute-bound op — speculative/draft
+  verify at M>1, or anything whose working set stays on-chip — runs on a third engine essentially free
+  while the memory-bound decode stream continues at full rate. This is the configuration the
+  speculative-pipeline direction already implies, and it is now measured rather than assumed.
+- **Dispatch on resource profile, not engine count.** The scheduling question is "what does this op
+  consume", and the payoff comes from pairing ops that consume *different* resources.
 - Pair this with [[Exp-2026-09-05 Fixed Per-Task Cost|Exp-2026-09-05-Fixed-Per-Task-Cost]]: getting to the
   ceiling also requires the NPU's host-side per-task cost not to inflate under CPU load, which is what the
   precompiled regcmd cache fixes.

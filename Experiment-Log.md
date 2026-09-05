@@ -35,11 +35,24 @@ Total bus traffic did **not** rise; Mali took ~12 GB/s straight out of the other
 already shown itself in the two-engine data — `CPU2+NPU` 30.08 vs `CPU3+NPU` 30.12, i.e. a whole extra core
 of demand bought 0.04 GB/s and only changed the split.
 
-**So a third engine cannot beat two on bandwidth.** For decode this sets a hard wall of ~30 GB/s ÷ bytes
-per token: a 1.7B Q8_0 tops out near 17 tok/s (measured 12.8 = 73% of the wall, little left), while a 7B
-Q8_0 tops out near 4.3 (measured 0.89 = 20%, lots left). The lever is memory-level parallelism, not engine
-count — and where Mali could still earn a place is *work placement* (an op done in fewer DRAM bytes), which
-is a scheduling question, not an aggregate-bandwidth one.
+**A third MEMORY-bound engine cannot beat two on bandwidth.** For decode this sets a hard wall of ~30 GB/s
+÷ bytes per token: a 1.7B Q8_0 tops out near 17 tok/s (measured 12.8 = 73% of the wall, little left), while
+a 7B Q8_0 tops out near 4.3 (measured 0.89 = 20%, lots left).
+
+**But a COMPUTE-bound third engine is genuinely additive** — the homogeneous test above is the special
+case, not the rule. Mali running a memory-free kernel (verified **DMC 0%**) beside the CPU+NPU pair already
+holding the bus at 88%:
+
+| | solo | concurrent | retention |
+|---|---|---|---|
+| Mali compute | 7978.1 Mit/s | 7970.2 Mit/s | **99.9%** |
+| CPU+NPU memory | 29.30 GB/s | 29.10 GB/s | **99.3%** |
+
+Both keep essentially everything, versus the same GPU doing *memory* work cutting CPU+NPU to 58%. And
+additivity scales with how memory-free the compute work actually is: the NPU made compute-bound via M=256
+(97.9 GMAC/s at DMC 16%) retains 96% against one CPU core but only 61% against three, because at M=256 it
+still moves A and C. **Engines are additive when they contend for different resources and zero-sum when
+they contend for the same one — dispatch on resource profile, not engine count.**
 
 ---
 
