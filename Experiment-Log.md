@@ -8,6 +8,50 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-09-05 — ♻️ #39 REOPENED: HW WEIGHT_REUSE is bit-exact and ~15% faster on the colsplit M-tile path
+**Probe:** `tools/wreuse_probe.c` · **knob:** `ORK_MTILE_WR=1` (`src/npu/core/colsplit.c`, `dyn.c`)
+
+#39 closed cross-tile weight reuse as "not achievable on RK3588": setting `WEIGHT_REUSE` (`0x1040` b13)
+skipped the weight re-DMA but **computed wrong**. That verdict was reached entirely on the **fold** path,
+whose `0x1040`/`0x1030` come **baked from a K=3584 N=1216 capture** — so K and N are not patchable there and
+every test ran a 4.36 MB weight. Re-tested on the path where `0x1040` is **synthesised** from `mc`
+(`ork_dyn_begin_colsplit`'s M-tile loop, which already emits one program per M-tile all sharing one weight):
+
+| N | weight | vs CPU reference | base µs | reuse µs | |
+|---|---|---|---|---|---|
+| 32 | 128 KB | ref-ok | 1540.6 | 1548.3 | — |
+| 64 | 256 KB | ref-ok | 1631.5 | 1636.4 | — |
+| 128 | 512 KB | ref-ok | 937.8 | 898.7 | **−4.2%** |
+| 256 | 1 MB | ref-ok | 1248.1 | 1151.7 | **−7.7%** |
+| 512 | 2 MB | ref-ok | 1544.5 | 1316.4 | **−14.8%** |
+
+**Bit-exact against an exact int32 CPU reference at every size**, and the gain replicates across four runs
+with non-overlapping distributions (N=512: base 1477–1545, reuse 1247–1316). The magnitude is mechanistically
+consistent: per-core weight ≈700 KB × 3 skipped M-tiles ≈ 2.1 MB, ≈210 µs at ~10 GB/s, against ~230 µs
+observed. So the bit really is eliding the weight re-stream, and correctly.
+
+**The residency story does NOT explain it.** The observed `0x1040` base on this path is `0x48`
+(`DATA_BANK=8, WEIGHT_BANK=4` ≈ 128 KB), and reuse is bit-exact *well above* that size — the gain grows with
+weight size rather than vanishing past the bank capacity. So "reuse works only when the weight fits
+WEIGHT_BANK" is not supported here either; what distinguishes this path from the fold path is still open.
+
+**Method notes, all of which nearly produced a false result:**
+- **A stale build faked five bit-exact rows.** ccache did not rebuild the objects, so the binary under test
+  had no knob in it; every "no effect" reading was of unmodified code. `touch` + rebuild fixed it. Verify a
+  knob actually fires (a debug print, a write count) before believing a null.
+- **The positive control worked, violently.** Clobbering `0x1040` to a bogus split produced `RKNPU: job
+  timeout … 60799192us` + six soft resets — which proves the write reaches the hardware far better than
+  wrong output would, but is a reset-thrash pattern that has previously escalated to a kernel Oops. It is
+  kept in-source but is NOT run by default.
+- **"Matches base" is not "is correct".** The A/B was extended to check both arms against an exact CPU
+  reference on a strided sample covering every output tile.
+
+**Status:** #39's "definitively closed" stands for the **fold** path and for cross-*op* reuse; it does **not**
+hold for cross-**M-tile** reuse on the colsplit path. Open: why this path tolerates reuse above the nominal
+bank capacity, whether it composes with N-tiling, and whether it is safe enough to default on.
+
+---
+
 ### 2026-09-05 — 🧱 Heterogeneous dispatch: the bus ceiling is ~30 GB/s and TWO engines already reach it
 **Full page:** [[Exp-2026-09-05 Heterogeneous Dispatch Ceiling|Exp-2026-09-05-Heterogeneous-Dispatch-Ceiling]]
 
