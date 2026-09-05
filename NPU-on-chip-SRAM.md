@@ -245,10 +245,25 @@ open:
 - the residual mutual slowdown may be fabric/interconnect or scheduler contention that is shared even when
   the *memories* are not.
 
-Do not resolve this by assertion again — it needs a probe where the NPU side is demonstrably
-weight-bandwidth-bound. Note the 2026-08-11 separate-port test also has an unclosed caveat of its own: the
-DRAM saturation was **CPU threads, not the NPU**, so the exact *NPU-weight-read ‖ CPU-SRAM-write* case has
-never been measured airtight in either direction.
+**RESOLVED — measured, not asserted** (`tools/sram_port_probe.c`, 2026-09-05, kernel
+`6.1.115-vendor-rk35xx-fence`; full record: [[Exp-2026-09-05 SRAM Aggregate
+Bandwidth|Exp-2026-09-05-SRAM-Aggregate-Bandwidth]]). Re-run with the NPU driven into a demonstrably
+weight-bandwidth-bound regime (16 tasks chained over a 640 KiB weight, 73% streaming fraction, verified by
+an in-run fit that voids the run below 70%) and with a **SPIN** contender to divide out scheduling:
+
+| place | solo | under SPIN | under LOAD | memory-attributable |
+|---|---|---|---|---|
+| DRAM weight | 20.54 GB/s | 100.0% | 13.85 GB/s | **67.5%** |
+| SRAM weight | 20.64 GB/s | 100.0% | 13.97 GB/s | **67.7%** |
+
+**Δ +0.2 pp**, replicated at three weight sizes with the sign flipping. So the answer is the *first* bullet
+above, and it is now directional: **SRAM is a separate port for CPU access and NOT for NPU weight reads.**
+Never write the unqualified sentence again — it has now been wrong in each direction.
+
+The residual contention also localises: the weight stream slows **1.22×** under a 23.5 GB/s CPU load while
+the fixed DRAM-resident per-task remainder (A/C/descriptors) slows **2.19×**. Most of the NPU's loss was
+never the weight stream — and that remainder cannot move to SRAM, since task descriptors in SRAM is a hard
+wedge.
 
 **And the CPU-side numbers are about the mapping, not the memory.** Through the default uncached
 (`pgprot_noncached`) mapping, SRAM and DRAM are **identical** — 1.19 GB/s write both. The "~3 GB/s" figure

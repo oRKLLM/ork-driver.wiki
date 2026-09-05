@@ -8,6 +8,43 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-09-05 — ⚖️ SRAM aggregate bandwidth: a separate port for the CPU, NOT for NPU weight reads
+**Full page:** [[Exp-2026-09-05 SRAM Aggregate Bandwidth|Exp-2026-09-05-SRAM-Aggregate-Bandwidth]]
+
+The standing partition thesis is that CPU∥NPU decode only pays if the NPU's share reads a *different*
+memory — otherwise both engines just divide one ~28 GB/s DRAM budget. `syssram` was the only candidate.
+Five probes across four weeks, and the answer is **directional**, which is why it read as a contradiction:
+
+| access path | under DRAM saturation | verdict |
+|---|---|---|
+| **CPU** → SRAM (`test_sram_pipe`, 2026-08-11) | **104%** (2.89 → 2.99 GB/s) | separate port **CONFIRMED** |
+| **NPU** → SRAM weight (`sram_port_probe`, 2026-09-05) | **67.7%** vs DRAM's **67.5%** | **no relief** — Δ +0.2 pp |
+
+So SRAM traffic does not spend DRAM's budget when the **CPU** issues it, and does when the **NPU** does.
+Every previous unqualified "SRAM is/isn't a separate port" has been wrong in one direction or the other.
+
+**The methodological content is the point.** The 2026-09-05 morning probe (`sram_bw_probe`) reported flat
+and was **void**: a 128 KiB weight and one submit per iteration meant ~93% of each iteration was submit
+overhead, so weight placement governed ~7% of the runtime. That flatness was then explained by inventing a
+mechanism ("same LPDDR controller") that contradicted a measurement already on disk. The replacement probe
+fixes it structurally: it **chains 16 tasks over a 640 KiB weight**, **fits `time = a + b·N` and refuses to
+print a verdict below a 70% streaming fraction**, and adds a **SPIN contender** (same cores, zero memory
+traffic) so the scheduling term is divided out rather than assumed away — SPIN retention came back
+99.8–100.1%, proving the affinity split leaves no scheduling artifact.
+
+With that in place the null replicates at three weight sizes with the sign flipping (+0.3 / −0.5 / +0.3 pp),
+and the residual contention **localises**: fitting `retention(N)` gives the weight stream slowing only
+**1.22×** while the fixed, DRAM-resident per-task remainder (A/C/descriptors) slows **2.19×** — a fit that
+predicts the unseen midpoint to **0.1 pp**. Most of the NPU's loss under CPU load was never the weight
+stream, and that remainder cannot move to SRAM (task descriptors in SRAM is a hard wedge).
+
+**Rules earned here:** never explain a null before proving the experiment could have shown a positive; a
+contention probe must verify its own contender (at `-O3` the saturator's memcpy was deleted outright and
+"reached" 7,056,858 GB/s while generating no traffic); and a cross-project finding needs an anchor in both
+project indexes — this record lived in the llama.cpp session history, which is why it was re-derived.
+
+---
+
 ### 2026-09-05 — ❌ On-chip SRAM: every lever measured flat, and WHY was wrong three times
 **Full page:** [[NPU on-chip SRAM|NPU-on-chip-SRAM]]
 
@@ -20,7 +57,7 @@ from this log**, which is why the same ground was re-covered three times in one 
 | weights in SRAM | **flat** (1100 vs 1099 µs; 17373 vs 17411) | streamed, and 956 KB holds no real layer |
 | `ORK_SRAM_REGCMD` | **flat** (A/B 2026-08-26, re-confirmed 2026-09-04) | ~1 KB against **115 µs/program** |
 | task descriptors in SRAM | **HARD WEDGE** — no ping, plug power-cycle | `0x40b` carries `KERNEL_MAPPING`; the kernel reads them |
-| NPU **weight** in SRAM ∥ CPU on DRAM | **flat** — 90%/78% vs 90%/77% concurrent, 3 trials | NPU side is submit-overhead-bound, so placement cannot move it |
+| NPU **weight** in SRAM ∥ CPU on DRAM | **NULL, airtight** — 67.7% vs 67.5% memory-attributable, 3 weight sizes | re-measured weight-bandwidth-bound with a SPIN control; SRAM gives NPU reads no relief |
 | **CPU→SRAM ∥ 3 cores saturating DRAM** (2026-08-11) | **separate port CONFIRMED — 104%** (2.89→2.99 GB/s, unaffected) | SRAM traffic does not spend DRAM's budget; additivity is real |
 
 **Placement is not the doubt** — the driver prints `956 KB of the regcmd landed in on-chip SRAM`, and a
@@ -29,9 +66,9 @@ weight alloc drops the pool by exactly its size. It works. It just buys nothing.
 **Do not read the flat weight row as "SRAM is not a separate port."** It is one — measured, 2026-08-11.
 A 2026-09-05 revision of the topic page asserted the opposite ("same LPDDR controller"), invented to
 explain the flat row; it was corrected once the original probes (`test_sram_bw`, `test_sram_npubw`,
-`test_sram_pipe`) were found. The unclosed gap in BOTH directions: the 2026-08-11 saturation was CPU
-threads, and the 2026-09-05 NPU side was not weight-bandwidth-bound, so *NPU-read ‖ CPU-write* has never
-been measured airtight.
+`test_sram_pipe`) were found. That gap is now **closed** —
+see the entry below: *NPU-read ‖ CPU-write* was re-measured properly and is a null, so "separate port" is
+**directional** (true for CPU access to syssram, false for NPU weight reads).
 
 **Three wrong explanations, each killed by the next measurement:** (1) *bandwidth* (1.2–3 GB/s vs DRAM's
 measured 10.5 — and note the 1.2 is the **uncached mapping**, where SRAM and DRAM are identical, not a
