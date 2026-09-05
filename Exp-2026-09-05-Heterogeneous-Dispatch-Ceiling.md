@@ -125,6 +125,40 @@ At M>1 the `GB/s` column counts **weight bytes only**, while the NPU also moves 
 arbiter there, not the sum. (This is the same class of error as the retracted 37.4 GB/s figure; the metric
 is kept because it is the right one at M=1, which is the decode shape.)
 
+## Why the NPU cannot be a *pure* compute engine here (and it is not an RE gap)
+
+Measured NPU compute, routed multi-core, M at/above the M-tile cap:
+
+| shape | GMAC/s | GOP/s | DMC | vs 6 TOPS |
+|---|---|---|---|---|
+| K=4096 N=160 M=256 | 130.9 | 262 | 21% | 4.4% |
+| K=4096 N=1024 M=256 | 322.3 | 645 | 26% | **10.7%** |
+| K=4096 N=1024 M=64 | 298.4 | 597 | 24% | 10.0% |
+
+**Raising M does not raise compute density.** M=64 and M=256 give the same rate at the same DMC, because at
+K=4096 the M-tile cap is 64 rows and M=256 simply runs four tiles — **re-streaming the 4 MB weight four
+times**. (The `GB/s` column counts the weight once, which is why it appears to fall from 4.66 to 1.26 while
+DMC does not move. DMC is the arbiter.)
+
+So arithmetic intensity is *rows per weight stream* = the M-tile cap, and the NPU stays a ~25%-DMC memory
+client no matter how much compute you give it. It cannot approach 6 TOPS: sustaining that at ~64 MAC per
+weight byte would need ~94 GB/s of weight bandwidth, and the bus delivers ~30.
+
+**The obvious fix — the hardware `WEIGHT_REUSE` bit — is closed and unavailable.** `CNA_CBUF_CON0` (0x1040)
+bit 13 does mechanically skip the weight re-DMA (M=128: 1639 → 1034 µs, 1.6×) but **computes wrong**: the
+weight is not retained, there is no retention register, `+DATA_REUSE` is faster and still wrong, and
+`+FC_SKIP_EN` errors the submit. A capture of **librknnrt's own int8 matmul** (B set once, four runs on one
+context) is byte-identical every run with `0x1040=0x84`, i.e. **WEIGHT_REUSE=0 and the weight IOVA
+re-fetched each time** — the vendor's own matmul never uses it either. `WEIGHT_REUSE`/`FC_SKIP` are
+**conv-only** (a ~36 KB filter fits WEIGHT_BANK and stays resident across spatial tiles); an LLM matmul
+weight is ~76× the ~57 KB CBUF and can never be resident. See Experiment Log **#39** and
+[[Optimization-Roadmap]] Tier 13 (weight-stationary modelled + measured at **break-even**, ×0.98–1.03).
+
+**Consequence for dispatch:** the NPU is the best compute-per-bandwidth engine available (~37 MAC per DRAM
+byte against the CPU's ~1 on decode GEMV), but it is a *hybrid* client, not an off-bus one. Mali's
+compute kernel was the only arm that measured genuinely off-bus (DMC 0%). Assign the NPU compute-heavy work
+because it is bandwidth-efficient per unit of compute — not because it stays off the bus, which it does not.
+
 ## What this means for heterogeneous decode dispatch
 
 - **The hard ceiling is ~30 GB/s of weight streaming**, so max decode ≈ 30 GB/s ÷ (weight bytes per token).
