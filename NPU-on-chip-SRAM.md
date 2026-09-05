@@ -178,11 +178,36 @@ task N computes**. The fetch is on the sequencer's path but OFF the critical pat
 invisible. That is consistent with the flat measurements and, unlike the first two arguments, does not
 contradict how the chain demonstrably behaves.
 
-**Falsifiable prediction this makes — UNTESTED:** with ping-pong **off** the register load should be
-exposed, and SRAM placement should then matter. We run ping-pong off deliberately for **any chain carrying
-a LUT** (`submit flags = RKNPU_JOB_PC = 0x1`, not `0x5`, because it races the LUT's SRAM-commit side
-effect — see *NPU-Quirks*). So the fused SDP/LUT chains are the one place `ORK_SRAM_REGCMD` might pay, and
-nobody has measured it there. Everything above was measured with ping-pong ON.
+*Wrong argument #3 (overlap) — TESTED AND FALSIFIED 2026-09-04.* The overlap story predicted that with
+ping-pong **off** the register load would be exposed and SRAM placement would then pay. It does not.
+
+The first attempt at this test had **no power** and is worth recording as a trap: run at the down shape it
+produced `3.0 jobs/call` — one program per core, so there is no chain to walk, nothing for ping-pong to
+overlap, and no per-task regcmd fetch beyond the PC's first. All four cells were flat because **neither
+variable could act**. Check the program count before believing a chain-walk measurement.
+
+Redone on a genuine 6-program chain forced onto one core (`ORK_CHAIN_NC=1`, K=1024 N=1024; the S-scaling
+0.375→0.693 ms confirms serial execution), ms per 6-task batch, 3 trials each:
+
+| | regcmd DRAM | regcmd SRAM |
+|---|---|---|
+| ping-pong ON | 0.695 0.693 0.693 (0.694) | 0.706 0.695 0.712 (0.704) |
+| ping-pong OFF | 0.694 0.695 0.712 (0.700) | 0.684 0.684 0.694 (**0.687**) |
+
+Total spread across all four cells is **2.5%**, within-cell ~2%, and SRAM's sign **flips** between the
+ping-pong rows — the signature of noise, not a mechanism.
+
+**The more telling result: ping-pong itself is also flat** (0.694 vs 0.700). If removing the register-bank
+overlap costs nothing measurable, the register load was never on the critical path in either mode, so
+there was never anything for SRAM to hide.
+
+**What survives all three attempts is the magnitude argument.** A program's regcmd is ~1 KB against
+**115 µs of execution per program** (0.693 ms / 6). Even at full DRAM latency that fetch is well under 1%.
+The *timing* model matters and is worth getting right — reads are per-task at walk time, proven by the
+in-flight halt — but the count and the overlap are both irrelevant because the quantity is negligible.
+
+**`ORK_SRAM_REGCMD` is closed.** Three independent mechanisms proposed, all wrong or immaterial; two
+false-positive "wins", both killed by replication. The knob works, places 956 KB, and buys nothing.
 
 > **Measurement rule for this board:** these probe timings and decode tok/s carry roughly 10% run-to-run
 > spread. A single A/B here is worthless. Use ≥3 trials, or A-B-A. Two separate investigations have now
