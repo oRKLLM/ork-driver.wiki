@@ -8,6 +8,40 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-09-05 — ✅ The fixed per-task cost is HOST work — and precompilation is worth ~1.8× more under load
+**Full page:** [[Exp-2026-09-05 Fixed Per-Task Cost|Exp-2026-09-05-Fixed-Per-Task-Cost]]
+
+The SRAM investigation left a bigger lever behind than the one it closed. Decomposing a chained int8 matmul
+as `time = a + b·N`, a CPU DRAM load inflates the fixed part **2.23×** while the weight stream moves only
+1.22×. The kernel's `#patch74` hardware-time counters say where that lands:
+
+| | fixed `a` | of which hardware | stream `b` |
+|---|---|---|---|
+| SPIN (cores busy, no traffic) | 8.66 µs | **1.27 µs (15%)** | 0.0366 µs/N |
+| LOAD (23.5 GB/s DRAM) | 19.30 µs | **≈0** | 0.0445 µs/N |
+
+**113% of the growth is host-side; the NPU's own fixed per-task cost is ~1.27 µs and does not inflate at
+all.** Which explains, after the fact, why SRAM placement couldn't help — the NPU-side fixed cost was never
+the problem, so on-chip placement had nothing to protect.
+
+Removing it works. Host cost (wall − kernel hardware time), single-core both arms:
+
+| arm | quiet | under LOAD |
+|---|---|---|
+| `ork_i8_mm_run_chain` | 4.06 µs/task | 8.16 µs/task |
+| **`ork_pc_run`** (precompiled regcmd) | **0.81 µs/task** | **2.25 µs/task** |
+
+80% removed quiet, 72% under load — an absolute saving **1.82× larger under contention**, worth ~1.30× at
+decode-sized shapes and tapering to 1.10× at 640 KiB as the fixed cost amortises. **So every quiet-system
+benchmark of `ork_pc_*` understates it**, and it understates it most in exactly the CPU∥NPU partition case.
+The spread against the recorded 6.03× (regime A) and 1.47× (FFN layer) is not inconsistency — it is one
+fixed cost divided by different amounts of work per task.
+
+Method note worth keeping: SPIN (same cores busy, zero memory traffic) rather than an idle baseline. The
+NPU submit path is host-CPU-bound, so an idle baseline mixes scheduling into the contention number.
+
+---
+
 ### 2026-09-05 — ⚖️ SRAM aggregate bandwidth: a separate port for the CPU, NOT for NPU weight reads
 **Full page:** [[Exp-2026-09-05 SRAM Aggregate Bandwidth|Exp-2026-09-05-SRAM-Aggregate-Bandwidth]]
 

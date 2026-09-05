@@ -145,6 +145,9 @@ the unqualified sentence "SRAM is/isn't a separate port" has now caused an error
 
 ## Open
 
-- The `f = 2.19` fixed-remainder slowdown is the real per-task contention cost and is **unexplored** — it is
-  a bigger lever than anything SRAM offered, and it is not addressable by weight placement.
+- ~~The `f = 2.19` fixed-remainder slowdown is unexplored~~ — **followed up the same day**:
+  [[Exp-2026-09-05 Fixed Per-Task Cost|Exp-2026-09-05-Fixed-Per-Task-Cost]]. It is **host** work, not NPU
+  work (kernel hardware time for the fixed part is flat under load), and the precompiled regcmd cache
+  removes 72–80% of it. That also explains retrospectively why SRAM placement could not help: the NPU-side
+  fixed cost is only ~1.27 µs and never inflates.
 - `c->mrc` `TRY_ALLOC_SRAM` still fails over to DRAM for reasons unknown (separate from #2 above).
