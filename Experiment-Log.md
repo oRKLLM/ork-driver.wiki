@@ -8,6 +8,41 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-09-05 — 🧱 Heterogeneous dispatch: the bus ceiling is ~30 GB/s and TWO engines already reach it
+**Full page:** [[Exp-2026-09-05 Heterogeneous Dispatch Ceiling|Exp-2026-09-05-Heterogeneous-Dispatch-Ceiling]]
+
+**Retraction first:** the "37.4 GB/s aggregate, ~1.5×" figure from earlier today was wrong. It added the
+NPU's *useful weight bytes* to the CPU's *read+write* traffic — two different currencies — and the sum
+exceeded the board's theoretical LPDDR peak (33.8 GB/s), which is proof it over-counted.
+
+Re-measured in one currency (bytes **read**) and checked against the DDR controller's own load counter.
+The check passes independently in every configuration — 27.40/0.81, 30.17/0.90, 20.88/0.63, 22.66/0.70 all
+imply the same ~33 GB/s at 100% load:
+
+| engine, alone | GB/s | DMC |
+|---|---|---|
+| 3× A76, pure stream | 27.41 | 81% |
+| 3× A76, decode-shaped GEMV | 20.78 | 61% |
+| NPU | 20.73 | 63% |
+| Mali-G610 (Vulkan compute) | 22.66 | 70% |
+
+**Two engines:** CPU+NPU reach **29.30 GB/s at 88%** — a **1.41×** gain in the decode-shaped regime but only
+**1.10×** when the CPU already streams well. The gain is entirely a function of how badly each engine
+saturates the bus alone, and decode is latency-bound, so it leaves 40% idle for the NPU to fill.
+
+**Three engines:** running Mali concurrently, CPU+NPU fell 29.30 → 16.92 GB/s while DMC went 88% → **85%**.
+Total bus traffic did **not** rise; Mali took ~12 GB/s straight out of the other two. The ceiling had
+already shown itself in the two-engine data — `CPU2+NPU` 30.08 vs `CPU3+NPU` 30.12, i.e. a whole extra core
+of demand bought 0.04 GB/s and only changed the split.
+
+**So a third engine cannot beat two on bandwidth.** For decode this sets a hard wall of ~30 GB/s ÷ bytes
+per token: a 1.7B Q8_0 tops out near 17 tok/s (measured 12.8 = 73% of the wall, little left), while a 7B
+Q8_0 tops out near 4.3 (measured 0.89 = 20%, lots left). The lever is memory-level parallelism, not engine
+count — and where Mali could still earn a place is *work placement* (an op done in fewer DRAM bytes), which
+is a scheduling question, not an aggregate-bandwidth one.
+
+---
+
 ### 2026-09-05 — ✅ The fixed per-task cost is HOST work — and precompilation is worth ~1.8× more under load
 **Full page:** [[Exp-2026-09-05 Fixed Per-Task Cost|Exp-2026-09-05-Fixed-Per-Task-Cost]]
 

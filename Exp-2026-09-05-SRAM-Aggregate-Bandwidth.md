@@ -126,8 +126,12 @@ the unqualified sentence "SRAM is/isn't a separate port" has now caused an error
 
 - **The CPU∥NPU partition cannot be funded from SRAM.** The [[decode-cpu-npu-partition-stance]] premise
   "wins when the NPU share reads SEPARATE memory (SRAM)" is **not available on RK3588** for weights.
-- Running both engines *is* still worth ~1.5× aggregate (37.4 GB/s vs 24.6 CPU-solo / 20.6 NPU-solo) — but
-  that is **engine count**, exactly as with the CPU+GPU+NPU tensor split. Not SRAM.
+- ~~Running both engines is worth ~1.5× aggregate (37.4 GB/s)~~ — **that figure was wrong and is
+  retracted.** It added two different currencies (NPU *useful weight bytes* + CPU *read+write* traffic) and
+  exceeded the board's theoretical LPDDR peak, which is proof it over-counted. Re-measured in one currency
+  against the DDR controller's own load counter: the dual-engine gain is **1.41×** in the decode-shaped
+  regime and only **1.10×** when the CPU already streams well. See
+  [[Exp-2026-09-05 Heterogeneous Dispatch Ceiling|Exp-2026-09-05-Heterogeneous-Dispatch-Ceiling]].
 - SRAM's remaining honest uses: memory that costs no DRAM/IOVA, and a CPU-side activation pipe (separate
   port, but ~3 GB/s feed and ~700 KiB).
 
