@@ -202,10 +202,12 @@ W4A4 perplexity study or future wider-IOVA / DDR5 silicon where the dispatch flo
   (gate/up ~9 %, down ~1 % — down is output-bound), scaling to ~15 % at M=128 (reuse fraction (NG−1)/NG grows
   with tokens/expert ≈ ubatch/32). Never used on int4 before (rkllm leaves REUSE=0). Applies within an
   expert only (can't reuse across N-tiles or experts).
-  **2026-09-05 — the same bit now also works for int8 matmul on the colsplit M-tile path** (`ORK_MTILE_WR=1`,
-  off by default): bit-exact vs an exact CPU reference and **15% at N=512 rising to 34% (1.52×) at N=8192**,
-  the saving equal to the skipped weight bytes at 10.5 GB/s. #39 had concluded int8 reuse "computes wrong",
-  but that was measured only on the FOLD path, whose `0x1040`/`0x1030` are baked from a K=3584 N=1216 capture.
+  **2026-09-05 — the bit also works for int8 matmul, but only in a NARROW measured envelope**
+  (`ORK_MTILE_WR=1`, off by default, gated to `K==4096 && Sn==1`): there it is bit-exact vs an exact CPU
+  reference and **15% at N=512 rising to 34% (1.52×) at N=8192**, the saving equal to the skipped weight
+  bytes at 10.5 GB/s. **Applied unconditionally it FAILS `make test`** — three ref-checked golden mismatches
+  at `{256,3584,3584}`, `{256,2048,2048}`, `{96,3584,18944}`. K=3584 has the same `mcap` as K=4096 and still
+  fails, so the boundary is not the M-tile geometry and is not understood.
   See [[Exp-2026-09-05 Session Findings|Exp-2026-09-05-Session-Findings]].
 - **Nonblock doorbell is the fastest *correct* completion path** — blocking submit skips the int4 writeback
   drain-verify and **miscomputes** M>1 (the DPU writeback lags job-done); nonblock's poll waits for the

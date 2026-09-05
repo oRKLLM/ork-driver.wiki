@@ -66,10 +66,32 @@ N=8192 the skipped weight is 4096×2731×3 tiles ≈ **33.5 MB per core**, savin
 exactly the known single-core weight-stream rate. It asymptotes toward the 4× weight-traffic reduction that
 4 M-tiles allow, bounded by the non-weight part of the op.
 
-**Status:** #39's "definitively closed" stands for the **fold** path and for cross-*op* reuse; it does **not**
-hold for cross-**M-tile** reuse on the colsplit path, which is where wide-N prefill actually runs. Open: why
-this path tolerates reuse far above the nominal bank capacity, and whether it is safe to default on (needs
-`make test` + a real end-to-end prefill, not just a probe).
+## ⚠️ `make test` FAILS with the bit on — the win is CONDITIONAL, and #39 is only refined, not refuted
+
+Run afterwards, and it corrects the framing above. With `ORK_MTILE_WR=1` applied unconditionally the suite
+fails three `test_matmul` goldens, **ref-checked WRONG** (baseline without the knob: **ALL TESTS PASSED, 0
+mismatches**, so attribution is clean):
+
+| shape | ref-bad |
+|---|---|
+| `{256,3584,3584}` | 3478 |
+| `{256,2048,2048}` | 1830 |
+| `{96,3584,18944}` | 18680 |
+
+**The probe swept only K=4096, Sn=1.** The failures are at K=3584, K=2048, and Sn=3. The most informative
+fact for whoever picks this up: **K=3584 has the SAME `mcap`=64 as K=4096 and still fails**, so the boundary
+is *not* the M-tile geometry — the obvious geometric explanation is ruled out, and the real one is unknown.
+
+So the honest claim is narrow: *there exists a shape family (K=4096, Sn=1, M>mcap) where cross-M-tile
+`WEIGHT_REUSE` is bit-exact and up to 1.52×.* #39's "computes wrong" is broadly correct; what is new is that
+it is **not universal**, which the fold path — locked to a baked K=3584 N=1216 regcmd — could never have
+shown. The knob is now **gated to the measured envelope** (`K==4096 && Sn==1`) so it cannot be switched into
+a wrong-answer configuration; widening it requires re-running `make test`.
+
+**Process note, recorded against myself:** `ork_regs.h`, [[Performance]] and [[Optimization-Roadmap]] Tier 13
+were updated on the strength of a **single-shape probe, before** running the suite that exists to catch
+exactly this. AGENTS.md makes `make test` the primary gate and requires status to be probe-anchored; that
+order was inverted, and the entries had to be walked back. Run the gate before writing the verdict.
 
 ---
 

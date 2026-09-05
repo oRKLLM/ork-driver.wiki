@@ -621,10 +621,12 @@ Follow-on to the M-fold (output-stationary) prefill matmul: the fold is **weight
 - **Measured HW-chain per-tile cost (the decisive number).** `ORK_TRACE` proved both `run_chain_i8` paths (M=1 and M=128) issue **one submit with `task_number=S`** — genuine single-ioctl HW chains (an early "doorbell rings per task → 7 µs/task" reading was the wrong axis, with weight re-stream folded in). `chain_marginal_probe` isolates the true cost by sweeping weight size (S=32, M=1, N=32..1024): **`per_task = 4.38 µs floor + weight_DMA at 10.8 GB/s`**. The slope being *exactly DRAM bandwidth* proves the bulk is weight re-stream (removable by reuse); the irreducible floor is **~4.4 µs** (chain transition + host per-tile handling).
 - **Verdict at the measured floor.** `ws_model` @ 4.4 µs (chained/overlapped): **WS-chip ×0.98–1.03 = dead heat** with the fold; @ 4.0 µs → ×1.07–1.13 (modest win, best on wide ops / large M like ffn-gate). WS-dram still loses (×0.78). So weight-stationary is **break-even**, tipping to a real win only if (a) the per-tile floor is partly reducible host overhead a **lean chain submit** (bypassing the `ork_dyn` wrapper) can shave below ~4 µs, and it grows with M.
 - ~~Still gated on two unproven mechanisms~~ — **both settled 2026-09-05** ([[Exp-2026-09-05 Session Findings|Exp-2026-09-05-Session-Findings]]):
-  **(a) cross-task `WEIGHT_REUSE` for an int8 matmul weight is PROVEN** on the colsplit M-tile path
-  (`ORK_MTILE_WR=1`) — bit-exact vs a CPU reference, 15% at N=512 to **34% (1.52×) at N=8192**, and it does
-  NOT require the weight to fit `WEIGHT_BANK` (it works at 32 MB). The fold path's "computes wrong" is a
-  property of that path's baked K=3584 N=1216 regcmd, not of the bit.
+  **(a) cross-task `WEIGHT_REUSE` for an int8 matmul weight works in a NARROW envelope** on the colsplit
+  M-tile path (`ORK_MTILE_WR=1`, gated to `K==4096 && Sn==1`) — there bit-exact vs a CPU reference, 15% at
+  N=512 to **34% (1.52×) at N=8192**, and it does not require the weight to fit `WEIGHT_BANK` (works at
+  32 MB). **Outside that envelope it computes WRONG and fails `make test`** (K=3584, K=2048, Sn=3). So #39's
+  verdict is refined, not refuted: the failure is real but not universal, and the boundary is unknown —
+  K=3584 fails at the same `mcap` as K=4096.
   **(b) on-chip accumulator retention is moot** — K-slicing is monotonically WORSE (0.96/0.65/0.39× at
   S=2/4/8) in NPU time alone, because the output stage scales with S, so free accumulation would recover at
   most 0.39×. The weight-stationary framing was the wrong one: reuse across **M-tiles at whole K** needs no
