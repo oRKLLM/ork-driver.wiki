@@ -159,6 +159,45 @@ byte against the CPU's ~1 on decode GEMV), but it is a *hybrid* client, not an o
 compute kernel was the only arm that measured genuinely off-bus (DMC 0%). Assign the NPU compute-heavy work
 because it is bandwidth-efficient per unit of compute — not because it stays off the bus, which it does not.
 
+## Mali is NOT a compute peer for int8 GEMM — measured, bit-exact
+
+The open question was whether Mali's *absolute* compute rivals the NPU's, given the NPU is bandwidth-capped
+at ~645 GOP/s. Measured on the same shape (M=256, K=4096, N=1024) with a real tiled int8 GEMM
+(`tools/vkgemm.comp` + `tools/vk_gemm_probe.c`), verified **bit-exact against a CPU reference** (7085/7085
+sampled outputs) before any number was reported:
+
+| engine | int8 GEMM | vs |
+|---|---|---|
+| **NPU** | **322 GMAC/s (645 GOP/s)** | — |
+| **Mali-G610** (Vulkan, HW dot product, register-blocked) | **17.5 GMAC/s (35 GOP/s)** | **18× slower** |
+
+Both the primitive and the shader were checked before blaming the hardware:
+
+- `integerDotProduct4x8BitPackedSignedAccelerated = **true**` — the 4×int8 dot product is genuinely
+  hardware-accelerated on Mali, not emulated.
+- The signed overload is selected by the **`int` container type**; `uint` containers silently resolve to the
+  *unsigned* overload — a correctness trap that happens to surface here only as a type error.
+- Widening the K tile 4× (16 → 64 K-values per barrier pair) changed nothing (7.3 → 7.5 GMAC/s), ruling out
+  barrier overhead. **Register blocking** did: the naive loop issued two shared-memory loads per dot
+  product, and hoisting the 4 A and 4 B values per k gave **2.3×** (7.5 → 17.5).
+
+A production kernel would beat 17.5, but not by 18×. The conclusion is robust to shader quality: **for int8
+GEMM the NPU is roughly an order of magnitude ahead of Mali on this SoC.**
+
+## L3 cache for weight residency — no, for three independent reasons
+
+- **The NPU is a non-coherent DMA master.** `/proc/device-tree/npu@fdab0000` has **no `dma-coherent`
+  property**, and the driver requires explicit `RKNPU_MEM_SYNC` cache maintenance. NPU reads do not snoop
+  the CPU cache hierarchy, so they cannot hit in L3 *however the page is mapped*. Making them hit would
+  require a coherent (snooping) port into the DSU — a silicon property, not something a kernel change or a
+  fixed-page assignment can confer. This is exactly why the driver must flush before every submit.
+- **L3 has no physical address to map.** An IOMMU maps IOVA→**PA**; a cache is not in the physical address
+  space, so there is nothing to put in a page table entry. Contrast `syssram`, which *is* a real addressable
+  region at its own PA — which is precisely why `TRY_ALLOC_SRAM` can map it.
+- **No mechanism to pin it, and it is too small anyway.** No `/sys/fs/resctrl`; MPAM is ARMv8.4 and RK3588
+  is A76/A55 (v8.2). L3 is **3 MiB shared across all 8 cores** — smaller than the single 4 MB weight tile
+  used in these tests, and ~0.03% of a 9.67 GB weight set. The same size wall that killed SRAM, one level up.
+
 ## What this means for heterogeneous decode dispatch
 
 - **The hard ceiling is ~30 GB/s of weight streaming**, so max decode ≈ 30 GB/s ÷ (weight bytes per token).
