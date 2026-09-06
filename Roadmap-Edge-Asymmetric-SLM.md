@@ -74,6 +74,36 @@ Consequence: **sequential** prefill→decode is safe. **Pipelined** prefill(chun
 two memory-bound engines on one bus and will be zero-sum. If pipelining is wanted later it must be measured,
 not assumed, and `/sys/class/devfreq/dmc/load` is the ground truth.
 
+### 1.5 What the board actually delivers — projections grounded in measured rates
+
+Neither engine runs at its datasheet number, so both projections below are anchored to a rate this board
+has actually achieved rather than to a theoretical ceiling.
+
+**Decode.** The reference point: Qwen3-1.7B-w8a8 decodes at **12.8 t/s** **[M]**. That is 1.7 GB/token ×
+12.8 = **21.8 GB/s achieved** on 4×A76 — which also settles §1.1's nuance: *per core* the loop is
+latency-bound (~8 GB/s of 21.9 **[M]**), but *in aggregate at `-t4`* it does reach the bus. Applying that
+achieved rate to this model:
+
+| | value |
+|---|---|
+| bus traffic @ INT4 | 318 MB/token **[D]** |
+| at 21.8 GB/s achieved | **~68 t/s ceiling [D]** |
+| realistic after router, expert gather, GDN state update | **~35–50 t/s [P]** |
+
+**Prefill.** Measured 178 t/s on 1.7B dense = 3.4 GFLOP/token → **~578 GFLOP/s** **[D]**, which is ~10% of
+the 6 TOPS headline. That is not a compute limit: prefill is **CPU-bound** on this board — activation quant
+~45%, resolve ~43%, NPU only ~11% **[M]**. Applying the same achieved rate to 636 M active params
+(1.27 GFLOP/token):
+
+| | value |
+|---|---|
+| at 578 GFLOP/s achieved | ~455 t/s **[D]** |
+| realistic, quant/resolve overhead scaling sub-linearly | **~300–450 t/s [P]** |
+
+**The actionable consequence:** the NPU is not the prefill bottleneck and adding NPU TOPS would not help.
+The lever is the **host side** — the precompiled regcmd cache and quant/NPU overlap — which is another
+reason §6 matters more than it looks.
+
 ---
 
 ## 2. Layer-by-layer architectural blueprint  **[P]**
@@ -104,6 +134,33 @@ vocab              49152       tied embeddings
 | **total** | **≈ 2.10 B** |
 | **active/token** (mixing + shared + top-2 routed) | **≈ 636 M** |
 | **decode bus traffic @ INT4** | **≈ 318 MB/token** |
+
+### 2.0 Conformance to the board's hard limits  **[M]**
+
+The dimensions above are not free choices — they are picked to satisfy every limit this project has
+measured. Any future edit to the blueprint must re-check this table.
+
+| limit | value **[M]** | blueprint | ok |
+|---|---|---|---|
+| `K % 32 == 0` | API constraint | K ∈ {1536, 768, 128} | ✅ |
+| `N % 16 == 0` | API constraint | N ∈ {1536, 4608, 768, 384, 16} | ✅ |
+| Output-width cap `nmax` | **8192** | max N = 4608 (fused QKV) → single slice, no N-tiling | ✅ |
+| int8 M-tile cap `mg_max*64` | **192 @ K=1536** (704@512, 320@1024, 128@2048, 64@≥3072) | prefill chunk 512 → 3 M-tiles of 192 | ✅ |
+| Wide-K K-split threshold | K > 4096 | K = 1536 → full-K path, no K-split accumulate | ✅ |
+| CBUF budget | `cbuf_elems` **57344** | — | ✅ |
+| Quantization symmetry | **symmetric only, no zero-point** | W8A8 export is symmetric per-channel | ✅ |
+| Datapath modes | **W8A8 or W4A4 only; W4A8 is not a HW mode** | INT4 is CPU-exclusive by hardware | ✅ |
+| NPU concurrency | **single-stream — concurrent submits wedge the IOMMU** | sequential schedule, one submit queue | ✅ |
+| Board RAM | 32 GB | 3.2 GB weights + ~0.4 GB state | ✅ |
+
+Two notes that fall out of the table:
+
+- **`mcap = 192` at K=1536 sets the prefill tile geometry.** A 512-token prefill chunk is 3 M-tiles per
+  program; a 2048-token chunk is 11. Weight DMA amortizes over rows within a tile, so *larger prefill
+  chunks are strictly better for the NPU* — bounded by IOVA scratch, not by correctness.
+- **The weight-reuse gate we just shipped** (`K*segw ≤ WEIGHT_BANK*32KB` and `mc == mcap`, eligibility
+  N ≲ 192 **[M]**) engages on exactly one tensor in this model: the **MoE router** (N = 16). Correct and
+  free, but negligible — do not design around it.
 
 ### 2.1 Why 75% GDN, and the measured caveat
 
@@ -201,12 +258,12 @@ Hard constraints from measurement:
 ║  regcmd program cache (ork_pc_*, precompiled)            ~16–64 MB        ║
 ║  activation / A-stage scratch (M-tiled)                  ~128 MB          ║
 ║  ┌─────────────────────────────────────────────────────┐                  ║
-║  │ EGRESS RING  64–128 MB                              │                  ║
+║  │ EGRESS RING  32 MB (double-buffered 2 × 16 MB)      │                  ║
 ║  │ computed states / recurrent tokens → host memory    │                  ║
 ║  │ NOT the KV cache, NOT the context                   │                  ║
 ║  └─────────────────────────────────────────────────────┘                  ║
 ║                                                                           ║
-║  TOTAL ≈ 2.3–2.4 GB   →  ~1.5 GB headroom under the 3900 MiB budget       ║
+║  TOTAL ≈ 2.28 GB   →  ~1.6 GB headroom under the 3900 MiB budget          ║
 ╚═══════════════════════════════════════════════════════════════════════════╝
               │  DMA out (doorbell-signalled, see §4.1)
               ▼
@@ -220,6 +277,27 @@ Hard constraints from measurement:
 ║  expert gather staging / NEON worker scratch             ~64 MB           ║
 ╚═══════════════════════════════════════════════════════════════════════════╝
 ```
+
+### 4.0 Sizing the egress ring: 32 MB, not 64–128 MB  **[D]**
+
+The brief specifies 64–128 MB. The arithmetic does not support it. Per 512-token prefill chunk, everything
+that must cross the boundary is:
+
+| payload | size |
+|---|---|
+| hidden states, 512 × 1536 × fp32 | 3.1 MB |
+| KV for the 7 attention layers, 512 tokens × 10.75 KB | 5.5 MB |
+| GDN recurrent state, 21 layers (handed over **once**, not per chunk) | 16.5 MB |
+| **peak in flight** | **~25 MB** |
+
+**32 MB double-buffered (2 × 16 MB) covers a 512-token chunk with margin**, and IOVA is the scarcest
+resource in the system — spending 96 MB of it on ring headroom we can prove is unused is the wrong trade.
+Size the ring from the chunk, and if chunk size grows past ~2048 tokens, recompute rather than round up.
+
+**On-chip SRAM is not an alternative here.** This board has 956 KB of NPU SRAM enabled (custom kernel,
+`CONFIG_ROCKCHIP_RKNPU_SRAM=y`) **[M]**, which is ~30× too small for this ring. It is also the wrong port:
+SRAM is a confirmed separate port for *CPU* access but measured **null for NPU weight reads** (67.7 vs
+67.5%, sign flips across 3 sizes) **[M]**. Do not plan around it.
 
 ### 4.1 "DMA fences" — use the doorbell instead  **[M]**
 
@@ -287,6 +365,13 @@ gets easier, not harder.
 | 3.3 | Egress ring + handoff | SPSC, sentinel poll, NONBLOCK submit |
 | 3.4 | Scheduler | **sequential** prefill→decode first. Pipelining is a §1.4 measurement, not a milestone |
 | 3.5 | Core affinity | NPU driver threads and decode workers pinned to A76 (`cpu4..7`); little cores drag the threadpool barrier — measured as the difference between losing to and beating the closed runtime **[M]** |
+| 3.6 | **Submit serialization** | The NPU is **single-stream: concurrent submits wedge the IOMMU and cost a power cycle [M]**. One owner of the render node — either a single submit thread or the `orkd` daemon, which exists for exactly this and reclaims the domain on client EOF |
+| 3.7 | Governor + measurement discipline | DDR `performance` @ 2112 MHz and A76 `performance` @ 2.4 GHz **verified before any timing** — a parked DDR governor roughly halves decode **[M]**. Report prefill and decode separately, ≥2 reps, warm |
+
+**Board-safety constraints that bind Phase 3 work [M]:** never `kill -9` an in-flight submit (wedges the
+IOMMU → power cycle, and a hard cut mid-submit can corrupt SPI and require *physical* reflash); run anything
+touching the NPU under `sudo tools/util/npu_guard.sh -- <cmd>` on a shared board; use `timeout` so board-side
+jobs self-terminate cleanly.
 
 ---
 
@@ -326,6 +411,8 @@ op or SoC, which is a development-time need, not a runtime one.
 | 5 | **Muon/GaLore Metal kernels [?]** | may not exist at production quality | prefer Muon; validate in 1.2 |
 | 6 | **Pipelining assumed additive** | two memory-bound engines on a ~30 GB/s bus are zero-sum **[M]** | keep sequential until DMC load says otherwise |
 | 7 | **Board-safety during long prefill sweeps** | wide-W prefill has hard-wedged this board, requiring physical SPI reflash **[M]** | cap sweep width; never `kill -9` an in-flight submit |
+| 8 | **Prefill chunk size is an IOVA/throughput trade** | bigger chunks amortize weight DMA over more rows (mcap=192 @ K=1536 **[M]**) but grow both the A-stage scratch and the egress ring | sweep chunk size in Phase 3 against IOVA headroom; do not fix it at 512 by default |
+| 9 | **NPU is single-stream** | concurrent submits wedge the IOMMU → power cycle **[M]** | one submit owner from the first integration commit, not retrofitted |
 
 ---
 
