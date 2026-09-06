@@ -77,9 +77,23 @@ amortises the submit), not the ~10 µs assumed. The real cap: weight streaming i
 and weight share falls as 1/M while tile count rises with M, so the lever and the regime never overlap.
 **M=1 decode is the worst case, not the best** — one M-tile, nothing to reuse.
 
-**Better design than the one tested** (for any future attempt): keep the default 4/8 split and N-tile to
-`segw ≤ capacity/K`; same weight saving, ~4 programs instead of 16, no `mcap` collapse. Blocked only by
-colsplit giving each core ONE segment (it subdivides only at N > NMAX).
+**…but that 2–4% measures the WRONG CONFIGURATION, and Mesa says so.** The number above comes from
+widening `WEIGHT_BANK` 4 → 11 to make an overflowing shape fit. Because `0x1040` couples the split to the
+K-reduction schedule (`mc × K = DATA_BANK × 32 KB`), that collapses `mcap` 128 → 16 and quadruples the
+program count. We measured the cost of the bank widening and charged it to weight reuse.
+
+Mesa never does this. Its rule is **"full weights, partial input"** — enable reuse only when the weights
+already fit (`weights_banks_required + 1 < CBUF_BANKS`), then split the INPUT across tasks; where they do
+not fit it sets `reuse_weights_cbuf = false` and takes `available_input_banks = 7`. So the *shipping*
+strategy on this silicon is the one design we identified and never tested:
+
+> keep the default 4/8 split and N-tile so `segw ≤ capacity/K` — same weight saving, ~4 programs instead
+> of 16, no `mcap` collapse.
+
+Blocked only by colsplit giving each core ONE segment (it subdivides only at N > NMAX). **Status is
+therefore "untested in the regime that works", not "marginal".** The ~8%-of-runtime weight-stream share
+still caps the upside for prefill-M matmuls, and M=1 decode still has one M-tile and nothing to reuse —
+but neither of those is what the 2–4% measured.
 
 ---
 
