@@ -77,6 +77,10 @@ amortises the submit), not the ~10 µs assumed. The real cap: weight streaming i
 and weight share falls as 1/M while tile count rises with M, so the lever and the regime never overlap.
 **M=1 decode is the worst case, not the best** — one M-tile, nothing to reuse.
 
+> **BUILT AND MEASURED 2026-09-06 — it does not pay. See "N-tiling measured" below; the framing in this
+> subsection was half wrong and the correction is there.** Kept as written because the reasoning that led
+> to the build is the part worth auditing.
+
 **…but that 2–4% measures the WRONG CONFIGURATION, and Mesa says so.** The number above comes from
 widening `WEIGHT_BANK` 4 → 11 to make an overflowing shape fit. Because `0x1040` couples the split to the
 K-reduction schedule (`mc × K = DATA_BANK × 32 KB`), that collapses `mcap` 128 → 16 and quadruples the
@@ -94,6 +98,40 @@ Blocked only by colsplit giving each core ONE segment (it subdivides only at N >
 therefore "untested in the regime that works", not "marginal".** The ~8%-of-runtime weight-stream share
 still caps the upside for prefill-M matmuls, and M=1 decode still has one M-tile and nothing to reuse —
 but neither of those is what the 2–4% measured.
+
+---
+
+### N-tiling measured: forcing the weight to fit costs 2.4×, because Mesa's rule is a TEST not a FORCING FUNCTION
+
+Built (`ORK_WR_NTILE`, `segcap = WEIGHT_BANK×32KB/K` columns, cap carried on the chain handle so
+`begin_colsplit`'s emission and `end()`'s boundary-scatter cut identically) and measured
+(`tools/ntile_bench.c`, which checks the N-tiled checksum against the untiled one on every row):
+
+| K | N | M | off µs | N-tiled µs | speedup | correct |
+|---|---|---|---|---|---|---|
+| 2048 | 2048 | 256 | 1548 | 3667 | **0.422×** | bit-exact |
+| 2048 | 2048 | 512 | 2895 | 7433 | **0.389×** | bit-exact |
+| 3072 | 2048 | 256 | 2249 | 5708 | **0.394×** | bit-exact |
+| 3584/4096, M≥512 | | | | | *run failed* | (timeouts) |
+
+`make test` also FAILS with the knob on — `test_matmul {512,2048,256}` reports `run_i8 failed` (the submit
+itself, plus 2 recovery-path ioctl failures), not a wrong answer. The completed rows are bit-exact, so the
+segmentation and the scatter agree; the code is right and the DESIGN is wrong.
+
+**The reading error.** Mesa's `weights_banks_required + 1 < CBUF_BANKS` is a **test of whether the weights
+already fit**, not an instruction to make them fit. When they do not, `rkt_split_tasks` sets
+`reuse_weights_cbuf = false`, takes `available_input_banks = 7`, and moves on. It never tiles down to
+force a fit. A conv kernel (`3×3×C×F`) passes that test naturally with no narrowing; our matmul weight at
+K=N=2048 is **4 MB against a 384 KB CBUF**, ~10× over, so forcing the fit demands `segw = 64` columns — far
+below the output width the NPU computes efficiently. The per-task floor and the narrow-output inefficiency
+swamp the weight saving several times over.
+
+**So the correction to this entry's earlier claim.** "Untested in the regime that works" was wrong: for
+LLM-shaped matmuls **there is no such regime at the default bank split**. Weight reuse requires the weight
+to fit CBUF *already*, and at K ≥ 2048 with any useful N it never does. That restores the original
+"marginal" verdict on a sounder footing than the retraction it replaced — not the `mcap` collapse, but the
+weight being an order of magnitude larger than the buffer the feature reuses. The lever is real, the
+capacity law is exact, and **neither applies to our shapes**.
 
 ---
 
