@@ -1,6 +1,6 @@
-# Roadmap — Edge-Asymmetric SLM (RK3588 heterogeneous prefill/decode)
+# Roadmap — Edge-Asymmetric Sparse MoE SLM (RK3588-class edge SBCs)
 
-**Status:** DRAFT specification, not yet started. **Target silicon:** RK3588 (board `.236`). **Training host:** Apple Silicon M5 Max / 128 GB UMA.
+**Status:** DRAFT specification, not yet started. **Target:** the **RK3588 CLASS** of edge SBCs — 32-bit NPU IOVA, A76-class NEON, Vulkan iGPU, shared LPDDR (validated on RK3588 board `.236`; RK3576 inherits the code path with untested caps). **Training host:** Apple Silicon M5 Max / 128 GB UMA.
 
 > **How to read this page.** Every number is tagged. **[M]** = measured on our board, with the experiment
 > linked. **[D]** = derived arithmetic from [M] figures. **[P]** = proposed, not yet validated. **[?]** =
@@ -58,10 +58,14 @@ it works:
 - **Bandwidth wall** — decode never enters IOVA at all. It runs INT4 in 64-bit host memory where the format
   is unconstrained by the NPU datapath.
 
-**The cost this brief does not price: weight duplication.** The same tensors exist twice — W8A8 in IOVA for
-prefill, INT4 in host RAM for decode. For the §2 model that is 2.1 GB + 1.05 GB ≈ **3.2 GB of weights**
-**[D]**. That is the honest price of asymmetry and it is affordable on a 16 GB board, but it must appear in
-the RAM budget from day one, not be discovered in Phase 3.
+**The cost this brief does not price: weight duplication.** The same tensors exist in two precisions —
+W8A8 for prefill, INT4 for decode. Under config (B) (§1.6) only the *dense backbone* is duplicated into
+IOVA; the routed experts are held once as INT4 for decode plus a W8A8 copy in host RAM for CPU-side
+prefill. For the §2 model: 0.51 GB (IOVA) + 1.59 GB (host W8A8 experts) + 1.05 GB (host INT4) ≈ **3.15 GB
+of weights [D]**. Affordable on an 8 GB class member and comfortable on 16–32 GB, but it must appear in the
+RAM budget from day one rather than be discovered in Phase 3. *If RAM is tight on an 8 GB board, the W8A8
+expert copy is the one to drop — accept NF4 experts in prefill too and take the quality/throughput hit,
+which Phase 1.4 should quantify.*
 
 ### 1.4 One thing that must not be assumed: concurrency
 
@@ -103,6 +107,93 @@ the 6 TOPS headline. That is not a compute limit: prefill is **CPU-bound** on th
 **The actionable consequence:** the NPU is not the prefill bottleneck and adding NPU TOPS would not help.
 The lever is the **host side** — the precompiled regcmd cache and quant/NPU overlap — which is another
 reason §6 matters more than it looks.
+
+### 1.6 Designing for the CLASS, not for our board
+
+The target is the **RK3588-class edge SBC** — 32-bit NPU IOVA, A76-class NEON cores, Vulkan iGPU, shared
+LPDDR4x/5 — not one board. That changes which constraint binds, and the answer is not the one the brief
+assumes.
+
+#### The IOVA ceiling is only binding if experts are NPU-resident
+
+Two configurations, and the choice determines everything downstream:
+
+| | **(A)** experts in IOVA | **(B)** experts on CPU |
+|---|---|---|
+| prefill | fully on NPU | dense/attention on NPU, experts batched NF4 NEON |
+| NPU-resident set | **entire model** at W8A8 | **dense backbone only** |
+| total-param cap from IOVA | **≈ 3.5 B** at W8A8, no matter how sparse | **none** — RAM-bound instead |
+| measured precedent | — | **1.59× prefill on 35B-A3B [M]** |
+
+**(A) is the trap sparsity is supposed to avoid.** If every expert must be DMA-mappable, the 4 GB window
+caps *total* parameters at ~3.5 B — so sparsity buys decode speed but **not capacity**, which defeats the
+point of a sparse MoE on a memory-constrained device.
+
+**(B) is the measured-optimal profile already** and it inverts the constraint: the NPU only holds the dense
+backbone. For the §2 blueprint that is mixing 0.239 B + shared experts 0.198 B + embeddings 0.076 B =
+**~0.51 GB at W8A8 — seven times under the window [D]**. IOVA stops being the binding constraint entirely.
+
+**Adopt (B).** The consequences are worth stating plainly, because they reverse §4's emphasis:
+
+- The real ceilings become **RAM** (total params) and **bus bandwidth** (active params), not IOVA.
+- There is spare IOVA to *spend*: a wider dense backbone, more attention layers, or resident activation
+  scratch for larger prefill chunks are all affordable.
+- The design ports downward: a class member with a smaller window still holds a 0.5 GB backbone.
+
+#### Sizing formulas — re-derive, don't copy the numbers
+
+```
+active_params   ≤  (achieved_bus_GB/s ÷ target_tok/s) ÷ bytes_per_param      # decode velocity
+npu_resident    ≤  iova_budget − activation_scratch − egress_ring            # prefill residency
+total_params    ≤  (ram_budget − kv − state − activations)
+                   ÷ (bytes_W8A8_slice + bytes_INT4_slice)                   # dual residency
+```
+
+Worked for this class at **21.8 GB/s achieved [M]** and INT4 decode:
+
+| target | max active params | note |
+|---|---|---|
+| 20 t/s | ~2.2 B | comfortable; quality-bound, not bandwidth-bound |
+| 40 t/s | ~1.1 B | **the sensible design point** |
+| 68 t/s | 0.64 B | the §2 blueprint |
+
+The §2 blueprint at 636 M active is **conservative** — there is room to roughly double active parameters
+and still clear 40 t/s. Given (B) frees the IOVA budget too, the natural rebalance is **a larger dense
+backbone** (better quality per active parameter, and it runs on the NPU where prefill is cheap) rather than
+more routed experts. Settle it in Phase 1.3/1.4 against measured expert-gather locality, not by intuition.
+
+#### The Vulkan iGPU: measured, and mostly not useful here
+
+We have run this, so it does not need re-litigating from first principles. Mali-G610 exposes
+`VK_KHR_shader_integer_dot_product` with `integerDotProduct4x8BitPackedSignedAccelerated = true`, and on a
+real int8 GEMM, verified bit-exact, it measured **~32× behind the NPU** **[M]**.
+
+Worse for a three-engine plan, the additivity rule is sharp **[M]**:
+
+| Mali workload | effect on CPU+NPU aggregate |
+|---|---|
+| memory-streaming kernel | **29.3 → 16.9 GB/s — actively harmful**, DMC 88→85% |
+| memory-free compute kernel | Mali 99.9% ‖ CPU+NPU 99.3% — **fully additive** |
+
+The iGPU shares the same ~30 GB/s bus, so for anything memory-bound — which is all of decode and most of
+prefill — it cannot help and will take bandwidth from the engines that can. **The architecture must not
+depend on it.**
+
+The one regime that survives is compute-bound and memory-light. Plausible candidates, none yet measured
+**[P]**: the GDN chunked-form **UT-solve** (38% of scan time on CPU **[M]**, small matrices, arithmetically
+dense), sampling/logit post-processing, and expert index permutation. Treat Vulkan as an **opportunistic
+Phase 4**, gated on a DMC-load measurement showing the candidate kernel is genuinely memory-light.
+
+*(Test-harness note: any Vulkan probe must reject `llvmpipe` explicitly — a software rasterizer will happily
+produce plausible-looking numbers that mean nothing **[M]**.)*
+
+#### Portability mechanism
+
+`ork-driver` already detects the SoC at runtime and carries one caps file per chip (`src/soc/<chip>.c`:
+core count, CBUF budget, output-width cap, K-slice) — RK3588 is hardware-validated, RK3576 shares the code
+path with inherited, **untested** params **[M]**. The model must consume these as *parameters*, never
+constants: `mcap`, `nmax` and core count all move across the class. A blueprint that hardcodes
+`mcap = 192` will silently miscompute on the next chip.
 
 ---
 
@@ -253,8 +344,9 @@ Hard constraints from measurement:
 ║  32-BIT IOVA WINDOW  —  NPU DMA-mappable, hard ceiling 4.03 GiB [M]       ║
 ║  driver-reported budget 3900 MiB [M]                                      ║
 ╟───────────────────────────────────────────────────────────────────────────╢
-║  W8A8 prefill weights                                    ~2.10 GB         ║
-║    mixing 0.239 B · shared 0.198 B · routed 1.586 B · embed 0.076 B       ║
+║  W8A8 prefill weights — DENSE BACKBONE ONLY (config B)   ~0.51 GB         ║
+║    mixing 0.239 B · shared experts 0.198 B · embed 0.076 B                ║
+║    routed experts are NOT here — they live in host RAM (§1.6)             ║
 ║  regcmd program cache (ork_pc_*, precompiled)            ~16–64 MB        ║
 ║  activation / A-stage scratch (M-tiled)                  ~128 MB          ║
 ║  ┌─────────────────────────────────────────────────────┐                  ║
@@ -263,14 +355,17 @@ Hard constraints from measurement:
 ║  │ NOT the KV cache, NOT the context                   │                  ║
 ║  └─────────────────────────────────────────────────────┘                  ║
 ║                                                                           ║
-║  TOTAL ≈ 2.28 GB   →  ~1.6 GB headroom under the 3900 MiB budget          ║
+║  TOTAL ≈ 0.67 GB   →  ~3.2 GB headroom under the 3900 MiB budget          ║
+║  IOVA IS NOT THE BINDING CONSTRAINT under config (B). Spare window can    ║
+║  fund a wider dense backbone or larger prefill chunks — see §1.6.         ║
 ╚═══════════════════════════════════════════════════════════════════════════╝
               │  DMA out (doorbell-signalled, see §4.1)
               ▼
 ╔═══════════════════════════════════════════════════════════════════════════╗
 ║  64-BIT HOST RAM  —  CPU-addressable, no IOVA constraint                  ║
 ╟───────────────────────────────────────────────────────────────────────────╢
-║  INT4/NF4 decode weights                                 ~1.05 GB         ║
+║  INT4/NF4 decode weights (full model, incl. all experts) ~1.05 GB         ║
+║  W8A8 routed experts for CPU-side PREFILL (batched NEON)  ~1.59 GB        ║
 ║  MoE router weights (fp16, latency-critical)             ~2 MB            ║
 ║  GDN recurrent state, 21 layers                          16.5 MB (const)  ║
 ║  KV cache, 7 attention layers, fp16                      344 MB @ 32k     ║
@@ -373,6 +468,14 @@ IOMMU → power cycle, and a hard cut mid-submit can corrupt SPI and require *ph
 touching the NPU under `sudo tools/util/npu_guard.sh -- <cmd>` on a shared board; use `timeout` so board-side
 jobs self-terminate cleanly.
 
+### Phase 4 — Opportunistic Vulkan offload  *(optional, gated)*
+
+Only after Phase 3 is measured end-to-end. Entry gate: a candidate kernel must be shown **memory-light**
+(`/sys/class/devfreq/dmc/load` near-flat while it runs), because a memory-bound Mali kernel measured
+*negative* **[M]**. Candidates, in order of plausibility **[P]**: the GDN chunked-form UT-solve (38% of CPU
+scan time **[M]**, small dense matrices), logit/sampling post-processing, expert index permutation.
+Non-goal: int8 GEMM — the NPU is ~32× faster **[M]** and shares the same bus.
+
 ---
 
 ## 6. Correction to the brief: do not build Phase 3 on `librknnrt`
@@ -413,6 +516,9 @@ op or SoC, which is a development-time need, not a runtime one.
 | 7 | **Board-safety during long prefill sweeps** | wide-W prefill has hard-wedged this board, requiring physical SPI reflash **[M]** | cap sweep width; never `kill -9` an in-flight submit |
 | 8 | **Prefill chunk size is an IOVA/throughput trade** | bigger chunks amortize weight DMA over more rows (mcap=192 @ K=1536 **[M]**) but grow both the A-stage scratch and the egress ring | sweep chunk size in Phase 3 against IOVA headroom; do not fix it at 512 by default |
 | 9 | **NPU is single-stream** | concurrent submits wedge the IOMMU → power cycle **[M]** | one submit owner from the first integration commit, not retrofitted |
+| 10 | **Class portability is unvalidated below RK3588** | RK3576 shares the code path with **inherited, untested** caps **[M]**; `mcap`/`nmax`/core count all move | consume SoC caps as parameters, never constants; validate one non-RK3588 member before claiming "class" support |
+| 11 | **8 GB class members** | 3.15 GB of weights **[D]** plus KV/state/activations is tight | make the host-side W8A8 expert copy optional (NF4 prefill fallback), quantified in 1.4 |
+| 12 | **Vulkan is not a third GEMM engine** | Mali measured ~32× behind the NPU on int8 GEMM, and a memory-bound Mali kernel *cut* CPU+NPU aggregate 29.3 → 16.9 GB/s **[M]** | keep it out of the critical path; Phase 4 only, gated on a DMC-load check |
 
 ---
 
@@ -421,6 +527,9 @@ op or SoC, which is a development-time need, not a runtime one.
 - It does not claim NPU decode can be rescued. It cannot, for three independent measured reasons (§1.1).
 - It does not claim heterogeneous execution is free. It is additive only across *different* resources **[M]**.
 - It does not claim GDN-on-NPU works. Measured, it loses and the gap widens with scale **[M]**.
+- It does not claim the iGPU contributes. Measured, Mali is ~32× behind on int8 GEMM and a memory-bound
+  Mali kernel *reduces* CPU+NPU aggregate throughput **[M]**.
+- It does not claim class portability. Only RK3588 is validated; RK3576 caps are inherited and untested **[M]**.
 - It does not claim 6 TOPS is reachable in practice. That is 3 cores × ~2 TOPS on dense W8A8 with all three
   saturated; our multi-core colsplit measures ~2.2× single-core, not 3× **[M]**.
 
