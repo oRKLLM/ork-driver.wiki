@@ -613,7 +613,15 @@ primitive](#tier-11); it's the concrete engine behind [Heterogeneous-Serving-and
 
 ## <a name="tier-13"></a>Tier 13 — Weight-stationary matmul dataflow (reuse via `WEIGHT_REUSE`) ⬜ **REOPENED 2026-09-05 — a narrow envelope is PROVEN and worth up to 1.52×; needs characterising before it can ship**
 
-### ⬜ BACKLOG — productionising cross-M-tile `WEIGHT_REUSE`
+### ⛔ WITHDRAWN 2026-09-06 — cross-M-tile `WEIGHT_REUSE` corrupts every time it fires
+
+A validated sweep (`tools/wr_sweep.c`, which carries a positive control) shows **9/9 shapes with >1 M-tile
+corrupted, 4/4 with 1 M-tile unaffected** — the bit is wrong whenever it acts. The "1.52×" was the cost of
+skipping a required weight fetch. The probe that reported bit-exact could not detect the corruption (its
+timing loop re-ran the same submit, so the checked output came from a warm, resident iteration). **#39
+stands, general.** The backlog below is void and kept only for the method record.
+
+### ~~⬜ BACKLOG — productionising cross-M-tile `WEIGHT_REUSE`~~ (VOID)
 
 **What is proven** (`tools/wreuse_probe.c`, `ORK_MTILE_WR=1`, gated to `K==4096 && Sn==1`): on the colsplit
 M-tile path the bit is **bit-exact against an exact int32 CPU reference** and worth **26.4% at N=2048 rising

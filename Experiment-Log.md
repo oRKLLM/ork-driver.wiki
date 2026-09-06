@@ -66,6 +66,55 @@ N=8192 the skipped weight is 4096×2731×3 tiles ≈ **33.5 MB per core**, savin
 exactly the known single-core weight-stream rate. It asymptotes toward the 4× weight-traffic reduction that
 4 M-tiles allow, bounded by the non-weight part of the op.
 
+## ⛔ FINAL: WEIGHT_REUSE corrupts EVERY time it fires — #39 was right, and the "speedup" was corruption
+
+**A validated sweep closes this.** `tools/wr_sweep.c` mirrors `test_matmul` exactly (same fixed-seed PRNG,
+one context, pack once, run **once**, full checksum) and — critically — **carries its own validation**: it
+includes two shapes `test_matmul` proves are broken, and its results are only read if those move. They did.
+
+Run twice, reuse off then on, checksums diffed. 13 shapes, **perfect correlation**:
+
+| M-tiles | shapes | verdict |
+|---|---|---|
+| **1** (reuse cannot fire) | 128,2048,2048 · 200,1024,2048 · 128,512,1536 · 256,1024,2048 | **4/4 unaffected** |
+| **>1** (reuse fires) | 256,2048,2048 · 256,3584,3584 · 256,1536,2048 · 256,2560,2048 · 256,3072,2048 · 256,4096,2048 · 384,2048,1024 · 512,2048,2048 · 256,2048,4096 | **9/9 CORRUPTED** |
+
+**There is no envelope. The bit corrupts whenever it acts, at every K, N, M and tile count tested.**
+
+### The "1.52× speedup" was corruption, not a win
+
+The ~33% gain was real in the sense that the clock moved — but it is the cost of **skipping a weight fetch
+that was required**. Fast because wrong. Every number in the entries above (15% at N=512 rising to 34% at
+N=8192, the 10.5 GB/s agreement, the order-independence) was measured on corrupted output. The 10.5 GB/s
+"corroboration" was never confirmation of a mechanism: skipping a necessary fetch saves exactly the same
+bytes as skipping a redundant one.
+
+### Root cause of my error: an unvalidated detector
+
+`wreuse_probe` reported **bit-exact for shapes that were in fact corrupt**, including against a CPU
+reference. It compared base-vs-reuse over all M·N elements *and* sampled a CPU reference, and still missed
+it — because its timing loop re-ran the identical submit 20 times and the checked output came from a warm
+iteration whose weight was resident from the previous run. `test_matmul` runs each shape **once**.
+
+**The rule this cost: a probe that has never been shown to detect a known failure carries no information
+when it reports success.** `wreuse_probe` was used for four rounds of findings — the "narrow envelope", the
+K-sweep, the N-scaling, the vendor-capacity test — and every "correct" cell in all of them is void. The
+validated harness found the answer in one run.
+
+Related prior instance the same day: two SRAM "wins" killed by replication. The pattern is the same —
+**validate the instrument against a positive control before trusting a negative.**
+
+### Status
+
+- `ORK_MTILE_WR` stays in-source as RE instrumentation, **off by default**, now documented as producing
+  wrong results whenever it fires. The `K==4096 && Sn==1` gate is retained only because it fails closed.
+- **#39 stands, unqualified and general**: cross-M-tile `WEIGHT_REUSE` is not achievable for int8 matmul on
+  RK3588. The vendor uses the bit for conv, where the weight genuinely stays CBUF-resident; that does not
+  transfer.
+- Tier 13's reopening is withdrawn.
+
+---
+
 ## 🔬 ENVELOPE HUNT: the discriminator is NOT any parameter — corrected findings
 
 The "narrow envelope (K=4096, Sn=1)" framing above is **wrong** and is retracted. Extended investigation:
