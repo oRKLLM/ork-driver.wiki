@@ -631,7 +631,24 @@ N-tiling scheme plus an 8× `mcap` collapse plus full revalidation, for zero end
 **Parked, not closed** — revisit if per-program cost drops (`ork_pc_*`: host 8.5 → 0.8 µs) or a model
 appears with shapes in the envelope.
 
+**START FROM THE 4/8 SPLIT, NOT THE BANK WIDENING.** The 2026-09-06 experiment widened `WEIGHT_BANK`
+4 → 11 to buy capacity, then spent it on wider segments — which forces `DATA_BANK` to 1 and collapses
+`mcap` 128 → 16, i.e. 8× the programs. Keeping the **default 4/8 split** and instead N-tiling to
+`segw ≤ capacity/K` (64 columns at K=2048) gives the **same total weight saving with ~4 programs instead of
+16**, and no `mcap` change at all:
+
+| config (K=2048, N=384, M=256) | capacity | mcap | programs/core | weight traffic |
+|---|---|---|---|---|
+| baseline, no reuse | — | 128 | 2 | 512 KB |
+| 11 banks + reuse (tested) | 352 KB | 16 | 16 | 256 KB |
+| **4/8 + N-tile to 64 cols + reuse** | 128 KB | **128** | **4** | 256 KB |
+
+Correctness at 4 banks is already proven (N=192, segw=64 = exactly 128 KB → **0.0% wrong**). The blocker is
+that colsplit gives each core ONE segment and only subdivides at N > NMAX, so this needs real N-tiling — it
+was not measurable here for that reason, not because it failed.
+
 **Work, if resumed, in order:**
+0. Implement N-tiling within a core segment (`segw ≤ WEIGHT_BANK·32 KB / K`), keeping the 4/8 split.
 1. Replace the placeholder gate (`K==4096 && Sn==1`, which is not the predicate) with the capacity rule.
 2. **Widen `WEIGHT_BANK` via `0x1040`** (4 → 11 banks = 352 KB). This is the load-bearing step: at 4 banks
    the extra per-program cost of N-tiling (~200 µs) exceeds the traffic saved (~133 µs); at 11 banks
