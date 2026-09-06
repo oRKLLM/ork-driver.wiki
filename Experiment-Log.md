@@ -245,6 +245,48 @@ The reason is structural, not a Mesa limitation: `rkt_split_tasks` splits a conv
 its consecutive tasks carry *different input slices against the same weights* — the identical loop shape
 to our segment-outer / M-tile-inner colsplit. Data reuse is invalid for that ordering in both stacks.
 
+### The transposed loop: DATA_REUSE is bit-exact once consecutive tasks share the activation
+
+Built (`ORK_WR_MOUTER=1` transpose + bit 12, `=2` transpose only so the reorder and the bit stay separable;
+`ORK_WR_SEGW` forces a segment width, since without it a core owns too few segments to reuse across). The
+segments are cut once into a table and walked in either order — the scratch address is `(segbase + m0*segw)`
+and the activation is `(adma + m0*K)`, neither of which depends on the walk order, so the SEGMENT-MAJOR
+layout `end()` expects is preserved and the copy-back is untouched. It is a pure reordering.
+
+**The bit that corrupts 100% of outputs in the default order is bit-exact in the transposed one, at every
+shape and every M** (`tools/mouter_bench.c`, segw=64, three arms against a common reference):
+
+| K | N | M | base µs | reorder | reuse (b12) | reuse µs | vs base |
+|---|---|---|---|---|---|---|---|
+| 2048 | 2048 | 1 | 506 | bit-exact | **bit-exact** | 608 | 0.832× |
+| 2048 | 2048 | 64 | 651 | bit-exact | **bit-exact** | 815 | 0.798× |
+| 2048 | 2048 | 256 | 1585 | bit-exact | **bit-exact** | 1946 | 0.814× |
+| 3072 | 2048 | 256 | 2350 | bit-exact | **bit-exact** | 2947 | 0.797× |
+| 4096 | 4096 | 64 | 1524 | bit-exact | **bit-exact** | 1786 | 0.854× |
+
+That is the direct confirmation of "invalid by construction": `DATA_REUSE` was never broken silicon and
+never shape-dependent — it was the wrong bit for a segment-outer loop. **Against the reordered baseline the
+bit does real work: 2.00× at M=256, 1.60× at M=64**, removing the per-segment activation re-fetch (≈5.6 MB
+at M=256, K=2048).
+
+**It still does not pay, for three separate reasons.**
+
+1. **Decode — the whole premise — gains exactly nothing.** M=1: 608 µs with the bit, 608 without. The
+   activation is K bytes (2 KB at K=2048); skipping its re-fetch is invisible against a K×N weight stream.
+   Decode is weight-bound, not activation-bound.
+2. **Creating segments to reuse across costs more than the reuse recovers** — 0.80–0.85× of base, the same
+   narrow-segment penalty that killed the N-tiling above.
+3. **Natural segmentation is far too coarse to help.** `nmax = 8192`, so on the widest real projection
+   (K=3584, N=18944) the three cores get **1, 2 and 2** segments — at most ONE reuse program per M-tile, on
+   two of three cores. Measured 1.01–1.035× on those shapes, **but the control shows the same 1.028% while
+   holding a single segment per core**, where reuse cannot fire at all. That band is arm-ordering drift, not
+   the bit. (Segment counts read off `ORK_WR_GEOM`, not inferred.)
+
+**Verdict: the mechanism is now fully explained and provably correct, and no shape in this workload earns
+its cost.** Both reuse bits end in the same place for the same underlying reason — CBUF is ~384 KB and our
+operands are not sized for it: the weight is ~10× too big to stay resident, and the activation is far too
+small for its re-fetch to matter.
+
 ### External documentation found for both bits
 
 - **`drivers/accel/rocket/rocket_registers.h`** (mainline) confirms our bit map exactly: `WEIGHT_REUSE` 13,
