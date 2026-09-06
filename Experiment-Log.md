@@ -287,6 +287,35 @@ at M=256, K=2048).
    holding a single segment per core**, where reuse cannot fire at all. That band is arm-ordering drift, not
    the bit. (Segment counts read off `ORK_WR_GEOM`, not inferred.)
 
+### Per-task chaining cost is ~9-13 µs at M=1, not ~1.3 µs — and it is why every reuse variant loses
+
+Sweeping the forced segment width at M=1, K=2048, N=2048 (nc=3, one M-tile, so tasks/core = segments/core)
+turns the task count into an independent variable:
+
+| segw | tasks/core | no-reuse µs | reuse µs | own base µs | Δ vs base | µs per extra task |
+|---|---|---|---|---|---|---|
+| 672 | 1 | 491.4 | 492.1 | 491.4 | — | — |
+| 224 | 3 | 551.1 | 552.8 | 527.1 | +24 | 12.0 |
+| 96 | 7 | 555.5 | 539.5 | 478.8 | +77 | 12.8 |
+| 64 | 11 | 570.7 | 576.8 | 480.8 | +90 | 9.0 |
+| 32 | 21 | 735.7 | 759.5 | 519.4 | +216 | 10.8 |
+
+**~9–13 µs per extra task**, and that UNDER-states it (each base is arm 0 and carries the position bias
+above). This does not contradict the ~1.3 µs marginal figure recorded elsewhere in this log — it bounds
+its regime. At large M a task's weight DMA overlaps its neighbour's compute and the fixed cost hides; at
+M=1 the task is compute-trivial, nothing hides it, and it dominates. **That single number explains every
+negative result in this entry**: N-tiling, forced segmentation and the transposed loop all pay ~10 µs per
+task they add, and no reuse of a ≤512 KB operand can repay that.
+
+**Reuse off vs on at MATCHED task count** is the comparison that matters, and it is null: Δ = −16.0, +1.7,
++6.1, +23.8 µs — sign flips, inside a ±25 µs floor (the base column wanders 478→527 for identical work).
+The harness's own null is the calibration: at segw=672 reuse CANNOT fire (one segment) and the arms land
+**0.7 µs** apart, so a real null reads ~0 and these rows do not.
+
+An earlier version of this section reported "608 vs 608" at M=1 and called it suspicious consistency. It
+was `%.0f` rounding over 4 iterations; at 20 iterations the same pair is 570.7 vs 576.8. The bit was
+genuinely firing throughout — 90 readbacks with `b12=1`, exactly 10 per core per run.
+
 ### The A/A control: arm position is worth up to 1.126×, which is more than anything measured here
 
 Any arm-ordered A/B inherits a position bias, and it needed sizing rather than assuming.
