@@ -2,6 +2,10 @@
 
 **Status:** DRAFT specification, not yet started. **Target:** the **RK3588 CLASS** of edge SBCs — 32-bit NPU IOVA, A76-class NEON, Vulkan iGPU, shared LPDDR (validated on RK3588 board `.236`; RK3576 inherits the code path with untested caps). **Training host:** Apple Silicon M5 Max / 128 GB UMA.
 
+> **Provenance note.** Some **[M]** figures below are measured on the *training host* (Apple Silicon
+> M5 Max / 128 GB) by the sibling `qwen35-lora-moe` project rather than on the RK3588 board — every
+> such figure says so inline. They bear on Phase 1 and Phase 2, never on board behaviour.
+>
 > **How to read this page.** Every number is tagged. **[M]** = measured on our board, with the experiment
 > linked. **[D]** = derived arithmetic from [M] figures. **[P]** = proposed, not yet validated. **[?]** =
 > external claim we have not verified and which gates part of the plan. The design below is coherent under
@@ -274,6 +278,41 @@ If sequence-mixing offload to the NPU is ever genuinely wanted, **Mamba-2 / SSD 
 evidence**: it loses 0.7× at 130M but **wins ~2× byte-coherent at 2.7B** (9.72 vs 4.37 P128) **[M]**. That
 crossover is real and is the reason this document does not simply say "linear attention is CPU work".
 
+### 2.1a Speculative decoding: implied by §1.1, priced by §2.1
+
+§1.1 corrects the brief to say decode is **latency-bound first** (~8 GB/s of a possible 21.9 per
+core **[M]**). That is exactly the regime where speculative decoding pays: it converts latency into
+compute the board already has idle. It is not mentioned anywhere else in this document and should be,
+because the 75% GDN choice prices it.
+
+**What GDN costs a speculator [M].** A recurrent state cannot be rolled back by truncating cache
+slots the way a KV cache can — once history is folded into the state, a rejected draft token cannot
+be subtracted out. The standard remedy is snapshot-and-recommit, ~2 target forwards per accepted
+step, which puts break-even at **acceptance length τ > 2** rather than τ > 1. On a model that is 75%
+GDN this is the dominant term, not a detail.
+
+**What it is worth if paid [M].** Measured on Qwen3.5-4B, which shares this document's ~75% GDN
+pattern, on Apple Silicon:
+
+| | acceptance length | speedup |
+|---|---|---|
+| released reference drafter, authors' harness | 7.50 | 2.54× |
+| same drafter, independent harness, correct anchor geometry | 7.01 | 2.00× |
+| an undertrained in-house drafter (68M params, 5.7k samples) | 1.83 | 1.02× |
+
+The third row is the warning: a drafter 9× too small and trained on ~140× too little data returns
+**nothing**, while sitting in the serving path costing latency. Speculative decoding is not a switch
+to flip; it is a second model with its own data requirement.
+
+**Two cheaper mitigations than snapshot-and-recommit, both measured elsewhere:** cache the SSM
+*inputs* rather than the state so rollback becomes a pointer move (vLLM carries an RFC for the same
+idea), and note that a fully-accepted block needs no rollback at all — the "2 forwards always" model
+is pessimistic and the gap between it and measurement is itself worth reporting.
+
+**Recommendation:** treat this as a Phase 4-class option, gated on a measurement, and do NOT size
+the decode velocity projection in §1.5 as if speculation is available. If it is wanted, the drafter's
+data budget belongs in Phase 1 alongside the base model's, not discovered later.
+
 ### 2.2 Attention layers — do not quantize their KV
 
 KV quantization measured as a **4× attention tax, not a bandwidth win** **[M]** (Experiment Log 2026-09-03).
@@ -297,6 +336,36 @@ The brief's ~2.5 GB static state per 1B params decomposes as:
 For the §2 model (2.1 B): **~5.3 GB static [D]**, leaving ~120 GB of a 128 GB UMA for activations, batch and
 sequence length. **The binding constraint on this host is Metal compute throughput, not memory** — the
 memory plan is comfortable and should not drive architecture decisions.
+
+### 3.1a The ceiling that is neither compute nor memory  **[M]**
+
+§3.1 concludes that Metal compute throughput binds this host rather than memory. Both are true and
+neither is what stops a long run. **Metal limits a device to 499,000 buffers per PROCESS, and the
+count climbs with iterations** — it is a COUNT, unrelated to how much RAM is free.
+
+Measured on the same M5 Max / 128 GB training host, by the sibling `qwen35-lora-moe` project:
+
+| job | died at | free RAM at the time |
+|---|---|---|
+| 0.8B on-policy generation | ~57k `mx.async_eval` calls | ample |
+| 4B drafter training | step 3,840 of 6,000 | ample |
+| 4B on-policy generation | ~92k decode steps, **having written nothing** | ample |
+| 32-expert LoRA training | iter 500 of 1,888 | ~63 GB free |
+
+The failure text is `RuntimeError: [metal::malloc] Resource limit (499000) exceeded`, and a sibling
+form is `[Event::Event] Failed to create Metal shared event` — the latter raised with **101 GB
+free**. `mx.synchronize()` plus `mx.clear_cache()` between iterations slows the approach to the
+ceiling but does **not** prevent it; only process exit releases the resources.
+
+**Consequence for Phase 1.5.** A ~2.1 B pre-training run is many thousands of steps. In one process
+it will hit this, and a crashed run that only writes weights at completion loses everything it did.
+The mitigation is cheap and must be in the training loop from the start rather than retrofitted:
+
+- **chunk** the run so each process performs at most a few hundred optimizer steps, and
+- **persist after every chunk**, off-host where possible, so a dead process costs one chunk.
+
+Cost is one model load per chunk (~7 s measured). The sibling project's `auto_resume.sh` and
+`train_experts_chunked.sh` implement exactly this pattern and are the reference implementation.
 
 ### 3.2 The risk that gates this phase
 
@@ -428,7 +497,7 @@ adding a domain.**
 
 | # | deliverable | exit criterion |
 |---|---|---|
-| 1.1 | Precision spike | 2-layer toy trains 1k steps in target precision, loss matches bf16 control **[?] gate** |
+| 1.1 | Precision spike | 2-layer toy trains 1k steps in target precision, loss matches bf16 control **[?] gate**. **NOTE: 1k steps sits BELOW the 499k-buffer ceiling (§3.1a), so this gate passes while the full run still dies. Add a separate long-run gate: one domain trained to completion through the chunk/resume path, proving continuation is bit-faithful.** |
 | 1.2 | Optimizer spike | Muon (preferred) or GaLore step implemented + numerically checked vs AdamW on a small dense model |
 | 1.3 | GDN/attention interleave ablation | 75/25 vs 50/50 at ~300M scale; pick on quality-per-active-param |
 | 1.4 | MoE granularity ablation | 16×768 top-2 vs 32×384 top-4; **must also report expert-gather locality on A76**, not just quality |
@@ -508,8 +577,9 @@ op or SoC, which is a development-time need, not a runtime one.
 | # | risk | why it matters | first action |
 |---|---|---|---|
 | 1 | **MLX FP8 training unproven [?]** | gates the entire memory plan | Phase 1.1 spike before any long run |
+| 1a | **Metal 499k-buffer ceiling per process [M]** | a long single-process training run dies regardless of free RAM; four jobs on this host died between ~57k calls and step 3,840, one having written nothing. It is a COUNT, not memory, so the §3.1 memory plan does not protect against it | chunk + resume from the FIRST training commit (§3.1a); add a long-run gate to Phase 1.1, whose 1k-step spike sits below the ceiling and would pass anyway |
 | 2 | **Decode is latency-bound, not bandwidth-bound [M]** | the "2× from INT4" projection assumes bandwidth is binding; it is not, at one core | measure `test_nf4_decode`-style GB/s per core at the target shape *before* committing to the velocity number |
-| 3 | **Prefill→decode seam quality** | two quantizations of one model; per-op tests cannot see it | Phase 2.3 is a gate, not a task |
+| 3 | **Prefill→decode seam quality** | two quantizations of one model; per-op tests cannot see it. A geometry/precision mismatch that is invisible per-op is not hypothetical: the sibling project measured a one-token difference between training and serving geometry costing **40% of acceptance length**, visible only end-to-end **[M]** | Phase 2.3 is a gate, not a task. Compare against a SINGLE-precision control as well as across the seam — without one, a uniformly mediocre result looks like agreement |
 | 4 | **Weight duplication ~1.5×** | 3.2 GB of weights for a 2.1 B model **[D]** | carry it in the RAM budget from Phase 1 |
 | 5 | **Muon/GaLore Metal kernels [?]** | may not exist at production quality | prefer Muon; validate in 1.2 |
 | 6 | **Pipelining assumed additive** | two memory-bound engines on a ~30 GB/s bus are zero-sum **[M]** | keep sequential until DMC load says otherwise |
@@ -529,6 +599,8 @@ op or SoC, which is a development-time need, not a runtime one.
 - It does not claim GDN-on-NPU works. Measured, it loses and the gap widens with scale **[M]**.
 - It does not claim the iGPU contributes. Measured, Mali is ~32× behind on int8 GEMM and a memory-bound
   Mali kernel *reduces* CPU+NPU aggregate throughput **[M]**.
+- It does not claim speculative decoding is available. §2.1a prices it; the decode projections in §1.5
+  do not assume it, and a drafter is a second model with its own data budget **[M]**.
 - It does not claim class portability. Only RK3588 is validated; RK3576 caps are inherited and untested **[M]**.
 - It does not claim 6 TOPS is reachable in practice. That is 3 cores × ~2 TOPS on dense W8A8 with all three
   saturated; our multi-core colsplit measures ~2.2× single-core, not 3× **[M]**.
