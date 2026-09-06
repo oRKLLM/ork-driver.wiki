@@ -18,9 +18,20 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 ## 1. `WEIGHT_REUSE` (0x1040 bit 13) — SOLVED
 
 ```
-reuse correct  ⟺  K × segw  ≤  WEIGHT_BANK banks × 32 KB
+reuse correct  ⟺  K × segw ≤ WEIGHT_BANK banks × 32 KB   AND   mc == mcap
 correct_fraction = min(1, capacity / (K × segw))
 ```
+
+**The `mc == mcap` clause was found late (2026-09-06) and is not optional.** `0x1040` is derived from `mc`,
+so a SHORT final M-tile gets a different bank split, its boundaries do not line up with the loader's, and
+it reads stale bytes even when the capacity half passes. Measured: K=1024 (mcap 320) with M=512 → tiles
+320+192 → **silent mismatch**; with the clause it declines and is bit-exact. Every all-full-tile shape was
+already bit-exact (K=2048 mcap=128 M=512 → 128×4; K=3072 mcap=64 → 64×8), which is what isolated it.
+
+**Do not PREDICT the bank counts.** `12 − mcap·K/32768` is wrong below K=2048 — K=1024 emits `0xa2`
+(WEIGHT_BANK=10, DATA_BANK=2), not the 2/10 that formula gives. Read `WEIGHT_BANK` back out of the emitted
+word. A first implementation of the law gate predicted them, had its readback guard conditioned on the
+forced-segmentation path only, and therefore shipped the K=1024 mismatch above with no protection at all.
 
 where `segw = N / nc` is the columns one CORE owns, and `capacity = WEIGHT_BANK × 32 KB = 128 KB`.
 
@@ -100,6 +111,34 @@ still caps the upside for prefill-M matmuls, and M=1 decode still has one M-tile
 but neither of those is what the 2–4% measured.
 
 ---
+
+### Shipping it: the gate is the LAW, which finds a 1.08× nobody predicted
+
+The gate was `K == 4096 && Sn == 1` — a placeholder that "fails closed on a shape that happens to keep make
+test green". A whitelist can only be wrong about shapes nobody has run yet, so it is now the law evaluated
+on the geometry already being emitted: engage where the weight ALREADY fits, adding no tasks and narrowing
+nothing (unlike the forcing function below, which measured 0.39–0.42×).
+
+`tools/law_bench.c`, both arms checked bit-exact against each other, reuse arm FIRST so the position bias
+works against it:
+
+| K | N | M | tiles | reuse µs | no-reuse µs | speedup |
+|---|---|---|---|---|---|---|
+| 3072 | 192 | 512 | 8 | 1535.0 | 1662.6 | **1.083×** |
+| 3072 | 192 | 1024 | 16 | 2845.7 | 3085.3 | **1.084×** |
+| 2048 | 192 | 1024 | 8 | 1990.0 | 2067.6 | 1.039× |
+| 2048 | 128 | 1024 | 8 | 1614.8 | 1668.7 | 1.033× |
+| 2048 | 2048 | 1024 | 8 | 5684.5 | 5654.0 | 0.995× *(declines)* |
+
+A real win, in a shape class nobody had tested — found by the law, not by intuition. It needs many FULL
+M-tiles: at M=256 (2 tiles) there is one reuse program per core and no measurable gain.
+
+**But eligibility is `N/nc ≲ 64`, i.e. `N ≲ 192`, so it declines on every production shape we hold:**
+dense FFN 7168 (read from the LFM2.5 GGUF), attention 2048, MoE experts ~768. The only eligible tensor in a
+routed MoE is the **router** (`N = expert_count`, 32–128) — the smallest matmul in the model, a few hundred
+KB against ~100 MB of experts. So the change is **inert today at zero cost**. Its value is structural: a
+future model, draft head or adapter that lands in the eligible region engages automatically and correctly,
+instead of waiting for someone to widen a whitelist. `make test` ALL PASSED with it default-ON.
 
 ### N-tiling measured: forcing the weight to fit costs 2.4×, because Mesa's rule is a TEST not a FORCING FUNCTION
 
