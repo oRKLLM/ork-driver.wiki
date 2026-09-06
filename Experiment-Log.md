@@ -66,6 +66,37 @@ N=8192 the skipped weight is 4096×2731×3 tiles ≈ **33.5 MB per core**, savin
 exactly the known single-core weight-stream rate. It asymptotes toward the 4× weight-traffic reduction that
 4 M-tiles allow, bounded by the non-weight part of the op.
 
+## ⛔ END-TO-END ON A REAL PREFILL: the gain is **ZERO** — the envelope matches no local model
+
+`ork_bench` on qwen3.5-0.8b, 512-token prefill, `ORK_MTILE_WR=1` with the application counter on:
+
+```
+reuse applications: 0
+[ORK BENCH] prefill: 512 tok in 2949.8 ms = 173.57 tok/s (ubatch=512) | decode: 3.64 tok/s
+```
+
+The gate is `K==4096`, and **no model on this board produces K=4096**:
+
+| source | K values present |
+|---|---|
+| attention projections (`n_embd`) | 1024 · 1536 · 2048 |
+| FFN down (`n_ff`) | 512 · 3072 · 3584 · 6144 · 8960 |
+
+The 1.52× is real, replicated and CPU-reference-verified — and lands on a shape nothing uses. **So
+characterising the envelope is the entire value of this finding, not a follow-up**, and the gap is worse
+than it looks: the nearest K a real model uses is **2048**, one of the shapes that FAILS (`{256,2048,2048}`,
+1830 wrong outputs). The road from "proven" to "useful" runs straight through a known-broken configuration.
+
+*Method note against myself:* whether any model has `n_embd=4096` is a ten-second header read. It should have
+come FIRST — before three rounds of probe work, a `make test` cycle and a roadmap entry. Cheapest decisive
+test first ([[dont-remeasure-known-slow]] is written down precisely for this).
+
+*(Side note: the 1.7B run aborted on a deliberate SAFETY GUARD, not a bug — its `.orkpack` is stale pre-v7
+and the driver refuses to regenerate over a 2.3 GiB artifact that costs hours to rebuild. `ORK_ORKPACK_CLOBBER=1`
+overrides it; that is destructive and was left alone.)*
+
+---
+
 ## ⚠️ `make test` FAILS with the bit on — the win is CONDITIONAL, and #39 is only refined, not refuted
 
 Run afterwards, and it corrects the framing above. With `ORK_MTILE_WR=1` applied unconditionally the suite
