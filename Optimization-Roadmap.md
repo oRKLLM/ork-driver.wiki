@@ -613,15 +613,22 @@ primitive](#tier-11); it's the concrete engine behind [Heterogeneous-Serving-and
 
 ## <a name="tier-13"></a>Tier 13 — Weight-stationary matmul dataflow (reuse via `WEIGHT_REUSE`) ⬜ **REOPENED 2026-09-05 — a narrow envelope is PROVEN and worth up to 1.52×; needs characterising before it can ship**
 
-### ⛔ WITHDRAWN 2026-09-06 — cross-M-tile `WEIGHT_REUSE` corrupts every time it fires
+### ⬜ OPEN 2026-09-06 — cross-M-tile `WEIGHT_REUSE` is SOLVED in principle; realising it is engineering
 
-A validated sweep (`tools/wr_sweep.c`, which carries a positive control) shows **9/9 shapes with >1 M-tile
-corrupted, 4/4 with 1 M-tile unaffected** — the bit is wrong whenever it acts. The "1.52×" was the cost of
-skipping a required weight fetch. The probe that reported bit-exact could not detect the corruption (its
-timing loop re-ran the same submit, so the checked output came from a warm, resident iteration). **#39
-stands, general.** The backlog below is void and kept only for the method record.
+`reuse correct ⟺ K × segw ≤ WEIGHT_BANK banks × 32 KB` — exact, verified at three ratios, and the same rule
+the vendor's conv usage relies on. The earlier "withdrawn / corrupts always" note was written before the
+corruption was characterised and is wrong.
 
-### ~~⬜ BACKLOG — productionising cross-M-tile `WEIGHT_REUSE`~~ (VOID)
+**Work, in order:**
+1. Replace the placeholder gate (`K==4096 && Sn==1`, which is not the predicate) with the capacity rule.
+2. **Widen `WEIGHT_BANK` via `0x1040`** (4 → 11 banks = 352 KB). This is the load-bearing step: at 4 banks
+   the extra per-program cost of N-tiling (~200 µs) exceeds the traffic saved (~133 µs); at 11 banks
+   (~60 µs) it wins. Check what the reduced DATA_BANK does to `mcap`.
+3. N-tile the dispatch so each tile's weight fits, then `make test` + `ork_ppl`.
+4. Measure end-to-end with `ork_bench` — today the value is **zero**, since no local model produces a shape
+   inside the current placeholder gate.
+
+### ~~⬜ BACKLOG — productionising cross-M-tile `WEIGHT_REUSE`~~ (superseded by the above)
 
 **What is proven** (`tools/wreuse_probe.c`, `ORK_MTILE_WR=1`, gated to `K==4096 && Sn==1`): on the colsplit
 M-tile path the bit is **bit-exact against an exact int32 CPU reference** and worth **26.4% at N=2048 rising
