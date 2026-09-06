@@ -619,7 +619,14 @@ primitive](#tier-11); it's the concrete engine behind [Heterogeneous-Serving-and
 the vendor's conv usage relies on. The earlier "withdrawn / corrupts always" note was written before the
 corruption was characterised and is wrong.
 
-**Work, in order:**
+**MEASURED 2026-09-06: the fix works but is worth ~4%.** Widening `WEIGHT_BANK` 4 → 11 makes a 49.8%-wrong
+shape 0.0% wrong. Timed against the default config at K=2048 N=384: **5.0% / 3.8% / 3.8%** at M=256/512/1024
+— consistent in direction, flat in relative terms, each cell inside the ~10% noise band. Not worth the
+N-tiling scheme plus an 8× `mcap` collapse plus full revalidation, for zero end-to-end value today.
+**Parked, not closed** — revisit if per-program cost drops (`ork_pc_*`: host 8.5 → 0.8 µs) or a model
+appears with shapes in the envelope.
+
+**Work, if resumed, in order:**
 1. Replace the placeholder gate (`K==4096 && Sn==1`, which is not the predicate) with the capacity rule.
 2. **Widen `WEIGHT_BANK` via `0x1040`** (4 → 11 banks = 352 KB). This is the load-bearing step: at 4 banks
    the extra per-program cost of N-tiling (~200 µs) exceeds the traffic saved (~133 µs); at 11 banks

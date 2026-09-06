@@ -53,7 +53,41 @@ grouping (`woff = ((n/32)·KT + k/32)·1024 + …`) lands coherently in the bank
 observable at all when the bit is set — without it every M-tile re-streams from DRAM, so any
 self-consistent layout works, which is why `make test` passes.
 
-## Making it pay — two levers that compound
+## The fix WORKS — and is worth ~4%
+
+Widening `WEIGHT_BANK` 4 → 11 via `0x1040` (`→ 0xb1`, DATA=1) turns a corrupt shape correct, verified
+directly. `0x1040` couples the bank split to the K-reduction schedule — `mc × K = DATA_BANK × 32 KB` — so
+DATA=1 forces `mcap` from 128 to **16** at K=2048; both must move together or the activations overflow.
+
+| bank split | capacity | weight/core (K=2048, N=384) | reuse tile wrong |
+|---|---|---|---|
+| 4 (default) | 128 KB | 256 KB | **49.8%** |
+| **11** | **352 KB** | 256 KB | **0.0%** |
+
+Same shape, same data, only the split changed. Loader tile clean in both, so `mcap=16` correctly matches
+the single data bank.
+
+**But the payoff is small.** Default config (4 banks, mcap 128, no reuse) vs fixed (11 banks, mcap 16,
+reuse on), K=2048 N=384:
+
+| M | default M-tiles | default µs | fixed µs | gain |
+|---|---|---|---|---|
+| 256 | 2 | 836.7 | 794.5 | 5.0% |
+| 512 | 4 | 1356.5 | 1305.6 | 3.8% |
+| 1024 | 8 | 2459.0 | 2366.4 | 3.8% |
+
+The absolute saving grows (42 → 51 → 93 µs) but the **relative gain is flat at ~4%**, short of the ~7%
+predicted at M=1024 from weight traffic alone. Consistent in direction across three shapes; each cell alone
+is inside this board's ~10% spread. My prior estimate that per-program cost would make this a *net loss* was
+also wrong — the extra programs cost far less than ~10 µs each.
+
+**Recommendation: do not ship this yet.** ~4% on one matmul path costs an N-tiling scheme, a bank-split
+change that collapses `mcap` 8× (with unaudited consequences for every other shape), and full `make test` +
+`ork_ppl` revalidation. End-to-end value today is **zero** — no local model produces a shape inside the
+gate. Revisit if per-program cost drops (`ork_pc_*` cuts host cost 8.5 → 0.8 µs) or if a model appears whose
+shapes sit in the envelope.
+
+## The two levers, for the record
 
 1. **N-tile so each tile's weight fits the banks** (64 columns at K=2048, 4 banks).
 2. **Widen `WEIGHT_BANK` via `0x1040`** — with reuse the data banks need not be large; 4 → 11 banks gives
