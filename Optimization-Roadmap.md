@@ -624,8 +624,32 @@ with the gate on. This is wide-N prefill — the shape colsplit actually runs in
 `test_matmul` goldens (`{256,3584,3584}`, `{256,2048,2048}`, `{96,3584,18944}`). **K=3584 has the same
 `mcap`=64 as K=4096 and still fails**, so the boundary is NOT M-tile geometry and is not understood.
 
+### ⛔ MEASURED END-TO-END: the gain is currently **ZERO**, because the envelope matches no local model
+
+`ork_bench` on qwen3.5-0.8b, 512-token prefill, `ORK_MTILE_WR=1` with the application counter on:
+
+```
+reuse applications: 0
+[ORK BENCH] prefill: 512 tok in 2949.8 ms = 173.57 tok/s (ubatch=512) | decode: 3.64 tok/s
+```
+
+The gate is `K==4096`, and **no model on the board produces K=4096**. Every K a real matmul sees here:
+
+| source | K values present |
+|---|---|
+| attention projections (`n_embd`) | 1024 · 1536 · 2048 |
+| FFN down (`n_ff`) | 512 · 3072 · 3584 · 6144 · 8960 |
+
+(qwen3-1.7b 2048/6144 · qwen3.5-0.8b 1024/3584 · qwen3.6-35b-a3b 2048/512 · qwen25-1.5b 1536/8960 ·
+qwen3-0.6b 1024/3072.) **4096 appears nowhere.**
+
+**So item 1 below is not a refinement — it is the entire value of the finding, and item 4 is blocked on it.**
+And the gap is worse than it looks: the nearest K a real model uses is **2048**, which is one of the shapes
+that FAILS (`{256,2048,2048}`, 1830 wrong outputs). The road from "proven" to "useful" runs directly through
+a known-broken configuration.
+
 **Work items, in order:**
-1. **Characterise the envelope.** Sweep K ∈ {512…4096} × N × Sn with the probe's CPU-reference check and map
+1. **Characterise the envelope — THE BLOCKER.** Sweep K ∈ {512…4096} × N × Sn with the probe's CPU-reference check and map
    exactly where reuse is correct. Until the boundary has a *mechanism*, any gate is a superstition that
    happens to pass the suite. Start from what distinguishes K=4096 from K=3584 at equal `mcap` — candidates:
    the synthesised `0x1040` value itself, `Sk` (K-slice count), the `nt_sz` weight-tile alignment, or whether
