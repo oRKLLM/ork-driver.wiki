@@ -66,6 +66,74 @@ N=8192 the skipped weight is 4096×2731×3 tiles ≈ **33.5 MB per core**, savin
 exactly the known single-core weight-stream rate. It asymptotes toward the 4× weight-traffic reduction that
 4 M-tiles allow, bounded by the non-weight part of the op.
 
+## ✅ SOLVED: `WEIGHT_REUSE` is correct iff the weight fits WEIGHT_BANK — exact, derived, and the vendor's rule
+
+**This supersedes the "no envelope / #39 stands" entry below, which was wrong.** It stopped at "corrupted"
+without characterising the corruption. Characterising it gave the mechanism and an exact predicate.
+
+### The corruption is deterministic and perfectly structured
+
+`tools/wr_diag.c`, M=256 K=2048 N=2048:
+
+| property | measurement |
+|---|---|
+| determinism | **0 / 524288** differ between two reuse runs — fully deterministic |
+| row locality | loader tile (rows 0–127) **0.0% wrong**; reuse tile (128–255) **89.3% wrong** |
+| column locality | uniform across all three core segments (44.6 / 44.7 / 44.6%) |
+| values | plausible dot products, **no zeros, no garbage** |
+| column distribution | `...................##` — the correct columns are a **CONTIGUOUS run at the end** |
+
+The correct part is exactly **2 × 32-column groups = 64 columns × 2048 B = 128 KB**, which is exactly
+`WEIGHT_BANK` (4 banks × 32 KB, from `0x1040 = 0x48`).
+
+### Mechanism
+
+The loader tile streams the whole `K × segw` weight past the CBUF weight banks, which retain only the
+**last 128 KB**. The reuse tile then reads the banks: correct for the final 64 columns, stale for the rest.
+The output looks plausible because it *is* a real dot product — against the wrong weight bytes.
+
+### The predicate, verified
+
+```
+reuse correct  ⟺  K × segw ≤ WEIGHT_BANK banks × 32 KB
+correct_fraction = min(1, capacity / (K × segw))
+```
+
+| N | weight/core | ratio | predicted correct | measured wrong |
+|---|---|---|---|---|
+| 192 | 128 KB | 1.0× | 100% | **0.0%** |
+| 384 | 256 KB | 2× | 50% | **49.8%** |
+| 2048 | 1.4 MB | 10.9× | 9.1% | 89.3% wrong → **10.7% correct** |
+
+Three points, exact fit. **This is the vendor's conv rule** (a ~36 KB filter fits, so their reuse tiles are
+always correct) and it transfers to matmul unchanged — our weights are simply 10–250× too big per segment.
+
+### Our pack layout is NOT the problem
+
+The correct columns form a clean contiguous run, so the column-major 32-wide grouping
+(`woff = ((n/32)*KT + k/32)*1024 + …`) lands in the banks coherently. The layout is right for residency;
+the weight is just larger than the window. (Without the bit every M-tile re-streams from DRAM, so any
+self-consistent layout works — which is why `make test` passes. Layout only becomes observable when the
+bit is set.)
+
+### It is therefore RECOVERABLE — two levers, and they compound
+
+1. **N-tile so each tile's weight fits the banks** — 64 columns at K=2048 with 4 banks.
+2. **Widen `WEIGHT_BANK` via `0x1040`** — with reuse the data banks need not be large; 4 → 11 banks gives
+   352 KB, i.e. 176 columns per tile.
+
+**The bank-split change is not optional.** Rough economics at K=2048, M=256, segw=682: at 4 banks, ~11
+N-tiles per core adds ~20 programs × ~10 µs ≈ 200 µs against ~133 µs of weight traffic saved — a **net
+loss**. At 11 banks, ~4 N-tiles adds ~6 programs ≈ 60 µs against the same 133 µs — a **net win**.
+
+### Method note
+
+The earlier "no envelope" conclusion came from stopping at a black-box "corrupted". Four questions —
+is it deterministic, which rows, which columns, what do the values look like — turned it into an exact law
+in one run. **Characterise a failure before closing on it.**
+
+---
+
 ## ⛔ FINAL: WEIGHT_REUSE corrupts EVERY time it fires — #39 was right, and the "speedup" was corruption
 
 **A validated sweep closes this.** `tools/wr_sweep.c` mirrors `test_matmul` exactly (same fixed-seed PRNG,
