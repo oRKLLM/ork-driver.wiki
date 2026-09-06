@@ -619,7 +619,12 @@ primitive](#tier-11); it's the concrete engine behind [Heterogeneous-Serving-and
 the vendor's conv usage relies on. The earlier "withdrawn / corrupts always" note was written before the
 corruption was characterised and is wrong.
 
-**MEASURED 2026-09-06: the fix works but is worth ~4%.** Widening `WEIGHT_BANK` 4 → 11 makes a 49.8%-wrong
+**MEASURED 2026-09-06: the fix works; the gain does NOT clear the noise floor.** With 2 runs per cell
+across M=144…256, within-config spread is 6.7–7.0% against a 2–5% between-config difference — the effect is
+real in direction but unresolvable at this sample size, and an earlier single-run "5.0%" was a noise
+excursion (2.0% on repeat). Correctness is solved and verified; the payoff is not demonstrable.
+
+**Superseded detail —** Widening `WEIGHT_BANK` 4 → 11 makes a 49.8%-wrong
 shape 0.0% wrong. Timed against the default config at K=2048 N=384: **5.0% / 3.8% / 3.8%** at M=256/512/1024
 — consistent in direction, flat in relative terms, each cell inside the ~10% noise band. Not worth the
 N-tiling scheme plus an 8× `mcap` collapse plus full revalidation, for zero end-to-end value today.

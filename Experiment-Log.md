@@ -77,9 +77,28 @@ reuse on), K=2048 N=384:
 | 1024 | 8 | 2459.0 | 2366.4 | 3.8% |
 
 The absolute saving grows (42 → 51 → 93 µs) but the **relative gain is flat at ~4%**, short of the ~7%
-predicted at M=1024 from weight traffic alone. Consistent in direction across three shapes; each cell alone
-is inside this board's ~10% spread. My prior estimate that per-program cost would make this a *net loss* was
-also wrong — the extra programs cost far less than ~10 µs each.
+predicted at M=1024 from weight traffic alone. My prior estimate that per-program cost would make this a
+*net loss* was also wrong — chaining already amortises the submit, so the extra programs cost **~1.3 µs
+each** (the measured per-task hardware floor), not ~10 µs.
+
+**Repeated with 2 runs per cell, the effect does not clear the noise.** Sweeping M=144…256 (where the
+default is 2 M-tiles throughout, so the redundant load is a full weight for only M−128 rows):
+
+| M | default µs (2 runs) | fixed µs (2 runs) | gain |
+|---|---|---|---|
+| 144 | 641.0 / 633.1 | 634.0 / 596.3 | +3.4% |
+| 160 | 670.1 / 674.7 | 650.1 / 661.6 | +2.5% |
+| 192 | 721.4 / 769.6 | 710.5 / 705.2 | +5.1% |
+| 224 | 762.3 / 815.4 | 778.3 / 764.9 | +2.2% |
+| 256 | 842.9 / 834.5 | 824.7 / 818.4 | +2.0% |
+
+**Within-config spread reaches 6.7–7.0%, larger than the 2–5% between-config difference.** The apparent
+peak at M=192 is a single high default reading. The predicted monotonic decline with M does not appear.
+Resolving a ~3% effect against ~7% spread needs on the order of 20+ trials per cell.
+
+**This also corrects a number reported earlier in this entry**: the single-run 5.0% at M=256 is **2.0%**
+with two runs — a noise excursion passed on without repeats, the same failure mode as the two SRAM
+false-positives recorded elsewhere in this log.
 
 **Recommendation: do not ship this yet.** ~4% on one matmul path costs an N-tiling scheme, a bank-split
 change that collapses `mcap` 8× (with unaudited consequences for every other shape), and full `make test` +
