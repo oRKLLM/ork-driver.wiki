@@ -187,6 +187,26 @@ checksum, 4 warm iterations, self-voiding positive control:
 tasks share the activation and differ in weights. That is the decode-shaped schedule (one token's
 activation against many weight tiles), and it is the open follow-up.
 
+### Mesa never sets bit 12 — and its loop is shaped like ours
+
+Corroboration for "invalid by construction" from the one open-source production user of this silicon.
+`src/gallium/drivers/rocket/rkt_regcmd.c` has the only `CBUF_CON0` emit site in the driver:
+
+```c
+uint32_t con0 = CNA_CBUF_CON0_WEIGHT_BANK(task->weights_banks) |
+                CNA_CBUF_CON0_DATA_BANK(task->input_banks);
+if (task_num > 0 && operation->reuse_weights_cbuf)
+   con0 |= CNA_CBUF_CON0_WEIGHT_REUSE(1);
+```
+
+`CNA_CBUF_CON0_DATA_REUSE()` is defined in `rocket_registers.h` and **called from nowhere** — 0 hits
+across `rkt_ml.c`, `rkt_task.c`, `rkt_regcmd.c`, `rkt_coefs.c`, `rkt_device.c`, `intercept.c` and every
+header. Only bit 13 is ever set, and only on `task_num > 0` (our `m0 > 0`: skip the loader).
+
+The reason is structural, not a Mesa limitation: `rkt_split_tasks` splits a conv by **input height**, so
+its consecutive tasks carry *different input slices against the same weights* — the identical loop shape
+to our segment-outer / M-tile-inner colsplit. Data reuse is invalid for that ordering in both stacks.
+
 ### External documentation found for both bits
 
 - **`drivers/accel/rocket/rocket_registers.h`** (mainline) confirms our bit map exactly: `WEIGHT_REUSE` 13,
