@@ -287,6 +287,40 @@ at M=256, K=2048).
    holding a single segment per core**, where reuse cannot fire at all. That band is arm-ordering drift, not
    the bit. (Segment counts read off `ORK_WR_GEOM`, not inferred.)
 
+### Can DATA_REUSE ever WIN? No — its ceiling is the unsegmented baseline, by construction
+
+Asked directly: is there an operand size big enough that reuse pays? The structure says no, and it is not
+about size. Per core the unsegmented baseline already fetches the activation **once per M-tile** (`M×K`),
+which is the floor. Segmenting into `nsg` pieces inflates that to `nsg × M×K`; `DATA_REUSE` returns it to
+`M×K`. **Reuse's best possible outcome is to EQUAL the baseline** — it repairs damage segmentation caused
+rather than creating a saving.
+
+Searched anyway, across 14 shapes chosen to favour it (small K ⇒ large `mcap`, wide M, narrow `segw`, since
+the lever's strength is the ratio `mcap/segw`):
+
+| K | M | segw | base µs | segmented µs | reuse µs | reuse/base |
+|---|---|---|---|---|---|---|
+| 512 | 512 | 64 | 1738.2 | 3413.4 | 2457.8 | 0.707 |
+| 512 | 512 | 224 | 1802.5 | 2281.3 | 2036.9 | 0.885 |
+| 512 | 256 | 224 | 1047.0 | 1211.0 | 1066.0 | 0.982 |
+| 1024 | 512 | 64 | 2191.2 | 4849.7 | 2894.3 | 0.757 |
+| 1024 | 256 | 224 | 1166.7 | 1500.3 | 1174.6 | **0.993** |
+| 2048 | 512 | 64 | 2965.2 | 7810.9 | 3854.1 | 0.769 |
+
+**Zero wins.** Every row is below 1.000 and they approach it ASYMPTOTICALLY FROM BELOW as `segw` widens
+toward the unsegmented width — the predicted curve, whose limit is the baseline, reached only when there is
+nothing left to reuse across. Reuse is doing real work (it recovers 57% / 74% / 82% of the segmentation
+cost at K=512 / 1024 / 2048, improving with K as activations grow) but repair caps at "undamaged".
+
+**A bigger model makes it worse, not better.** `mcap` shrinks as K grows (`mc×K = DATA_BANK×32KB`: 704 at
+K=512, 128 at K=2048, 64 at K=4096), so large-K models get the smallest M-tiles and the weakest
+activation-to-weight ratio. The only free segmentation is `nmax`-forced (1/2/2 segments on wide-N, ~0.5%),
+and `nsg` there is set by `N/nmax`, which model size does not move.
+
+*Unmeasured:* K=2048/M=512 at segw=128 and 224 failed to run, so the largest-K asymptote is missing.
+*Out of scope:* attention BMM inverts the premise — both operands are activations and the "weight" is not
+resident — but that is a different code path from `ork_i8_mm_run` and untested here.
+
 ### Per-task chaining cost is ~9-13 µs at M=1, not ~1.3 µs — and it is why every reuse variant loses
 
 Sweeping the forced segment width at M=1, K=2048, N=2048 (nc=3, one M-tile, so tasks/core = segments/core)
