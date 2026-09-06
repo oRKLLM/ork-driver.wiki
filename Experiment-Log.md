@@ -8,142 +8,225 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
-### 2026-09-06 — ✅ HW `WEIGHT_REUSE` on int8 matmul: SOLVED — correct iff the weight fits WEIGHT_BANK
-**Probes:** `tools/wr_diag.c` (mechanism) · `tools/wr_sweep.c` (validated sweep) · knob `ORK_MTILE_WR`
+### 2026-09-06 — HW reuse bits on int8 matmul: `WEIGHT_REUSE` SOLVED; `DATA_REUSE`'s puzzle was a TEST-HARNESS ARTIFACT
+**Probes:** `tools/wr_diag.c` (mechanism) · `tools/wr_sweep.c` (validated sweep) · `tools/dr_time.c` (correctness‖speed, self-voiding) · `tools/wreuse_probe.c` (timing — see the caveat)
+**Knobs:** `ORK_MTILE_WR` (bit 13) · `ORK_MTILE_DR` (bit 12) · `ORK_WR_WBANK` · `ORK_WR_GRAINS` · `ORK_WR_GEOM` / `ORK_WR_DUMP` · `ORK_WR_NC` (core count) · `ORK_WR_FULLRAND` (input distribution)
+**Kernel** `6.1.115-vendor-rk35xx-fence`, board `.236`. *This entry replaces several written mid-investigation whose conclusions later measurement overturned; the corrections are kept as method record.*
 
-*This entry replaces six superseded ones written while the investigation was in progress; several of those
-stated conclusions that later measurement overturned. The corrections are kept below as method record,
-because each was caused by a specific, repeatable instrumentation mistake.*
+---
 
-## The result
+## 1. `WEIGHT_REUSE` (0x1040 bit 13) — SOLVED
 
 ```
 reuse correct  ⟺  K × segw  ≤  WEIGHT_BANK banks × 32 KB
 correct_fraction = min(1, capacity / (K × segw))
 ```
 
-Verified at three points on M=256 K=2048 (capacity 128 KB from `0x1040 = 0x48`, i.e. 4 banks × 32 KB):
+where `segw = N / nc` is the columns one CORE owns, and `capacity = WEIGHT_BANK × 32 KB = 128 KB`.
 
-| N | weight/core | ratio | predicted correct | measured wrong |
+| ratio | predicted correct | measured wrong |
+|---|---|---|
+| 1.0× (N=192) | 100% | **0.0%** |
+| 2× (N=384) | 50% | **49.8%** (reproduced twice) |
+| 10.9× (N=2048) | 9.1% | 89.3% → **10.7% correct** |
+
+**Confirmed on a lever that is not shape.** `segw = N/nc`, so forcing the core count (`ORK_WR_NC`) must move
+the corruption at a FIXED shape — and it does, to the same 128 KB constant. This matters because every
+shape-only correlation this investigation produced turned out to be worthless (see §2):
+
+| K=2048 N=384 | footprint | law predicts wrong | measured (2-bit rnd) | measured (full int8) |
 |---|---|---|---|---|
-| 192 | 128 KB | 1.0× | 100% | **0.0%** |
-| 384 | 256 KB | 2× | 50% | **49.8%** |
-| 2048 | 1.4 MB | 10.9× | 9.1% | 89.3% → **10.7% correct** |
+| `nc=3` (segw 128) | 256 KB | 49.8% | 49.8% | **50.0%** |
+| `nc=1` (segw 384) | 768 KB | 83.3% | 82.9% | **83.3%** |
 
-**This is the vendor's conv rule, and it transfers to matmul unchanged.** Rockchip's captured conv sets the
-bit because its ~36 KB filter fits the banks; our matmul weights are 10–250× too big per segment. #39's
-"reuse-tile output is wrong" was a correct observation of an out-of-envelope case, not a hardware limit.
+**And confirmed against the input distribution**, which is the check §2 shows is mandatory: widening the
+test data from `wr_diag`'s 2-bit PRNG to the full int8 range moved the numbers *toward* the law
+(82.9 → 83.3%, exact), i.e. the narrow distribution was mildly flattering via value collisions but the law
+is data-independent. `DATA_REUSE` was not so lucky.
 
-## Mechanism
+**Independently corroborated by the vendor-equivalent open stack.** Mesa's `rocket` driver
+(`src/gallium/drivers/rocket/rkt_task.c`) enables weight reuse on exactly this predicate:
+`if (weights_banks_required + 1 < CBUF_BANKS) operation->reuse_weights_cbuf = true;` — our capacity law,
+plus one spare bank, derived independently from the same silicon. Its `calc_weights_banks()` even carries
+`banks++; /* Why do we need an extra bank? The calc above might be wrong on this HW */`. It also documents
+a constraint we had not known: *"Submit all tasks to the same core, so weights can be reused"* — CBUF is
+per-core, which is precisely why `nc` belongs in the law.
 
-The loader tile streams the entire `K × segw` weight past the CBUF weight banks, which retain only the
-**last `capacity` bytes**. The reuse tile then reads the banks — correct for those columns, stale for the
-rest. Characterised on M=256 K=2048 N=2048:
+**Mechanism.** The loader tile streams the whole `K×segw` weight past the CBUF weight banks, which retain
+only the **last `capacity` bytes**; the reuse tile reads the banks — correct for those columns, stale beyond.
+Corruption is **deterministic** (0/524288 differ across runs), **confined to reuse tiles** (loader 0.0%
+wrong), uniform across core segments, values are plausible dot products (no zeros — it *is* a real dot
+product, against the wrong bytes), and the correct columns form a **contiguous run at the end** measuring
+exactly 2 × 32-col groups = 128 KB = `WEIGHT_BANK`. **Priming with a different matmul changes nothing.**
 
-| property | measurement |
-|---|---|
-| determinism | **0 / 524288** differ across two reuse runs |
-| row locality | loader tile **0.0%** wrong; reuse tile **89.3%** wrong |
-| column locality | uniform across all three core segments (44.6 / 44.7 / 44.6%) |
-| values | plausible dot products — **no zeros, no garbage** (it *is* a real dot product, against wrong bytes) |
-| column layout | `...................##` — correct columns are a **contiguous run at the end**, exactly 2 × 32-col groups = 64 cols × 2048 B = **128 KB = capacity** |
+**This is the vendor's conv rule and it transfers.** #39 observed a real out-of-envelope case, not a
+hardware limit.
 
 **Our pack layout is not at fault.** The correct region being contiguous shows the column-major 32-wide
 grouping (`woff = ((n/32)·KT + k/32)·1024 + …`) lands coherently in the banks. Layout only becomes
-observable at all when the bit is set — without it every M-tile re-streams from DRAM, so any
-self-consistent layout works, which is why `make test` passes.
+observable when the bit is set — without it every M-tile re-streams from DRAM, which is why `make test` passes.
 
-## The fix WORKS — and is worth ~4%
+**The fix works.** Widening `WEIGHT_BANK` 4 → 11 (`0x1040 → 0xb1`) turns a 49.8%-wrong shape into 0.0%.
+`0x1040` couples the split to the K-reduction schedule — `mc × K = DATA_BANK × 32 KB` — so DATA=1 forces
+`mcap` 128 → 16; both must move together or the activations overflow.
 
-Widening `WEIGHT_BANK` 4 → 11 via `0x1040` (`→ 0xb1`, DATA=1) turns a corrupt shape correct, verified
-directly. `0x1040` couples the bank split to the K-reduction schedule — `mc × K = DATA_BANK × 32 KB` — so
-DATA=1 forces `mcap` from 128 to **16** at K=2048; both must move together or the activations overflow.
+**But it is worth ~2–4%, under the noise floor.** M=144…256, 2 runs/cell: gains 3.4 / 2.5 / 5.1 / 2.2 / 2.0%
+against **6.7–7.0% within-config spread**. A single-run "5.0%" at M=256 was **2.0%** on repeat.
+Marginal cost of the extra programs is **~1.3 µs** (the per-task hardware floor — chaining already
+amortises the submit), not the ~10 µs assumed. The real cap: weight streaming is only **~8% of runtime**,
+and weight share falls as 1/M while tile count rises with M, so the lever and the regime never overlap.
+**M=1 decode is the worst case, not the best** — one M-tile, nothing to reuse.
 
-| bank split | capacity | weight/core (K=2048, N=384) | reuse tile wrong |
-|---|---|---|---|
-| 4 (default) | 128 KB | 256 KB | **49.8%** |
-| **11** | **352 KB** | 256 KB | **0.0%** |
+**Better design than the one tested** (for any future attempt): keep the default 4/8 split and N-tile to
+`segw ≤ capacity/K`; same weight saving, ~4 programs instead of 16, no `mcap` collapse. Blocked only by
+colsplit giving each core ONE segment (it subdivides only at N > NMAX).
 
-Same shape, same data, only the split changed. Loader tile clean in both, so `mcap=16` correctly matches
-the single data bank.
+---
 
-**But the payoff is small.** Default config (4 banks, mcap 128, no reuse) vs fixed (11 banks, mcap 16,
-reuse on), K=2048 N=384:
+## 2. `DATA_REUSE` (0x1040 bit 12) — the puzzle was an ARTIFACT OF THE TEST HARNESS
 
-| M | default M-tiles | default µs | fixed µs | gain |
+**It corrupts at every shape tested. There are no clean K.** The earlier table below — eight shapes split
+into `{2048, 2560, 4096}` clean and `{512, 1024, 1536, 3072, 3584}` corrupt — was produced by `wr_diag`,
+whose PRNG was
+
+```c
+static int rnd(void){ sd = sd*1103515245u + 12345u; return (int)((sd>>16)&3); }
+```
+
+Bit *k* of an LCG mod 2³² has period 2^(k+1), so **bits 16–17 repeat every 262144 values**. The activation
+bytes held by one M-tile is `mcap × K`:
+
+| K | mcap | `mcap × K` | vs period | recorded |
 |---|---|---|---|---|
-| 256 | 2 | 836.7 | 794.5 | 5.0% |
-| 512 | 4 | 1356.5 | 1305.6 | 3.8% |
-| 1024 | 8 | 2459.0 | 2366.4 | 3.8% |
+| **2048** | 128 | **262144** | exactly 1× | CLEAN |
+| **4096** | 64 | **262144** | exactly 1× | CLEAN |
+| 1536 | 192 | 294912 | not a multiple | corrupt |
+| 3072 | 64 | 196608 | not a multiple | corrupt |
+| 3584 | 64 | 229376 | not a multiple | corrupt |
+| 1024 | 320 | 327680 | not a multiple | corrupt |
+| 512 | 704 | 360448 | not a multiple | corrupt |
 
-The absolute saving grows (42 → 51 → 93 µs) but the **relative gain is flat at ~4%**, short of the ~7%
-predicted at M=1024 from weight traffic alone. My prior estimate that per-program cost would make this a
-*net loss* was also wrong — chaining already amortises the submit, so the extra programs cost **~1.3 µs
-each** (the measured per-task hardware floor), not ~10 µs.
+At exactly those K, **consecutive M-tiles held bit-identical activations**, so reusing the previous tile's
+data was correct BY COINCIDENCE — no fetch had been declined. Confirmed by intervention: change ONLY the
+input distribution (`ORK_WR_FULLRAND=1`), leaving every register identical, and
 
-**Repeated with 2 runs per cell, the effect does not clear the noise.** Sweeping M=144…256 (where the
-default is 2 M-tiles throughout, so the redundant load is a full weight for only M−128 rows):
+| K | 2-bit rnd | full int8 |
+|---|---|---|
+| 2048 | 0.0% wrong | **100.0%** |
+| 4096 | 0.0% wrong | **100.0%** |
+| 3072 | 98.6% wrong | 100.0% |
 
-| M | default µs (2 runs) | fixed µs (2 runs) | gain |
-|---|---|---|---|
-| 144 | 641.0 / 633.1 | 634.0 / 596.3 | +3.4% |
-| 160 | 670.1 / 674.7 | 650.1 / 661.6 | +2.5% |
-| 192 | 721.4 / 769.6 | 710.5 / 705.2 | +5.1% |
-| 224 | 762.3 / 815.4 | 778.3 / 764.9 | +2.2% |
-| 256 | 842.9 / 834.5 | 824.7 / 818.4 | +2.0% |
+(K=2560 is the one row the period account does not explain; it also submit-times-out under reuse,
+`errno=110`, and is excluded from timing.)
 
-**Within-config spread reaches 6.7–7.0%, larger than the 2–5% between-config difference.** The apparent
-peak at M=192 is a single high default reading. The predicted monotonic decline with M does not appear.
-Resolving a ~3% effect against ~7% spread needs on the order of 20+ trials per cell.
+**What this retires.** The eight hypotheses below were each correctly refuted — but they were competing to
+explain a pattern that does not exist in the hardware. That is why no register field could separate the two
+sets, and why the `WEIGHT_BANK` power-of-two correlation held 8/8 across shapes and died instantly under
+intervention. The recommendation this entry previously carried — capture a vendor conv with bit 12 set —
+would have explained nothing. **Retained as method record, not as open questions:**
 
-**This also corrects a number reported earlier in this entry**: the single-run 5.0% at M=256 is **2.0%**
-with two runs — a noise excursion passed on without repeats, the same failure mode as the two SRAM
-false-positives recorded elsewhere in this log.
+| # | hypothesis | killed by |
+|---|---|---|
+| 1 | capacity / residency | *(reinstated — see below; the original refutation measured the wrong quantity)* |
+| 2 | row locality | zero rows clean; correct elements were scattered value collisions |
+| 3 | K power-of-two | K=2560 clean (not p2); K=512/1024 corrupt (p2) |
+| 4 | `mcap == 128` | K=4096 clean at mcap 64 |
+| 5 | tile bytes | 320 KB clean at K=2560, corrupt at K=1024 |
+| 6 | `DATA_BANK` power-of-two | D=1,2 are p2 and corrupt; D=10 is not and is clean |
+| 7 | `WEIGHT_BANK` power-of-two (8/8!) | **intervention**: forcing W=4 at K=3072 left it 98.6% wrong |
+| 8 | `FEATURE_GRAINS` (0x1010) | GRAINS=32 clean at K=2048/2560 **and** corrupt at K=3072/3584 |
 
-**Recommendation: do not ship this yet.** ~4% on one matmul path costs an N-tiling scheme, a bank-split
-change that collapses `mcap` 8× (with unaudited consequences for every other shape), and full `make test` +
-`ork_ppl` revalidation. End-to-end value today is **zero** — no local model produces a shape inside the
-gate. Revisit if per-program cost drops (`ork_pc_*` cuts host cost 8.5 → 0.8 µs) or if a model appears whose
-shapes sit in the envelope.
+### Why the "binary, therefore not residency" refutation was itself wrong
 
-## The two levers, for the record
+Hypothesis 1 was dismissed because failure looked binary (0% or ~99%, never partial). That inference does
+not hold, because the two operands corrupt **asymmetrically** through `C[m,n] = Σ_k A[m,k]·B[k,n]`:
 
-1. **N-tile so each tile's weight fits the banks** (64 columns at K=2048, 4 banks).
-2. **Widen `WEIGHT_BANK` via `0x1040`** — with reuse the data banks need not be large; 4 → 11 banks gives
-   352 KB ⇒ 176 columns per tile.
+- a stale **weight** column ruins only that column — columns are independent, so damage is *proportional*;
+- a stale **activation** at any single `k` ruins the **whole row** for every `n`, because every output in
+  the row sums over all `k`.
 
-**The bank widening is what makes it viable.** At K=2048 / M=256 / segw=682: 4 banks needs ~11 N-tiles per
-core, adding ~20 programs × ~10 µs ≈ **200 µs** against ~**133 µs** of weight traffic saved — a net loss.
-11 banks needs ~4 N-tiles, ~6 programs ≈ **60 µs** — a net win. Untested; this is the next step, along with
-whether the reduced DATA_BANK hurts `mcap` enough to matter.
+So partial data staleness CASCADES to ~100% of outputs and the error **count saturates** — it cannot
+distinguish "one bank stale" from "everything stale". The **magnitude** can, and measured
+`mean |diff|/|ref| = 0.134` at K=3072: outputs ~13% off, not unrelated — i.e. a *small fraction* of the
+k-terms were stale. Residency was never refuted; the wrong statistic was being read.
 
-## Status
+### The mechanism, which needed no new register at all
 
-- `ORK_MTILE_WR` is **off by default**. Its in-source gate is still the placeholder `K==4096 && Sn==1`,
-  which is **not** the real predicate — it fails closed and keeps `make test` green, nothing more. Replacing
-  it with the capacity rule is the first implementation task.
-- End-to-end value today is **zero**: no local model produces a shape inside the current gate
-  (`n_embd` ∈ {1024,1536,2048}, `n_ff` ∈ {512,3072,3584,6144,8960} — never 4096), confirmed by an
-  `ork_bench` prefill applying the bit 0 times.
+`ORK_WR_GEOM` shows that within a core, `wbase` is **constant across all four M-tiles** while `m0` varies.
+Consecutive tasks **share the weight and differ in the activation**. Our loop order (segment-outer,
+M-tile-inner) is therefore weight-reuse-correct and **data-reuse-invalid by construction**: setting bit 12
+asks the hardware to compute tile N with tile N−1's rows. It is always wrong, and it only ever *looked*
+right when the two tiles happened to contain identical bytes.
 
-## Method record — five errors, each with a repeatable cause
+The speedup is real and is real *because the fetch is genuinely skipped* — `tools/dr_time.c`, cold
+checksum, 4 warm iterations, self-voiding positive control:
 
-1. **An unvalidated detector.** `wreuse_probe` reported bit-exact for shapes that were corrupt, because its
-   timing loop re-ran the identical submit 20× and the checked output came from a warm iteration with the
-   weight already resident. `test_matmul` runs each shape once. Four rounds of findings — a "narrow
-   envelope", a K-sweep, an N-scaling curve, a vendor-capacity test — rested on it and were void.
-   **A probe never shown to detect a known failure carries no information when it reports success.**
-2. **Stale binaries, three times.** ccache not rebuilding after the knob moved; three source files never
-   synced to the board; `make wreuse_probe` rebuilding only the probe while `test_matmul` kept old objects.
-   Each produced a confident "no effect". **Verify the change is live — count applications — before reading
-   any null.**
-3. **Closing on a black box.** "It corrupts" was recorded as final. Asking four questions — deterministic?
-   which rows? which columns? what do the values look like? — turned it into an exact law in one run.
-4. **A shell bug inverting an A/B.** `env VAR= …` sets an empty string, which `getenv` reports as set, so a
-   labelled "base first" run was actually reuse-first.
-5. **Reading correlation as causation.** A CI failure was attributed to this work and "fixed" with a commit
-   message claiming so; it had been red for a day beforehand from an unrelated commit.
+| K | speedup | correctness |
+|---|---|---|
+| 1536 | 1.05× | corrupt |
+| 2048 | 1.12× | corrupt |
+| 3072 | 1.10× | corrupt |
+| 3584 | 1.11× | corrupt |
+| 4096 | 1.12× | corrupt |
 
+**`DATA_REUSE` is usable only under the transposed loop** — M-tile-outer / segment-inner, so consecutive
+tasks share the activation and differ in weights. That is the decode-shaped schedule (one token's
+activation against many weight tiles), and it is the open follow-up.
+
+### External documentation found for both bits
+
+- **`drivers/accel/rocket/rocket_registers.h`** (mainline) confirms our bit map exactly: `WEIGHT_REUSE` 13,
+  `DATA_REUSE` 12, `FC_DATA_BANK` [10:8], `WEIGHT_BANK` [7:4], `DATA_BANK` [3:0]. `CBUF_CON1` is
+  `DATA_ENTRIES[13:0]`; `FC_CON1`/`FC_CON2` are `DATA_OFFSET`/`WEIGHT_OFFSET` [16:0]; `FC_CON0` is
+  `FC_SKIP_DATA[31:16]` + `FC_SKIP_EN[0]`.
+- **NVDLA programming guide** documents the semantics: *"`WEIGHT/DATA_REUSE`: re-use the weight/data from
+  previous hardware-layer. If this flag is set, CDMA fetch will be fully(partially) skipped"*, gated on
+  `CDMA_HEIGHT_N <= (CSC_HEIGHT − D_RELEASE)_{N−1}`, with a companion `WEIGHT/DATA_SKIP_RELEASE` that keeps
+  the producing layer's slices from being released. **We never program the release side.**
+- **NVDLA CBUF is a circular buffer**: *"Each buffer acts as circular buffers… if the address reaches the
+  max, it wraps to zero"* — capacity and wrap phase both matter, which is the shape of the weight-side law.
+
+## 3. Method record — how this investigation went wrong, repeatedly
+
+Ten wrong conclusions were reported during this work. Every one came from the same shape: **a favourable
+result on one configuration, explained by a plausible mechanism, stated before a validated detector could
+disagree.**
+
+1. **An unvalidated detector.** `wreuse_probe` reported bit-exact for shapes that were corrupt — its timing
+   loop re-ran the identical submit 20× so the checked output came from a warm iteration with the weight
+   still resident; `test_matmul` runs each shape once. **Four rounds of findings rested on it and are void**
+   (a "narrow envelope K=4096", a K-sweep, an N-scaling curve, a vendor-capacity test).
+   → *A probe never shown to detect a known failure carries no information when it reports success.*
+   `wr_sweep` therefore embeds its own positive control.
+2. **Stale binaries, four times.** ccache not rebuilding after a knob moved; three source files never synced
+   to the board; `make wreuse_probe` rebuilding only the probe while `test_matmul` kept old objects;
+   `wr_sweep` unrebuilt so a "DATA_REUSE sweep" actually measured `WEIGHT_REUSE`.
+   → *Rebuild the specific binary and prove the knob fired (count applications, read the register back).*
+3. **Lost source state.** `colsplit.c` silently reverted mid-session to a pre-commit version; the
+   `ORK_WR_BANKS` knob vanished, and a "refutation" was published from runs where the knob did not exist.
+   → *Check `git status` against HEAD before trusting a knobbed result.*
+4. **Closing on a black box.** "It corrupts" was recorded as final. Four questions — deterministic? which
+   rows? which columns? what do the values look like? — turned it into an exact law in one run.
+5. **A shell bug inverting an A/B.** `env VAR= …` sets an empty string, which `getenv` reports as set, so a
+   run labelled "base first" was actually reuse-first.
+6. **Correlation read as causation.** A CI failure was attributed to this work and "fixed" with a commit
+   message saying so; it had been red for a day from an unrelated commit (`393f28b`, two `if(a) x; if(b) y;`
+   lines in `prof.c`).
+7. **A noise excursion reported as a result.** 5.0% at M=256 became 2.0% on repeat.
+8. **Instrumentation placed where it could not observe.** The regcmd dump ran *before* the reuse bit was
+   applied, so a raw word diff showed zero differences between the two bits.
+9. **The gate mistaken for the feature.** `dr_time` was first run with `ORK_MTILE_WR_ALL=1` alone — which
+   only lifts the SHAPE gate; the feature is `ORK_MTILE_WR`. So `wrm=0`, both arms emitted the identical
+   baseline program, and it printed six CLEAN rows and a 1.03× "speedup" that was warm-up drift between
+   arm 1 and arm 2. Caught only because three of those rows are known-corrupt shapes and *cannot* be clean.
+   → *This is why the probe now carries its control INSIDE it and returns `VOID` instead of a table.*
+10. **The test data itself was the variable** — the largest error here, and the one no amount of register
+   discipline would have caught. Eight shapes were classified clean/corrupt, eight hypotheses were raised
+   and refuted against that classification, and a wiki entry recommended a vendor capture to explain it.
+   The classification was an artifact of a 2-bit LCG whose period (262144) exactly matched `mcap × K` at
+   the two "clean" K. Every register was correct; the *inputs* were degenerate.
+   → *When a pattern resists every explanation, suspect the harness before the silicon. Vary the one thing
+   a hardware account says must be irrelevant — here, the input distribution — and see if it moves.*
 
 ### 2026-09-05 — 🧱 Heterogeneous dispatch: the bus ceiling is ~30 GB/s and TWO engines already reach it
 **Full page:** [[Exp-2026-09-05 Heterogeneous Dispatch Ceiling|Exp-2026-09-05-Heterogeneous-Dispatch-Ceiling]]
