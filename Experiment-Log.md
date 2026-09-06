@@ -66,6 +66,49 @@ N=8192 the skipped weight is 4096×2731×3 tiles ≈ **33.5 MB per core**, savin
 exactly the known single-core weight-stream rate. It asymptotes toward the 4× weight-traffic reduction that
 4 M-tiles allow, bounded by the non-weight part of the op.
 
+## 🔬 ENVELOPE HUNT: the discriminator is NOT any parameter — corrected findings
+
+The "narrow envelope (K=4096, Sn=1)" framing above is **wrong** and is retracted. Extended investigation:
+
+**The speedup is REAL and order-independent** — the one thing that survived every check:
+
+| ordering | base µs | reuse µs | gain |
+|---|---|---|---|
+| base first | 9581.2 | 6352.3 | 33.7% |
+| reuse first | 9496.2 | 6369.3 | 32.9% |
+
+Reuse fires verifiably (`0x1040 0x48 -> 0x2048`, counted), and the gain scales with skipped weight bytes at
+~10.5 GB/s. It is **not** an A/B ordering artifact — that was tested explicitly because the probe ran
+base-then-reuse throughout, which would charge first-call warm-up to the base arm.
+
+**But correctness has NO parameter-level predicate.** The same shape (`M=256 K=2048 N=2048`) is bit-exact in
+`wreuse_probe` and produces 1830 wrong outputs in `test_matmul`, with the bit firing in both. Everything
+below was tested and **eliminated** as the discriminator:
+
+| hypothesis | test | result |
+|---|---|---|
+| K / N / M shape | K-sweep 512..4096 | K=1024 wrong between two correct neighbours; same shape flips between harnesses |
+| program geometry | `ORK_WR_GEOM` dump both paths | **byte-identical** — same mcap, nc, segments, `0x1040`, constant `wbase` |
+| entry point | `run_chain` vs `ork_i8_mm_run` | both bit-exact in the probe |
+| core count | `ORK_CHAIN_NC=1` vs 3 | 3 mismatches either way |
+| context priming | run another matmul first | correctness held; only the *gain* changed |
+| weight vs WEIGHT_BANK capacity (the vendor's conv rule) | N=96 (fits) / 192 / 768 (8× over), primed | **inverted** — the fitting case gained nothing, the overflowing ones gained and stayed correct |
+| bit not firing | application counter | fires in both: 63 in the probe, 4-10 per failing shape in `test_matmul` |
+| warm-loop masking | `ORK_WR_ITERS=0`, single cold submit | still bit-exact |
+
+**Pattern that does hold in `test_matmul`:** every shape with >1 M-tile fails, every 1-M-tile shape passes —
+i.e. it corrupts whenever reuse actually fires. In `wreuse_probe` the same is not true.
+
+**Next move: diff the actual regcmd words** for one program at the same shape from both harnesses. Every
+observable parameter is identical, so the difference is in bytes not currently printed. Guessing further is
+lower value than reading the program the hardware receives.
+
+**Method note:** the gate committed in-source (`K==4096 && Sn==1`) is a **superstition that happens to pass
+`make test` by excluding almost everything** — not a derived predicate. It is safe (fails closed) but must
+not be read as characterising anything.
+
+---
+
 ## ⛔ END-TO-END ON A REAL PREFILL: the gain is **ZERO** — the envelope matches no local model
 
 `ork_bench` on qwen3.5-0.8b, 512-token prefill, `ORK_MTILE_WR=1` with the application counter on:
