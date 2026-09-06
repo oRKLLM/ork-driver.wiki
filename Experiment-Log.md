@@ -273,7 +273,12 @@ at M=256, K=2048).
 
 1. **Decode — the whole premise — gains exactly nothing.** M=1: 608 µs with the bit, 608 without. The
    activation is K bytes (2 KB at K=2048); skipping its re-fetch is invisible against a K×N weight stream.
-   Decode is weight-bound, not activation-bound.
+   Decode is weight-bound, not activation-bound. **Verified that reuse actually FIRED there** rather than
+   inferring it: `ORK_WR_SEGW=64` at M=1 emits 99 programs against 9 unforced (3 runs × 3 cores × 11
+   segments, `segw=64`), so there were 10 reuse opportunities per core and they bought nothing. The first
+   attempt at this check read 9 both ways and looked like the knob was dead — that was a STALE `wr_diag`
+   (`make wr_diag` relinked nothing; `strings` showed zero occurrences of the knob while `mouter_bench`,
+   built the same minute, had it).
 2. **Creating segments to reuse across costs more than the reuse recovers** — 0.80–0.85× of base, the same
    narrow-segment penalty that killed the N-tiling above.
 3. **Natural segmentation is far too coarse to help.** `nmax = 8192`, so on the widest real projection
@@ -281,6 +286,26 @@ at M=256, K=2048).
    two of three cores. Measured 1.01–1.035× on those shapes, **but the control shows the same 1.028% while
    holding a single segment per core**, where reuse cannot fire at all. That band is arm-ordering drift, not
    the bit. (Segment counts read off `ORK_WR_GEOM`, not inferred.)
+
+### The A/A control: arm position is worth up to 1.126×, which is more than anything measured here
+
+Any arm-ordered A/B inherits a position bias, and it needed sizing rather than assuming.
+`tools/aa_probe.c` runs the **identical** configuration in all three arms — no knob is ever set:
+
+| K | N | M | arm0 µs | arm1 µs | arm2 µs | arm0/arm1 | arm0/arm2 |
+|---|---|---|---|---|---|---|---|
+| 3584 | 18944 | 64 | 4443 | 4385 | 4388 | 1.013× | 1.013× |
+| 3584 | 4608 | 64 | 1531 | 1476 | 1474 | 1.037× | 1.039× |
+| 2048 | 8192 | 64 | 1542 | 1501 | 1497 | 1.027× | 1.030× |
+| 2048 | 2048 | 64 | 762 | 698 | 677 | 1.093× | **1.126×** |
+| 2048 | 2048 | 256 | 1546 | 1489 | 1455 | 1.038× | 1.062× |
+
+Later arms run 1.01–1.126× "faster" doing identical work: the first arm absorbs mode entry, the first
+weight DMA and page/cache warm, and the rest inherit it. **This is not a lever** — production has no first
+arm, so it is already on the warm side after the first call; there is nothing to implement. What it does
+buy is a scale for reading everything else: the 1.01–1.035× on wide-N is INSIDE the bias band and is
+therefore null (confirmed by control, not by arithmetic), while the 2.00× reuse-vs-reorder is arm1-vs-arm2
+where the bias is ~1.013×, and the 0.80–0.85× penalty is one the bias can only understate.
 
 **Verdict: the mechanism is now fully explained and provably correct, and no shape in this workload earns
 its cost.** Both reuse bits end in the same place for the same underlying reason — CBUF is ~384 KB and our
