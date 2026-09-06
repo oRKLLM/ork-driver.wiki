@@ -1591,3 +1591,20 @@ means re-packing an orkpack-resident weight. `[q,k,v]` gives S=3 and `[gate,up]`
 > (5.12–5.58 observed for the same config), so per-change deltas under ~10% are NOT signal. Use the
 > per-hop GB/s from `ORK_FFN_PROF` and `decode_bw_probe`, which are stable, rather than end-to-end tok/s.
 > PPL, by contrast, is bit-deterministic here and safe for quality deltas.
+
+---
+
+## Forward-looking: Edge-Asymmetric SLM (DRAFT, not started)
+
+A custom ~2.1 B GDN+MoE model whose prefill and decode run on *different silicon* — W8A8 on the RKNPU2
+inside the 32-bit IOVA window, INT4 on the A76 cores in 64-bit host memory. It generalises the MoE profile
+we already measured as optimal (experts on CPU, attention/dense on NPU) into the model architecture itself,
+and is sized so active-params × 0.5 B ≈ 300 MB/token.
+
+Full specification, with every figure tagged measured / derived / proposed / unverified:
+**[[Roadmap — Edge-Asymmetric SLM|Roadmap-Edge-Asymmetric-SLM]]**
+
+Two findings there correct the incoming brief and are worth reading even if the project never starts:
+M=1 decode is **latency**-bound before it is bandwidth-bound (~8 GB/s of 21.9 on one A76), and Phase 3
+should target **ork-driver rather than `librknnrt`** — the closed API cannot reach the precompiled regcmd
+cache, the NONBLOCK doorbell, or hardware task chaining.

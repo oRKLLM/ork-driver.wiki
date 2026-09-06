@@ -65,3 +65,5 @@ ork-driver spun out of [oRKLLM](https://github.com/oRKLLM/oRKLLM) (the LLM serve
 ships on Rockchip's closed `librkllmrt`). The oRKLLM wiki keeps the `librkllmrt`/Eagle-3
 investigations; the open-driver RE moved here.
 - [Precision Capability Matrix](Precision-Capability-Matrix) — what each dtype datapath implements, and which blanks are hardware limits vs genuinely open work
+
+- [[Roadmap — Edge-Asymmetric SLM|Roadmap-Edge-Asymmetric-SLM]] — DRAFT: heterogeneous NPU-prefill / CPU-decode SLM; custom ~2.1B GDN+MoE, trained on Apple Silicon
