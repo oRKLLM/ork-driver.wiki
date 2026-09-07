@@ -49,7 +49,18 @@ generalises it rather than inventing it:
 - decode (M=1): **all-CPU** fused gemv **[M]**
 
 Reference point on qwen3.6-35B-A3B: prefill 36.9 t/s (1.59× native) but decode 6.3–6.6 (0.85×), PPL +5.5%
-**[M]**. The prefill win is real; the decode regression is what this architecture is designed to remove.
+**[M]**.
+
+**Read that decode figure correctly — it is easy to misuse.** Both rows are the *same routed-MoE model*:
+it compares **our runtime against ggml's**, both sparse, both on CPU. It is **not** evidence about sparse
+vs dense. Two known contributors: NF4 re-quantization instead of Q4_K (which also produces the +5.5% PPL),
+and it is an accepted trade for the 1.59× prefill — `ORK_MOE_AUTO=0` exists to decline it. Treat it as a
+**~15% implementation gap in our expert path**, not as a verdict on the architecture.
+
+**The sparse premise itself is arithmetic, not conjecture:** decode reads *active* parameters while dense
+reads all of them, so at equal decode bandwidth sparsity buys total capacity — precisely the currency a
+bandwidth-bound device lacks. This blueprint's 2.1 B / 636 M active costs the same per token as a dense
+636 M model while carrying 3.3× the parameters.
 
 ### 1.3 How the split solves both walls
 
@@ -81,6 +92,30 @@ DRAM ceiling is **~30 GB/s** at DMC 2112 MHz, not the 20–25 GB/s in the brief 
 Consequence: **sequential** prefill→decode is safe. **Pipelined** prefill(chunk N+1) ‖ decode(chunk N) puts
 two memory-bound engines on one bus and will be zero-sum. If pipelining is wanted later it must be measured,
 not assumed, and `/sys/class/devfreq/dmc/load` is the ground truth.
+
+#### The one measurement that directly supports sparse decode on A76
+
+`test_nf4_decode` was built for this question: 64 distinct expert weights (32 MB ≫ 3 MB L3) walked once, so
+every K-step is a **cold DRAM read like real MoE decode**. It measured the M=1 loop **latency-bound** — one
+A76 reaching ~8 GB/s of the ~21.9 it can stream — with a one-cache-line `PRFM` worth **9–11%** **[M]**.
+That is a tuning surface with headroom, not a wall, and it is the best evidence we hold that sparse decode
+on these cores is viable. Use this probe (not `test_i4_gemm`, whose single 0.5 MB weight stays L3-resident)
+for any expert-path work.
+
+#### Thermal envelope: actively cooled
+
+The target board is **actively cooled**, which has two consequences worth stating because they are usually
+assumed away on SBCs:
+
+- Every figure in this document is a **sustained-clock** measurement, not a burst one — the ~30 GB/s bus
+  ceiling, the 21.8 GB/s achieved decode, and the three-engine additivity results all hold under continuous
+  load **[M]**.
+- Sustained multi-engine operation is a supported design point, which is what makes the Phase 4 Vulkan path
+  (fully additive for compute-bound, memory-light kernels **[M]**) worth evaluating at all.
+
+It does **not** unlock a persistent GPU spin-wait: Vulkan gives no forward-progress guarantee between
+workgroups, and the KMD watchdog kills long-running jobs. Those are correctness and driver constraints,
+not thermal ones. A *bounded* polling kernel behind timeline semaphores is the version worth measuring.
 
 ### 1.5 What the board actually delivers — projections grounded in measured rates
 
@@ -501,6 +536,7 @@ adding a domain.**
 | 1.2 | Optimizer spike | Muon (preferred) or GaLore step implemented + numerically checked vs AdamW on a small dense model |
 | 1.3 | GDN/attention interleave ablation | 75/25 vs 50/50 at ~300M scale; pick on quality-per-active-param |
 | 1.4 | MoE granularity ablation | 16×768 top-2 vs 32×384 top-4; **must also report expert-gather locality on A76**, not just quality |
+| 1.4b | **Dense control at equal active params** | a dense ~636 M model vs the sparse 2.1 B/636 M, decode t/s **and** quality. The sparse bandwidth argument is arithmetic, but the *gather overhead* is not — this control prices it directly and fails the premise cheaply if it dominates |
 | 1.5 | Full pre-training run | ~2.1 B, target loss; checkpoint in a format both exporters read |
 
 **Decision deferred to 1.4, deliberately:** whether routed experts belong in the NPU prefill slice at all.
@@ -588,7 +624,8 @@ op or SoC, which is a development-time need, not a runtime one.
 | 9 | **NPU is single-stream** | concurrent submits wedge the IOMMU → power cycle **[M]** | one submit owner from the first integration commit, not retrofitted |
 | 10 | **Class portability is unvalidated below RK3588** | RK3576 shares the code path with **inherited, untested** caps **[M]**; `mcap`/`nmax`/core count all move | consume SoC caps as parameters, never constants; validate one non-RK3588 member before claiming "class" support |
 | 11 | **8 GB class members** | 3.15 GB of weights **[D]** plus KV/state/activations is tight | make the host-side W8A8 expert copy optional (NF4 prefill fallback), quantified in 1.4 |
-| 12 | **Vulkan is not a third GEMM engine** | Mali measured ~32× behind the NPU on int8 GEMM, and a memory-bound Mali kernel *cut* CPU+NPU aggregate 29.3 → 16.9 GB/s **[M]** | keep it out of the critical path; Phase 4 only, gated on a DMC-load check |
+| 12 | **Expert-gather DRAM efficiency at M=1** | non-contiguous per-token expert reads waste DRAM page/bank locality, and NF4 codebook dequant costs more per byte than Q4_K — the ~15% gap behind ggml on 35B-A3B **[M]** is this, not the MoE premise | measure with `test_nf4_decode` at the blueprint's expert dims; address via expert-major layout, sorting tokens by expert, prefetch distance |
+| 13 | **Vulkan is not a third GEMM engine** | Mali measured ~32× behind the NPU on int8 GEMM, and a memory-bound Mali kernel *cut* CPU+NPU aggregate 29.3 → 16.9 GB/s **[M]** | keep it out of the critical path; Phase 4 only, gated on a DMC-load check |
 
 ---
 
