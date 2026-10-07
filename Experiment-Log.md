@@ -8,6 +8,41 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-10-07 — The GGUF 4-bit target line, measured at last: int8 **beats** it, W4A4 is 3.7× off — and GPTQ does not engage on a GDN model
+**Page:** [Exp-2026-10-07 — W4A4 vs GGUF 4-bit](Exp-2026-10-07-W4A4-vs-GGUF-4bit-Baseline)
+**Harness:** `ork_ppl` · wikitext-2 test (first 128 KiB) · 256-token windows, `ubatch=256`, KV cleared
+**Knobs:** `ORK_QUANT=4` · `ORK_GPTQ=1` · `ORK_OFF=1` (CPU baseline) · `ORK_OP_STATS=1` (claim + handler tallies)
+**Kernel** `6.1.115-vendor-rk35xx-fence`, board `.236`, ork-driver 1.0.154, governors verified.
+
+The 4-bit goal is **parity with GGUF 4-bit**, reached by *stacking* techniques — but that target had never
+been measured on the same harness as the W4A4 numbers, so "how far from parity" was not a quantity. It is
+now. All arms share corpus, window count, ubatch and binary (2 × 256-tok windows):
+
+| arm | PPL | bits |
+|---|---|---|
+| int8 W8A8 (NPU) | **22.92** | 8 |
+| **Q4_K_M (CPU) — the target** | **24.66** | 5.50 bpw |
+| W4A4 default (NPU, rotation + clipping) | **83.96** | ~4 |
+
+int8 already beats the GGUF 4-bit target. W4A4 sits at 3.7× it, and the W4A4/int8 ratio here (3.66×) is
+**2.6× worse than [Exp-2026-08-23](Exp-2026-08-23-W4A4-PPL-Journey) recorded** (1.40×).
+
+**GPTQ could not be measured: it registers ZERO weights on this model.** Phase 1 hooks only *native-W4A4*
+weights; `ggml_backend_ork_gptq_max_k()` returns 0 after the discovery decode, so `ork_bench` reports
+`window 0 registered no weights — skipping` and silently produces a plain RTN int4 pack. **A GPTQ run on
+this model is therefore indistinguishable from a non-GPTQ run** — worth knowing before anyone attributes a
+PPL to it. The model is a **Gated DeltaNet** (`GATED_DELTA_NET` ×108, `SSM_CONV` ×342; fingerprint reports
+`n_ff=0`), on which none of the W4A4 quality work was developed, and that is the leading suspect for both
+this and the ratio anomaly.
+
+**Two instrument errors are recorded on the page**, both of which looked exactly like results: the rknpu
+`counters` are **gated and default OFF after a reboot** (zeros mean nothing until you write `on`), and a
+grep matching the `ROUTE-STATS` header but not its rows produced a phantom "claimed but never executed"
+routing bug. Also: build the pack as its own step — coupling build and measurement under one `timeout`
+yielded no number at all in 45 minutes.
+
+---
+
 ### 2026-09-06 — HW reuse bits on int8 matmul: `WEIGHT_REUSE` SOLVED; `DATA_REUSE`'s puzzle was a TEST-HARNESS ARTIFACT
 **Probes:** `tools/wr_diag.c` (mechanism) · `tools/wr_sweep.c` (validated sweep) · `tools/dr_time.c` (correctness‖speed, self-voiding) · `tools/wreuse_probe.c` (timing — see the caveat)
 **Knobs:** `ORK_MTILE_WR` (bit 13) · `ORK_MTILE_DR` (bit 12) · `ORK_WR_WBANK` · `ORK_WR_GRAINS` · `ORK_WR_GEOM` / `ORK_WR_DUMP` · `ORK_WR_NC` (core count) · `ORK_WR_FULLRAND` (input distribution)
