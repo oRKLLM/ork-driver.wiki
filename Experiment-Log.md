@@ -29,11 +29,15 @@ int8 already beats the GGUF 4-bit target. W4A4 sits at 3.7× it, and the W4A4/in
 
 **GPTQ could not be measured: it registers ZERO weights on this model.** Phase 1 hooks only *native-W4A4*
 weights; `ggml_backend_ork_gptq_max_k()` returns 0 after the discovery decode, so `ork_bench` reports
-`window 0 registered no weights — skipping` and silently produces a plain RTN int4 pack. **A GPTQ run on
-this model is therefore indistinguishable from a non-GPTQ run** — worth knowing before anyone attributes a
-PPL to it. The model is a **Gated DeltaNet** (`GATED_DELTA_NET` ×108, `SSM_CONV` ×342; fingerprint reports
-`n_ff=0`), on which none of the W4A4 quality work was developed, and that is the leading suspect for both
-this and the ratio anomaly.
+`window 0 registered no weights — skipping` and silently produces a plain RTN int4 pack. **A GPTQ run is
+therefore indistinguishable from a non-GPTQ run** — worth knowing before anyone attributes a PPL to it.
+
+**It is not model-specific.** The obvious suspect was the model family (Gated DeltaNet, `n_ff=0`), and it
+was tested and refuted: `qwen3-0.6b-f16`, a plain dense transformer, registers zero weights too and also
+reports `n_ff=0`. Packing itself works and takes the int4 tier, so weights pack through a path that is
+**not** the native-W4A4 branch holding the phase-1 hook — likely the i4a8 tier rather than `DT_I4`.
+**Moving the ladder to a plain transformer does not route around this**; the non-GPTQ rungs are
+unaffected. The GDN model remains the leading suspect for the *ratio* anomaly only.
 
 **Two instrument errors are recorded on the page**, both of which looked exactly like results: the rknpu
 `counters` are **gated and default OFF after a reboot** (zeros mean nothing until you write `on`), and a

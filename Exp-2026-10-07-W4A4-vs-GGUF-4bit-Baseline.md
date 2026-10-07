@@ -134,14 +134,36 @@ quantise, and the run completes having written a **plain RTN int4 pack**.
 byte-indistinguishable from a non-GPTQ run, so any PPL attributed to "GPTQ" here would actually be RTN.
 The only signal is that one skipped line in the log.
 
-Leading suspect is the model family: this is a **Gated DeltaNet**, its fingerprint reports `n_ff=0`
-(`[ORK RECIPE] no recipe for this model on rk3588 (n_layer=24 n_embd=1024 n_ff=0 attn_kv=0)`), and its
-graph carries `GATED_DELTA_NET` and `SSM_CONV` rather than a conventional FFN. Whether the dense weights
-simply never take the native-W4A4 tier on this graph, or registration is gated elsewhere, is unresolved.
+### It is NOT model-specific — tested, and the first hypothesis was wrong
 
-**Consequence for the stacking plan:** the GPTQ rung cannot be measured on this model until registration
-is understood. Either fix registration here, or move the whole ladder to a plain transformer of similar
-size where the earlier W4A4 work was developed.
+The obvious suspect was the model family (Gated DeltaNet, fingerprint `n_ff=0`, `GATED_DELTA_NET` and
+`SSM_CONV` in the graph instead of a conventional FFN). **That was tested and refuted.** The same probe on
+`qwen3-0.6b-f16`, a plain dense Qwen3 transformer:
+
+```
+[ork_bench] ORK_GPTQ: largest K=0 -> 0.00 GiB/layer of Hessian; 12 GiB budget -> window = 28 layer(s)
+[ork_bench] ORK_GPTQ: window 0 registered no weights — skipping
+[ORK RECIPE] model fingerprint: n_layer=28 n_embd=1024 n_ff=0 attn_kv=1024 soc=rk3588
+```
+
+Identical: zero weights registered, and `n_ff=0` reported for a model that certainly has an FFN. So
+**GPTQ registration is broken generally in this build**, not on one architecture.
+
+Nor is it that packing fails — packing works and takes the int4 tier:
+
+```
+[ORK PERSIST] SUCCESS: orkpack written (102 weights, 1027.4 MiB)
+[ORK PERSIST] ... is an int4 pack — selecting the int4 tier (no ORK_QUANT needed)
+```
+
+So weights pack as int4 through a path that is **not** the native-W4A4 branch carrying the phase-1
+registration hook (the branch that calls `ork_i4_mm_pack` / `ork_i4_mm_pack_grouped` and defers
+persistence to `gptq_finalize`). The likely split is the **i4a8 tier** — int4 storage inflated to int8 —
+versus **native W4A4** (`DT_I4`), with only the latter hooked. Unconfirmed.
+
+**Consequence for the stacking plan:** the GPTQ rung is blocked on *every* model until registration is
+understood; moving to a plain transformer does not route around it. The non-GPTQ rungs (rotation,
+activation clipping, grouping, mixed-precision promotion) are unaffected and can be laddered now.
 
 ---
 
