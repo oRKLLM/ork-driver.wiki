@@ -104,7 +104,31 @@ run writes a plain RTN pack while exiting 0. That flag explains every anomaly in
 | + promotion (hybrid prior) / RHT+GPTQ+promo | **48.81 / 48.78** | best |
 | **Q4_K_M target** | **37.12** | gap **1.31×** |
 
-**2026-10-08, SIX MORE ARMS — the ladder has PLATEAUED at R=52.65 (4.0 bpw) / T=47.82 (4.89 bpw).**
+**★ 2026-10-08, THE PLATEAU BROKE: the GPTQ clip grid was stopping above its optimum. R 52.65 → 50.42.**
+The MSE clip search tried 8 fractions, 1.000 down to 0.781. That floor sits ABOVE the optimum at
+per-row granularity — `ng==1` is every production shape here, one scale spanning all K, pinned by the
+single largest weight in thousands. Widening to 16 points (floor 0.531):
+
+| grid floor | PPL |
+|---|---|
+| 0.781 — old default | 52.65 |
+| **0.531 — new default** | **50.42 (÷1.044)** |
+| 0.406 | 50.81 |
+
+An **interior optimum**, so a located peak rather than drift, and 4.4% is outside the ~2% screen.
+Free: no extra bits, no runtime cost, pack-time only. Shipped as the default in ork-driver 1.0.159.
+
+**Invisible at the granularity we test.** `test_gptq` runs `group=32`, where the optimum is already
+inside the old grid and widening is byte-for-byte identical. The defect bound exactly where we ship
+and nowhere we test — worth remembering when a knob "has a test".
+
+**And it reproduces the day's other lesson in miniature.** The layer-local H-weighted error keeps
+FALLING past floor 0.406 while PPL turns over at 0.531, so the local objective would have picked the
+wrong point even here. Found via desk research into K-grouping, which flagged that a free
+per-channel clip search beats group-128 outright and that our grid stopped above the per-channel
+optimum — see *K-Grouping-Cost-On-RK3588*.
+
+**2026-10-08, SIX MORE ARMS — the ladder had PLATEAUED at R=52.65 (4.0 bpw) / T=47.82 (4.89 bpw).**
 Everything tried this day is a null or worse against those two, which is itself the finding:
 
 | arm | recipe | PPL | vs best at its bpw |
