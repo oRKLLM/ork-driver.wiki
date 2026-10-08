@@ -138,6 +138,24 @@ wrong point even here. Found via desk research into K-grouping, which flagged th
 per-channel clip search beats group-128 outright and that our grid stopped above the per-channel
 optimum — see *K-Grouping-Cost-On-RK3588*.
 
+**2026-10-08, ACTIVATION clip grid — a NULL, and a predicted lever that was not one.** After the
+WEIGHT grid's floor turned out mis-set, the activation grid looked like the same defect on the side
+where the error actually lives (0.386 activation vs 0.169 weight at true W4A4). It is not. Against
+t16 = 46.55, runtime knobs so no repack:
+
+| activation floor | PPL |
+|---|---|
+| 0.5625 (default) | 46.55 |
+| 0.4375 | 46.45 |
+| 0.3125 | 46.52 |
+| 0.53, finer step | 46.85 |
+
+All inside 0.7%. **The reasoning error worth keeping: *unswept* does not imply *truncated*.** The
+activation floor was already 0.5625 — inside the plateau the weight side turned out to want — so it
+had been set adequately; the weight grid's 0.781 had not. The two differed in VALUE, not merely in
+whether anyone had checked. And "this half dominates the error budget" does not imply "clipping is
+the lever for it": 4-bit activation noise is largely irreducible rather than outlier-driven.
+
 **2026-10-08, SIX MORE ARMS — the ladder had PLATEAUED at R=52.65 (4.0 bpw) / T=47.82 (4.89 bpw).**
 Everything tried this day is a null or worse against those two, which is itself the finding:
 
