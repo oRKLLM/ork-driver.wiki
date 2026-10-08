@@ -138,6 +138,32 @@ wrong point even here. Found via desk research into K-grouping, which flagged th
 per-channel clip search beats group-128 outright and that our grid stopped above the per-channel
 optimum — see *K-Grouping-Cost-On-RK3588*.
 
+**2026-10-08, PROMOTION at a matched bit budget — the hand prior beats qerr ranking by 3.8%.**
+Three arms on the corrected clip grid:
+
+| arm | promotion set | PPL | bpw |
+|---|---|---|---|
+| t16 | Q4_K_M prior (attn_v + ffn_down x14), 28 tensors | 46.55 | 4.89 |
+| **t16x** | **prior + the 6 worst remaining by qerr, 34** | **46.17** | 4.95 |
+| t16r | pure qerr ranking, 34 tensors | 47.93 | 4.95 |
+
+t16x vs t16r is a MATCHED-BUDGET comparison — same 34 tensors' worth of bits, different tensors — and
+the structural prior wins by 3.8%. We already knew qerr was flat and a weak ranking signal; this is
+stronger: **spending the same bits by qerr's ordering is actively worse than the hand prior.** It also
+clears `attn_output` of suspicion — t16x contains five `attn_output` promotions and is the best arm,
+so the problem is qerr's ordering as a whole, not that tensor type.
+
+Promotion's returns have flattened: the 6 extra tensors (+0.06 bpw) bought 0.8%, inside the screen.
+The headroom to Q4_K_M's 5.09 bpw is effectively spent.
+
+**A PROCESS NOTE WORTH MORE THAN THE RESULT.** t16x was first reported as 58.42 — a 25% REGRESSION —
+and a whole mechanism hunt was built on it (`attn_output` promotion toxic, qerr-ranked promotion
+actively harmful, a bisect proposed). It was a misread: the monitoring grep was
+`PPL = [0-9.]+ | tail -1` against a log still being written, which matches the per-window
+`running PPL = ` lines, and it caught window ~30 where the running value was 57.48. **Always anchor
+on `^\[ork_ppl\] PPL = `.** The same hazard had already been flagged in this session over an RHT
+window-51 misread, and was then repeated.
+
 **2026-10-08, ACTIVATION clip grid — a NULL, and a predicted lever that was not one.** After the
 WEIGHT grid's floor turned out mis-set, the activation grid looked like the same defect on the side
 where the error actually lives (0.386 activation vs 0.169 weight at true W4A4). It is not. Against
