@@ -8,6 +8,42 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-10-08 — The fp16 output head hung the NPU, and it was a sizing bug, not an envelope bug (r104)
+**Page:** [Exp-2026-10-08 — fp16 Wide-K Head Hang](Exp-2026-10-08-fp16-Wide-K-Head-Hang)
+**Board** 10.3.0.236 · kernel `6.1.115-vendor-rk35xx-fence` · base `origin/main` eb3e66f
+
+`ork_f16_mm_run` at **M=1024 K=248320 N=1024** (a tied output head's `dX`) committed a job that never
+raised a completion interrupt; core 0 stuck at 99%, board power-cycled. The suspicion was that r103's
+starved-`WEIGHT_BANK` mechanism was not limited to narrow N once K is sliced. **It was not that at all.**
+
+`orki_run` computed its M-chunk **twice** — once to size the `Af`/`Cc` staging buffers, once to emit the
+programs — and the two formulas had drifted. The emitter moved onto the measured fp16 envelope
+(`orki_f16_mcap_n`); the sizing pass kept the legacy int8 `mg_max*64`. Where fp16 is the taller of the
+two (Kp=512: 352 vs 320; Kp=1024: 176 vs 128) the NPU was told to write **131072 bytes past the end of
+`Cc`**. Walking off a mapped IOVA region on this hardware is not a fault — it is a hang. K=248320 at the
+SoC's KS=2048 leaves a **512 tail**, and that is the slice that died: the reported `nout=360448` is
+exactly 352 × 1024, which identified it before any board run.
+
+Found entirely offline. The suite missed it because fp16 `M>1` at `N>=32` goes multi-core → colsplit,
+which reads the same cap for planning and sizing; the single-core `run_loop` is reached only when
+colsplit declines, i.e. **only at output-head widths**.
+
+| shape | before | after |
+|---|---|---|
+| M=1024 K=248320 N=1024 — head dX | **HANG**, power cycle | **relerr 2.098e-09** |
+| M=248320 K=1024 N=1024 — head dW | never run (board wedged first) | **relerr 1.005e-08** |
+| M=1024 K=1024 N=1024 single-core | would overrun `Cc` by 196608 B | relerr 3.143e-08 |
+| M=1024 K=2560 N=1024 (512 tail) | would overrun `Cc` by 131072 B | relerr 1.198e-08 |
+| control (reference × 1.5) | — | 3.333e-01, FAILS as required |
+
+Fix: one function, `orki_run_loop_chunk`, called by both passes; an **extent guard**
+(`orki_check_extent`) at all four emit sites so future drift refuses instead of wedging; the int8
+full-K branch's `Cc` sized explicitly (it was covered by luck); `ORK_F16_HISCHED` removed (its only
+reader was the sizing pass, so it could only create disagreement). New test `test_f16_wide_k` in
+`make test`. **Lesson: a cap enforced in two places is a cap enforced in one.**
+
+---
+
 ### 2026-10-07 (II) — The W4A4 technique ladder: rotation is worth ÷11.3, act-order is NEGATIVE, and `ORK_MIXED_W4A4` gates everything
 **Page:** [Exp-2026-10-07 — W4A4 vs GGUF 4-bit, Part II](Exp-2026-10-07-W4A4-vs-GGUF-4bit-Baseline#part-ii--the-w4a4-technique-ladder-same-day-after-the-gate-was-found)
 **Model** `qwen3-0.6b-f16` (dense) · target = its own Q4_K_M @ 5.09 BPW · 64 × 256-tok windows · ork-driver 1.0.154
