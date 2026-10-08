@@ -8,6 +8,44 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-10-08 (II) — A legitimate W4A4 output equal to the doorbell seed is not a dropped round
+**Board** 10.3.0.236 · kernel `6.1.115-vendor-rk35xx-fence` · ork-driver PR #15
+
+The int4 NONBLOCK doorbell infers completion from *"the output no longer equals the sentinel we
+seeded"*. Sound for int32 (`INT32_MAX` is unreachable); **not** sound for int4, whose output is int16
+against a seed of `0x7fff` — a value a saturating W4A4 accumulator reaches easily (K=3072 with codes
+in `[-8,7]` runs to 196,608). **One** legitimate output element equal to 32767 made the op look
+permanently stuck, the recovery resubmitted a round that had already landed six times, and the decode
+failed.
+
+The `ORK_MC_DIAG` census had the answer all along and mislabelled it:
+
+```
+sentinel 1/81920 (0.00%) | first=1 last=1 runs=1 => ONE-RUN(stalled write)
+```
+
+One element out of 81,920, at index **1** — classified a stalled write because the classifier keyed on
+the run *count*. A stalled write leaves a run that **reaches the end**; a single short run near the
+front is a collision wearing a stall's shape.
+
+Four signatures said collision and none said dropped round: deterministic (always the same `ffn_down`,
+after exactly 55 of them), gone when the calibration *text* changed, gone under `ORK_I4_BLOCKING`, and
+`blocked_slow`/`unpow`/`nojob` all flat — the kernel was never involved. Per-call instrumentation
+confirmed everything reaching the NPU was well-formed (scales finite, codes in `[-8,7]`). Three
+theories died first: starved `WEIGHT_BANK`, a kernel blocked-dispatch stall, degenerate SmoothQuant
+scales (all 140 vectors checked clean offline, worst ratio 28.5).
+
+Fix: promote the census from a printout to a decision — after the spin times out, re-read through the
+kernel's DMA sync and accept only if survivors are ≤0.1% of the surface, loudly. It had to go in the
+`i4batch` branch as well as `esz==2`; the BCHAIN prefill path returns before the latter, so the first
+cut changed nothing. Validated **bit-identical to the blocking path** (PPL 112.0663 both ways).
+
+**This is latent for any W4A4 workload** — the seed is in-band for every int16 output. The sound
+long-term fix is a completion signal outside the output surface, which needs a regcmd change to the
+captured int4 template.
+
+---
+
 ### 2026-10-08 — The fp16 output head hung the NPU, and it was a sizing bug, not an envelope bug (r104)
 **Page:** [Exp-2026-10-08 — fp16 Wide-K Head Hang](Exp-2026-10-08-fp16-Wide-K-Head-Hang)
 **Board** 10.3.0.236 · kernel `6.1.115-vendor-rk35xx-fence` · base `origin/main` eb3e66f
@@ -65,6 +103,15 @@ run writes a plain RTN pack while exiting 0. That flag explains every anomaly in
 | + promotion (Q4_K_M prior) | 49.39 | ÷1.16 |
 | + promotion (hybrid prior) / RHT+GPTQ+promo | **48.81 / 48.78** | best |
 | **Q4_K_M target** | **37.12** | gap **1.31×** |
+
+**ARM S, 2026-10-08 — the transform stack BEATS GPTQ alone, with no calibration pass: 55.11 vs 57.49.**
+RHT + SmoothQuant and no GPTQ at all scores **55.11** over the full 64 windows. That answers the
+standing question directly: the techniques GPTQ substitutes for do stack together and collectively
+beat it — while costing no Hessian, no Cholesky, and no O(M·K²) calibration. They are not pure
+substitutes either, since SmoothQuant + GPTQ (52.65) still beats both, so the honest reading is that
+GPTQ and the transform stack attack overlapping but not identical error, and the cheap half is worth
+more than it looked. Measuring this arm needed the int4 doorbell value-collision fix below; it had
+been failing at window 2 and its window-1 reading of 49.76 was, as usual, not the trend.
 
 **Rotation is not one lever among several, it is the lever** — ÷11.3 against ÷1.3–1.5 for everything else.
 
