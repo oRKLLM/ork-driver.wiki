@@ -80,6 +80,32 @@ was the whole of it — once the buffer is cached, its size stops costing anythi
 below can be dropped, and the remaining ~12× has to come from #3 (fuse the drain, delete `P`) and #4
 (NEON the seed and de-tile), or from somewhere not yet itemised.
 
+### The remaining host fixes, measured 2026-10-08 — 24× → 9.7×, and host work is now ~22%
+
+`REAL ork_i4_mm_run_grouped`, M=128 K=3584 N=1024 G=128, 20 iters:
+
+| | ms | × per-channel |
+|---|---|---|
+| original | 74.07 | 24.26× |
+| + mcc fix (don't free single-domain) | 37.35 | 12.07× |
+| **+ NEON seed / verify / de-tile** | **29.13** | **9.70×** |
+| + batched drain, batch 4 | 30.92 | 10.24× |
+| + batched drain, batch 8 | 30.53 | 10.16× |
+
+**Correctness: `bchain worst 0 (0 bad)` against the probe's exact CPU reference — bit-exact.** Read
+the probe's "CORRECTNESS … FAIL" line carefully: it compares bchain against the ROW-DECOMPOSED path,
+and it is the row-decomposed path that is wrong (0.00274 worst, 380 cells, vs the exact reference).
+
+**The batched drain is a measured NEGATIVE and stays off** (`ORK_I4_GRP_BATCH`). The extra chain
+launches cost more than the L3 locality buys, because the reduction it targets is only **~5%** of the
+total — the probe says so directly: *"of which reduction is 5% — DISPATCH dominates"*. That also
+retrospectively justifies NOT doing the fused-scale version of fix #3, which would have reassociated
+the sum and changed the expert descriptor shared with the in-use MoE path, all to attack a 5% term.
+
+**Host-side optimisation is now essentially done.** Of the remaining 9.70×, the one-doorbell-submit
+chain alone is 7.47× (22.6 ms of 29.1 ms), so ~78% is dispatch/NPU and only ~22% is host. Further
+progress needs the doorbell/heterogeneous-overlap work, not more host tuning.
+
 ### The A/B as originally specified
 
 Add `ORK_I4_KEEP_MCC=1` to skip that free (safe — the grouped caller is single-domain) and run the
