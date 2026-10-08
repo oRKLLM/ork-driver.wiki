@@ -218,15 +218,57 @@ That one flag explains every anomaly in Part I. It is the single most important 
 | **H** | + Hadamard rotation (no act-clip) | **153.89** | 4.0 | **÷11.3** |
 | **C** | + activation MSE clip | **113.11** | 4.0 | ÷1.36 |
 | **G** | + **weight** MSE clip *(added this session)* | **78.03** | 4.0 | ÷1.45 |
-| **J** | + **randomized Hadamard** *(added this session)* | **75.97** | 4.0 | ÷1.027 |
+| **J** | + **randomized Hadamard**, no GPTQ *(new)* | **75.97** | 4.0 | ÷1.027 |
 | **A** | + GPTQ *(plain-Hadamard base)* | **57.49** | 4.0 | ÷1.36 |
-| **K** | + GPTQ + **act-order** *(added this session)* | **59.56** | 4.0 | **÷0.965 — WORSE** |
+| **O** | + GPTQ, **RHT** base *(new)* | **58.59** | 4.0 | **÷0.981 — WORSE** |
+| **K** | + GPTQ + **act-order** *(new)* | **59.56** | 4.0 | **÷0.965 — WORSE** |
 | **E** | + promotion, **qerr** prior (25 wts, 34 MiB) | **53.95** | 5.09 | ÷1.07 |
 | **F** | + promotion, **Q4_K_M** prior (28 wts, 28 MiB) | **49.39** | ~4.9 | ÷1.16 |
-| **B** | **Q4_K_M target** | **37.12** | 5.09 | gap **1.33×** |
+| **N** | + promotion, **hybrid** prior (33 wts, 34 MiB) | **48.81** | 5.09 | ÷1.18 |
+| **P** | **RHT** + GPTQ + Q4_K_M promotion *(best)* | **48.78** | ~4.9 | ÷1.18 |
+| **B** | **Q4_K_M target** | **37.12** | 5.09 | gap **1.31×** |
 
-Overall **1737 → 49.39**, with the remaining gap to GGUF 4-bit at **1.33×** (iso-bits) or **1.55×** at the
-capacity-honest 4.0 bpw (arm A, no promotion).
+Overall **1737 → 48.78**. Remaining gap to GGUF 4-bit: **1.31×** at ~5 bpw, or **1.55×** at the
+capacity-honest **4.0 bpw** (arm A — the number that matters for the 20+GB tier, which cannot spend
+the extra bits promotion costs).
+
+**THE TABLE IS NOT A STAIRCASE.** Rungs J and A are both measured against G, not against each other —
+A was built on plain Hadamard, not on RHT. Reading it top-to-bottom as compounding steps overstates the
+total, because the techniques overlap (§8b).
+
+### 8a. Resolution limit of this screen — do not rank on <2%
+
+PPL here is deterministic for a given pack, so repeated runs are identical; the uncertainty is the
+**16320-token sample**, not the measurement. The tell is internal inconsistency at small effect sizes:
+RHT measured **−1.9% at the GPTQ rung (O)** but **+1.2% once promotion was added (P vs F)**. Those
+cannot both be clean effects of the same change.
+
+**So: effects ≥20% here are safe (rotation, both clips, GPTQ, promotion). Effects under ~2% should not
+be used to rank configurations** — which retroactively weakens the act-order (−3.6%) and RHT (+2.6%)
+readings as *magnitudes*, though act-order's sign was consistent wherever it was measured.
+
+### 8b. Transform refinements and GPTQ are SUBSTITUTES, not complements
+
+The clearest pattern of the session, and it generalises beyond any one knob:
+
+| technique | without GPTQ | with GPTQ |
+|---|---|---|
+| randomized Hadamard | **−2.6%** (78.03 → 75.97) | **+1.9%** (57.49 → 58.59) |
+| act-order | — | **+3.6%** |
+
+Both the transform and GPTQ attack **weight-side conditioning** — the transform by making the
+distribution easier to quantize, GPTQ by compensating residuals into not-yet-quantized columns. Once
+GPTQ's error feedback is doing that work, a better-conditioned starting point has little left to give,
+and can cost.
+
+**WUSH's own numbers show exactly this shape**: +2.8 PPL over Hadamard with **RTN**, only **+0.7 with
+GPTQ** (arXiv 2512.00956). That reading dropped its expected value here from "the main remaining hope"
+to plausibly zero — and it is also **non-orthogonal**, so the activation side needs an inverse their
+*fused GPU kernel* supplies and our fixed-function NPU cannot. Do not invest in a data-aware transform
+on top of a GPTQ stack without re-deriving this.
+
+**Corollary for where effort goes:** every weight-side refinement tried today disappointed once GPTQ was
+present. The remaining headroom is on the **activation** half, which only clipping touches.
 
 **Rotation is not one technique among several — it is the technique.** ÷11.3 against ÷1.3-1.5 for
 everything else. Any W4A4 result measured without it is measuring a broken configuration.
@@ -312,13 +354,42 @@ bits, activation bits, rotation, codebook — unlocks a production tier, not jus
 
 ## 13. Still open
 
-- **SmoothQuant / AWQ per-channel migration** — the only untried lever that attacks the **activation**
-  half, which nothing but clipping touches, and it folds into the preceding RMSNorm at ~O(K) runtime.
-- **WUSH** (arXiv 2512.00956) — closed-form optimal transforms for *AbsMax-scaled* quantizers, exactly our
-  case; a Hadamard backbone plus a data-dependent second-moment term. RHT's +2.6% from merely
-  *randomising* the transform is evidence the fixed Hadamard is not optimal. Caveat: the result is
-  **non-orthogonal**, so the activation side needs an inverse — check it folds before committing.
-- **Wider clip grids** — the weight grid stops at alpha=0.781, activations at 0.5625. Both are guesses.
+**The activation half is where the headroom is** (§8b). Two candidates, and the important engineering
+point is that **they need identical machinery**:
+
+```
+out[n] = Σ_j W[n][j]·a[j]   with   W[n][j] = c_j·r_n·q[n][j]
+       = r_n · Σ_j q[n][j]·(c_j·a[j])          ← c_j folds into the ACTIVATION
+```
+
+- **SmoothQuant / AWQ migration** — `c_j` from calibration statistics, which we already have in
+  `diag(H)`. Moves error from activations (only clipping) to weights (where GPTQ absorbs it), so it is
+  complementary by construction rather than a substitute — unlike everything in §8b.
+- **SINQ** (arXiv 2509.22944, [code](https://github.com/huawei-csl/SINQ)) — the same per-channel scale
+  derived **calibration-free** by a Sinkhorn-Knopp iteration normalising per-row and per-column
+  variances. Evaluated on the **Qwen3 family**, and aimed squarely at our failure mode: "representing
+  outliers causes precision issues in parameters that share the same scales as these outliers …
+  especially pronounced for calibration-free, uniform quantization." Caveat: it is weight-side
+  normalisation, so it may hit the same GPTQ substitution wall; SmoothQuant is the more robust bet.
+
+Build the mechanism once — persist `c[K]` per weight, apply before the rotation — and both are a
+different formula for `c_j`. Costs: **one O(K) multiply** on the activation row (same class as RHT's
+sign flip) and **K floats per weight** (~0.8% of a 1.5 MiB weight). It is the first change here that
+needs a **pack format change**, which is also the first thing that would make new packs unreadable to
+older builds — exactly what the §"pack header gate" work exists to catch.
+
+Other open items:
+
+- **Wider clip grids** — now tunable (`ORK_I4_CLIP_N`/`_STEP`, `ORK_GPTQ_CLIP_N`/`_STEP`) but **not yet
+  swept**. The floors (0.5625 activations, 0.781 weights) remain guesses.
+- **H-weighted clip** (`ORK_GPTQ_HWCLIP=1`) — implemented as a cheap stand-in for Schur Replay, **not
+  yet measured**.
+- **A bigger screen.** Per §8a this one cannot resolve <2%, and most remaining levers are in that range.
+- **Scale.** Every number here is 0.6B, near the worst case for 4-bit.
+
+**Code landed:** ork-driver `b8ba773` (act-order, tunable + H-weighted clip grid, `orkpack_qerr_rank`) ·
+fork `927cd9a40` (weight MSE clip, RHT, tunable clip grid). All new knobs default **off**; the weight
+MSE clip is the one behaviour change, and it is on.
 - **Scale.** Every number here is a 0.6B model, near the worst case for 4-bit. PrismQuant reports
   Llama-3.1-70B under W4A4KV4 within **0.22 points** of full precision (arXiv 2609.32429, grouped
   asymmetric — not our configuration, but the size trend is the point). The tier this work serves is

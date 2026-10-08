@@ -25,10 +25,21 @@ run writes a plain RTN pack while exiting 0. That flag explains every anomaly in
 | + **randomized Hadamard** *(new)* | 75.97 | ÷1.027 |
 | + GPTQ | 57.49 | ÷1.36 |
 | + **act-order** *(new)* | **59.56** | **÷0.965 — WORSE** |
+| + GPTQ on an **RHT** base *(new)* | **58.59** | **÷0.981 — WORSE** |
 | + promotion (Q4_K_M prior) | 49.39 | ÷1.16 |
-| **Q4_K_M target** | **37.12** | gap **1.33×** |
+| + promotion (hybrid prior) / RHT+GPTQ+promo | **48.81 / 48.78** | best |
+| **Q4_K_M target** | **37.12** | gap **1.31×** |
 
 **Rotation is not one lever among several, it is the lever** — ÷11.3 against ÷1.3–1.5 for everything else.
+
+**Transform refinements and GPTQ are SUBSTITUTES.** RHT is −2.6% *without* GPTQ and **+1.9% with** it;
+act-order is +3.6% with it. Both attack weight-side conditioning, and GPTQ's error feedback already does
+that. WUSH's own numbers show the same shape (+2.8 over Hadamard with RTN, **+0.7 with GPTQ**), so a
+data-aware transform on top of a GPTQ stack is a much weaker bet than it looks. The headroom is on the
+**activation** half, which only clipping touches.
+
+**Screen resolution:** PPL is deterministic per pack, but this 16320-token screen cannot resolve <2% —
+RHT reads −1.9% at one rung and +1.2% at the next. Rank on the ≥20% effects only.
 
 **act-order is a measured negative (+3.6%), and the reason is structural:** its benefit comes from
 interacting with group boundaries, and per-row scales have none — while the disruption to GPTQ's
