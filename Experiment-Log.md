@@ -8,6 +8,45 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-10-07 (II) — The W4A4 technique ladder: rotation is worth ÷11.3, act-order is NEGATIVE, and `ORK_MIXED_W4A4` gates everything
+**Page:** [Exp-2026-10-07 — W4A4 vs GGUF 4-bit, Part II](Exp-2026-10-07-W4A4-vs-GGUF-4bit-Baseline#part-ii--the-w4a4-technique-ladder-same-day-after-the-gate-was-found)
+**Model** `qwen3-0.6b-f16` (dense) · target = its own Q4_K_M @ 5.09 BPW · 64 × 256-tok windows · ork-driver 1.0.154
+
+**`ORK_QUANT=4` alone does NOT give you W4A4.** Without `ORK_MIXED_W4A4` you get int4 weights inflated to
+int8 through `mul_mat_i8` — effectively W4A8 — with **no rotation** and **no GPTQ registration**, and the
+run writes a plain RTN pack while exiting 0. That flag explains every anomaly in Part I.
+
+| rung | PPL | Δ |
+|---|---|---|
+| W4A4, **no rotation** | **1737.00** | — |
+| + Hadamard rotation | **153.89** | **÷11.3** |
+| + activation MSE clip | 113.11 | ÷1.36 |
+| + **weight** MSE clip *(new)* | 78.03 | ÷1.45 |
+| + **randomized Hadamard** *(new)* | 75.97 | ÷1.027 |
+| + GPTQ | 57.49 | ÷1.36 |
+| + **act-order** *(new)* | **59.56** | **÷0.965 — WORSE** |
+| + promotion (Q4_K_M prior) | 49.39 | ÷1.16 |
+| **Q4_K_M target** | **37.12** | gap **1.33×** |
+
+**Rotation is not one lever among several, it is the lever** — ÷11.3 against ÷1.3–1.5 for everything else.
+
+**act-order is a measured negative (+3.6%), and the reason is structural:** its benefit comes from
+interacting with group boundaries, and per-row scales have none — while the disruption to GPTQ's
+propagation order still costs. The property that made it free for us (no permutation to store) is the one
+that removes the upside. Don't re-try it while scales are per-row.
+
+**Promotion: the ranking signal beats the budget.** Q4_K_M's own bump list (`attn_v` + `ffn_down`, every
+other layer) scores **49.39 on 28 MiB**; our qerr ranking scores **53.95 on 34 MiB**. qerr measures a
+weight's own rounding error, not how much it reaches the output — and its distribution is flat anyway
+(top decile = 12.8% of total error ≈ its proportional share), independently reproducing arXiv 2609.16391.
+
+Also ruled out with reasons: **NF4 is permanently impossible on native W4A4** (the only LUT is in SDP,
+*after* accumulation); **grouped scales run on the NPU but cost ~24×**; and **W4A8 is 8 bits RESIDENT**
+(`Bi4` is a host-side store), so it does nothing for the IOVA-capacity tier though it remains right for
+smaller models.
+
+---
+
 ### 2026-10-07 — The GGUF 4-bit target line, measured at last: int8 **beats** it, W4A4 is 3.7× off — and GPTQ does not engage on a GDN model
 **Page:** [Exp-2026-10-07 — W4A4 vs GGUF 4-bit](Exp-2026-10-07-W4A4-vs-GGUF-4bit-Baseline)
 **Harness:** `ork_ppl` · wikitext-2 test (first 128 KiB) · 256-token windows, `ubatch=256`, KV cleared

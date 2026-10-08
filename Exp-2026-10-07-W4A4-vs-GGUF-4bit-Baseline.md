@@ -180,3 +180,148 @@ activation clipping, grouping, mixed-precision promotion) are unaffected and can
 **Code:** `tools/re/ork_ppl.cpp` (harness) · `ggml-ork.cpp` `ork_supports_op_inner` / `ork_route_stat`
 (`ORK_OP_STATS=1`) · `ORK_QUANT=4`, `ORK_I4_GROUP`, `ORK_I4_NOCLIP`, `ORK_I4_NOROT`, `ORK_OFF=1`
 (CPU baseline — `supports_op` returns false unconditionally).
+
+---
+
+# PART II — the W4A4 technique ladder (same day, after the gate was found)
+
+Everything above was measured with `ORK_MIXED_W4A4` **unset**, which — discovered later the same session —
+silently selects a different datapath. Part II is the corrected work: a rung-by-rung decomposition on a
+**plain dense transformer**, with each technique isolated.
+
+**Model** `qwen3-0.6b-f16.gguf` (dense Qwen3, f16 source, 28 layers, n_embd 1024, n_ff 3072) ·
+**target** its own `Q4_K_M` built from the same f16 (**5.09 BPW**, 456 MiB) ·
+**screen** wikitext-2 first 128 KiB, 64 × 256-token windows, `ubatch=256`, KV cleared between windows ·
+ork-driver 1.0.154 · kernel `6.1.115-vendor-rk35xx-fence` · governors verified.
+
+## 7. THE GATE: `ORK_MIXED_W4A4` selects native W4A4 — and silently gates three other things
+
+```c
+static bool ork_w4a4_native_on(void) { return env_enabled("ORK_MIXED_W4A4"); }
+...
+bool native_w4a4 = (target_qbits == 4) && ctx->hadamard;
+ork_route_stat(native_w4a4 ? "mul_mat_i4_hadamard" : "mul_mat_i8");
+```
+
+With `ORK_QUANT=4` alone you do **not** get W4A4. You get int4 weights **inflated to int8** and run through
+`mul_mat_i8` — effectively **W4A8** — with **no Hadamard rotation** (rotation is inseparable from
+`ctx->hadamard`) and **no GPTQ registration** (phase 1 hooks only the native branch, so
+`gptq_max_k()` returns 0 and the run writes a plain RTN pack *while exiting 0*).
+
+That one flag explains every anomaly in Part I. It is the single most important thing on this page.
+
+## 8. The ladder — each technique isolated, same screen
+
+| rung | config | PPL | bpw | Δ vs previous |
+|---|---|---|---|---|
+| **I** | W4A4, **no rotation** | **1737.00** | 4.0 | — |
+| **H** | + Hadamard rotation (no act-clip) | **153.89** | 4.0 | **÷11.3** |
+| **C** | + activation MSE clip | **113.11** | 4.0 | ÷1.36 |
+| **G** | + **weight** MSE clip *(added this session)* | **78.03** | 4.0 | ÷1.45 |
+| **J** | + **randomized Hadamard** *(added this session)* | **75.97** | 4.0 | ÷1.027 |
+| **A** | + GPTQ *(plain-Hadamard base)* | **57.49** | 4.0 | ÷1.36 |
+| **K** | + GPTQ + **act-order** *(added this session)* | **59.56** | 4.0 | **÷0.965 — WORSE** |
+| **E** | + promotion, **qerr** prior (25 wts, 34 MiB) | **53.95** | 5.09 | ÷1.07 |
+| **F** | + promotion, **Q4_K_M** prior (28 wts, 28 MiB) | **49.39** | ~4.9 | ÷1.16 |
+| **B** | **Q4_K_M target** | **37.12** | 5.09 | gap **1.33×** |
+
+Overall **1737 → 49.39**, with the remaining gap to GGUF 4-bit at **1.33×** (iso-bits) or **1.55×** at the
+capacity-honest 4.0 bpw (arm A, no promotion).
+
+**Rotation is not one technique among several — it is the technique.** ÷11.3 against ÷1.3-1.5 for
+everything else. Any W4A4 result measured without it is measuring a broken configuration.
+
+## 9. act-order: a measured NEGATIVE, and the reason is structural
+
+`ORK_GPTQ_ACTORDER=1` (implemented this session in `ork_i4_gptq`) quantizes columns in descending
+`diag(H)` order — the standard `desc_act` refinement — then writes codes back to their original
+positions. It made perplexity **WORSE: 59.56 vs 57.49 (+3.6%)**.
+
+Not a bug: a broken un-permutation scrambles codes and lands in the hundreds or thousands; 59.56 is a sane
+number from a working round-trip. (The existing `test_gptq` property test does **not** cover this — with
+`H=I` every diagonal is equal, so the sort yields the identity permutation and the round-trip is never
+exercised. Both assertions pass identically with act-order on and off, which is itself the tell.)
+
+**Why it loses here, and it is the same property that made it free.** Act-order's benefit in the
+literature comes largely from its interaction with **group boundaries** — ordering columns so the
+important ones fall favourably within a group. We use **per-row scales**: one scale per output channel
+covering every column, so there are no boundaries and no such benefit — while the disruption to GPTQ's
+error-propagation order remains and costs. The property that let us skip storing a permutation (per-row
+scales make column order irrelevant to dequantization) is exactly the property that removes the upside.
+
+**Do not re-try act-order while scales are per-row.** It would become worth re-testing only alongside
+grouped scales — which are themselves parked (§11).
+
+## 10. Promotion: the ranking signal matters more than the budget
+
+Two priors at comparable budget, both on top of GPTQ:
+
+| prior | weights | budget | PPL |
+|---|---|---|---|
+| **qerr** (worst measured quantisation error first) | 25 | 34.0 MiB | 53.95 |
+| **Q4_K_M's own bump list** (`attn_v` + `ffn_down`, half the layers) | 28 | 28.0 MiB | **49.39** |
+
+**The Q4_K_M prior wins while spending 6 MiB LESS.** The two lists barely overlap: qerr's top picks are
+`attn_output` — which Q4_K_M deliberately leaves at 4 bits — and it never selects `attn_v`, which Q4_K_M
+bumps in every other layer.
+
+**Why: qerr measures the wrong thing.** It is a weight's own rounding error, not how much that error
+reaches the output. And on this model it carries almost no signal anyway — measured distribution:
+
+```
+qerr: max 0.2209  median 0.1470  min 0.1306  |  top decile holds 12.8% of total error
+```
+
+A 1.69x spread, and the worst 10% of weights hold 12.8% of the error — i.e. **their proportional share**.
+There is no concentration to exploit, so worst-first promotion returns roughly linearly in budget. This
+independently reproduces a published finding: *"at INT4/g16 the spread between modules is too small to
+allocate against"* (arXiv 2609.16391).
+
+Tool: `tools/orkpack_qerr_rank.c` (reads a pack's index only — no blobs, no model load — prints the
+distribution and emits an `ORK_I4_INT8_LAYERS` list for a budget; `[exclude_file]` charges an existing
+policy's picks against the budget so the two priors can be combined).
+
+**Promotion is not free for the capacity tier.** It buys ÷1.16 at **+27% resident bytes** — the exact
+resource W4A4 exists to protect (§12). For a 20+GB model it should be off or near-off.
+
+## 11. What is ruled out, and why
+
+- **NF4 on native W4A4 — permanently impossible.** The 4-bit value indexes a codebook, which requires an
+  index→level indirection *before* multiplication. The int4 MAC multiplies codes directly, and the only
+  LUT in the pipeline is in SDP, **after** accumulation — by which point the individual weights are summed
+  and gone. NF4 works only on the i4a8 path, where it inflates to `DT_I8` before the MAC.
+- **Grouped scales — runs on the NPU, but ~24x the cost.** A K-group is structurally an expert
+  (`[G x N]`, Sk=1), so all groups go in **one** BCHAIN submit (a measured 12x win over the old
+  row-decomposed path), but the NPU returns `Sk * M * N` int32 partials and the per-group scale-and-sum
+  happens in the drain. Net ~24x a per-channel matmul for a recorded −1.26% PPL. Parked.
+- **W4A8 does not help the capacity tier.** `Bi4` is a *host-side* nibble store "for .orkpack/streaming
+  dump"; the **NPU side runs int8 (`DT_I8`)**. So i4a8 is 4 bits on disk and **8 bits resident** — double
+  W4A4 in the ~4 GiB IOVA window. It remains the right choice for the *smaller-model* tier, where
+  residency is not binding and it can carry rotation + GPTQ + NF4 that Q4_K lacks.
+
+## 12. Two tiers, two different objectives
+
+| tier | format | binding constraint |
+|---|---|---|
+| 20+ GB models | **W4A4** | IOVA residency — 4 bits/weight is what lets the model **and** its KV cache fit |
+| smaller models | **W4A8** | quality; residency not binding |
+
+The same `ctx->hadamard` welding blocks the second tier: rotation and GPTQ registration are reachable only
+through native W4A4, so "rotated, GPTQ'd, NF4 W4A8" cannot be built today. **Decoupling the axes — weight
+bits, activation bits, rotation, codebook — unlocks a production tier, not just a cleaner experiment.**
+
+## 13. Still open
+
+- **SmoothQuant / AWQ per-channel migration** — the only untried lever that attacks the **activation**
+  half, which nothing but clipping touches, and it folds into the preceding RMSNorm at ~O(K) runtime.
+- **WUSH** (arXiv 2512.00956) — closed-form optimal transforms for *AbsMax-scaled* quantizers, exactly our
+  case; a Hadamard backbone plus a data-dependent second-moment term. RHT's +2.6% from merely
+  *randomising* the transform is evidence the fixed Hadamard is not optimal. Caveat: the result is
+  **non-orthogonal**, so the activation side needs an inverse — check it folds before committing.
+- **Wider clip grids** — the weight grid stops at alpha=0.781, activations at 0.5625. Both are guesses.
+- **Scale.** Every number here is a 0.6B model, near the worst case for 4-bit. PrismQuant reports
+  Llama-3.1-70B under W4A4KV4 within **0.22 points** of full precision (arXiv 2609.32429, grouped
+  asymmetric — not our configuration, but the size trend is the point). The tier this work serves is
+  20+GB, and the gap may narrow substantially with scale.
+- **Pending arms:** hybrid promotion prior; RHT+GPTQ; RHT+GPTQ+promotion (every rung above J was measured
+  on plain Hadamard and is stale by RHT's contribution).
