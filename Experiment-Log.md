@@ -104,6 +104,13 @@ run writes a plain RTN pack while exiting 0. That flag explains every anomaly in
 | + promotion (hybrid prior) / RHT+GPTQ+promo | **48.81 / 48.78** | best |
 | **Q4_K_M target** | **37.12** | gap **1.31×** |
 
+**ARM RSG, 2026-10-08 — RHT + SmoothQuant + GPTQ = 52.86, a NULL against R's 52.65.** Third
+independent confirmation that **RHT and GPTQ are substitutes**: RHT is worth ÷1.32 when GPTQ is
+absent (Q 72.63 → S 55.11) and nothing at all when it is present (GPTQ alone 57.49 → RHT+GPTQ 58.59;
+R 52.65 → RSG 52.86, both inside the ~2% screen resolution). The pattern now holds across three
+different bases, so treat "add RHT on top of GPTQ" as closed rather than unmeasured. Zero doorbell
+value collisions on this pack, incidentally — the arm-S collision was pack-specific, as expected.
+
 **ARM S, 2026-10-08 — the transform stack BEATS GPTQ alone, with no calibration pass: 55.11 vs 57.49.**
 RHT + SmoothQuant and no GPTQ at all scores **55.11** over the full 64 windows. That answers the
 standing question directly: the techniques GPTQ substitutes for do stack together and collectively
