@@ -104,6 +104,36 @@ run writes a plain RTN pack while exiting 0. That flag explains every anomaly in
 | + promotion (hybrid prior) / RHT+GPTQ+promo | **48.81 / 48.78** | best |
 | **Q4_K_M target** | **37.12** | gap **1.31×** |
 
+**2026-10-08, SIX MORE ARMS — the ladder has PLATEAUED at R=52.65 (4.0 bpw) / T=47.82 (4.89 bpw).**
+Everything tried this day is a null or worse against those two, which is itself the finding:
+
+| arm | recipe | PPL | vs best at its bpw |
+|---|---|---|---|
+| S | RHT + SmoothQuant | 55.11 | — (4.0 bpw, no calibration at all) |
+| RSG | RHT + SmoothQuant + GPTQ | 52.86 | null vs R 52.65 |
+| B2F | SmoothQuant + GPTQ, **back-to-front** | 52.42 | null vs R (+0.45%, inside the ~2% screen) |
+| a25 | SmoothQuant **α=0.25** + GPTQ | 53.89 | worse |
+| a75 | SmoothQuant **α=0.75** + GPTQ | 52.96 | worse |
+| SP | RHT + SmoothQuant + promotion | 51.55 | worse than T 47.82 at the same 4.89 bpw |
+
+Three things worth carrying forward. **(1) α=0.5 is optimal** — both neighbours lose, so SmoothQuant's
+one hyperparameter is already at its best and that knob is closed. **(2) GPTQ is not replaceable but is
+not the only route**: at a matched 4.89 bpw it is worth ÷1.078 (T 47.82 vs SP 51.55), yet S at 4.0 bpw
+already beats GPTQ-alone's 57.49 with no Hessian and no calibration pass. **(3) Promotion is mildly
+COMPLEMENTARY to GPTQ, not substitutive** — ÷1.069 without it, ÷1.101 with it.
+
+**The layer-local objective is a poor predictor of perplexity, now measured twice.** Back-to-front
+ordering (Babai's nearest plane, arXiv 2507.18553) measured **1.3% better on GPTQ's own H-weighted
+objective** and **0.45% — a null — end to end**. Note also that Babai's bound holds under the
+*no-clipping* condition and we run the MSE clip grid on by default, so the guarantee never applied to
+our configuration in the first place. Discount any future proposal justified only by a local
+reconstruction metric; this is the same shape as the independent finding in arXiv 2609.01587, where
+none of three local-damage hypotheses predicted which layers actually recover.
+
+**The int4 doorbell value-collision fix is load-bearing, not theoretical.** Arm a75 logged **128**
+adjudicated collisions and completed; a25 and SP logged 0. Before the fix, a75 would have hard-failed
+exactly as arm S did.
+
 **ARM RSG, 2026-10-08 — RHT + SmoothQuant + GPTQ = 52.86, a NULL against R's 52.65.** Third
 independent confirmation that **RHT and GPTQ are substitutes**: RHT is worth ÷1.32 when GPTQ is
 absent (Q 72.63 → S 55.11) and nothing at all when it is present (GPTQ alone 57.49 → RHT+GPTQ 58.59;
