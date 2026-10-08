@@ -57,7 +57,30 @@ allocates once.
 Raw bytes account for maybe 2–3× of the 23.6×; the residual is page allocation, IOMMU PTE population,
 minor faults on 7,200 fresh pages and TLB work, all serialised in the caller.
 
-### The A/B that settles it
+### The A/B, run 2026-10-08 — CONFIRMED, ~1.9×
+
+Gating the free on `c->dom_save` (the established single-vs-multi-domain signal), `ORK_I4_FREE_MCC=1`
+restoring the old behaviour so one binary gives both arms. M=128 K=3584 N=1024 G=128, 20 iters, both
+arm orders because arm position on this board is worth up to 1.126×:
+
+| arm | real `ork_i4_mm_run_grouped` | × per-channel |
+|---|---|---|
+| old (free every call), run first | 74.07 ms | 23.86× |
+| old, run second | 74.39 ms | 24.26× |
+| **fixed, run second (disadvantaged)** | **37.35 ms** | **12.07×** |
+| **fixed, run first** | **40.55 ms** | **13.15×** |
+
+**24× → 12×, and it wins from the disadvantaged position**, so this is not position bias.
+
+Two caveats. The probe's headline "TOTAL per-group" barely moves (28.8 → 28.1) because that figure is
+dominated by a *different* arm — the naive 28-separate-submits path — not the one fixed here; read
+the `REAL ork_i4_mm_run_grouped` line. And the `ORK_I4_H=64` secondary measured 37.03 ms, identical
+to the fix alone: **the 4× over-allocation of `need_o` is NOT the next binding term.** Allocator churn
+was the whole of it — once the buffer is cached, its size stops costing anything per call. So fix #2
+below can be dropped, and the remaining ~12× has to come from #3 (fuse the drain, delete `P`) and #4
+(NEON the seed and de-tile), or from somewhere not yet itemised.
+
+### The A/B as originally specified
 
 Add `ORK_I4_KEEP_MCC=1` to skip that free (safe — the grouped caller is single-domain) and run the
 group probe both ways, **both orders** (see *ab-arm-position-bias*). Secondary: `ORK_I4_H=64` halves
