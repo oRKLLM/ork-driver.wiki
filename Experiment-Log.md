@@ -112,11 +112,21 @@ single largest weight in thousands. Widening to 16 points (floor 0.531):
 | grid floor | PPL |
 |---|---|
 | 0.781 — old default | 52.65 |
+| 0.594 | 51.03 |
 | **0.531 — new default** | **50.42 (÷1.044)** |
+| 0.469 | 51.11 |
 | 0.406 | 50.81 |
 
-An **interior optimum**, so a located peak rather than drift, and 4.4% is outside the ~2% screen.
-Free: no extra bits, no runtime cost, pack-time only. Shipped as the default in ork-driver 1.0.159.
+**Read this as a PLATEAU, not a peak.** On the first three points (0.781 / 0.531 / 0.406) it looked
+like a located interior optimum, and that was written up as one. Filling in 0.594 and 0.469 showed
+the curve is non-monotonic and the whole 0.594-0.406 range spans 1.4% — INSIDE the ~2% screen
+resolution. So 0.531 is the best of five mutually indistinguishable samples, a reasonable default,
+but it is not a measured optimum. A cautionary instance of the project's own rule: three points
+drew a peak that two more points dissolved.
+
+What does survive, solidly: **widening the floor from 0.781 is worth ~4.4%** (52.65 to 50.4-51.1),
+which is well outside the screen. Free: no extra bits, no runtime cost, pack-time only. Shipped as
+the default in ork-driver 1.0.159.
 
 **Invisible at the granularity we test.** `test_gptq` runs `group=32`, where the optimum is already
 inside the old grid and widening is byte-for-byte identical. The defect bound exactly where we ship
