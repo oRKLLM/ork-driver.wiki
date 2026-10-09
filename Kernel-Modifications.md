@@ -1213,6 +1213,17 @@ five commits unchanged plus five more that take `rk_iommu_force_reset()` out of 
 
 ### Build status of #390
 
+> **★ 2026-10-09 — #390 HAS NOW BEEN BOOTED, AND IT IS NOT SUFFICIENT.** Built on a second board
+> (`10.3.0.235`) as armbian + **exactly** these ten commits and nothing else, `orkd_dom_api` fails
+> **3/3** with six `switch iommu domain time out` + `rknpu_gem_object_create error`. The missing
+> piece is **Change 19 / `#patchB5`** below: #390 *clamps* the domain refcount at zero but cannot
+> **recover** a count that is already too high, so one leaked reference wedges every later switch and
+> every later allocation — the failure mode #390's own `rknpu_iommu_domain_put()` comment describes.
+> Porting B5 onto the series takes it to **PASS 3/3** with the reclaim observed firing. The runtime
+> testing recorded below was done on the armbian tree *carrying the full board state*, which silently
+> included B5 — which is why this never showed up before. Details, minimal 98-line patch and the two
+> honest limits: [Exp-2026-10-09](Exp-2026-10-09-PR390-Alone-Does-Not-Fix-The-Domain-Switch).
+
 `drivers/iommu/` and `drivers/rknpu/` compile against `develop-6.1` with no errors and no warnings,
 and a full `Image` links with `rk_iommu_switch_domain` / `rk_iommu_reprogram` correctly exported.
 It has **not** been booted on `develop-6.1` itself — the runtime testing was on the armbian 6.1 tree,

@@ -8,6 +8,27 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-10-09 (III) — PR #390 is missing reclaim-and-retry; found on a second board
+**Board** 10.3.0.235 (ROCK 5B+, NEW) · kernel `6.1.115-vendor-rk35xx-npu` = armbian + **exactly** PR #390's ten commits
+
+First time the clean upstreamable series has been **booted and exercised** rather than only compiled —
+`.236` could never show this, because it runs `#59` with ~49 extra hunks that silently include the fix.
+
+| arm | `ORKD_DOM_API` | domain-switch timeouts | recovery |
+|---|---|---|---|
+| PR #390 only | **FAIL 3/3** | 6 | none — device wedged for the rest of the boot |
+| PR #390 + `#patchB5` | **PASS 3/3** | 1 | `reclaim: no jobs in flight but refcount=2 -- forcing to 0` |
+
+The mechanism is in PR #390's own comment: a switch proceeds only when `iommu_domain_refcount` reads
+**exactly zero**, and the PR clamps the counter at zero but cannot *recover* a count already too
+high — so one leaked reference wedges every later switch and, via `rknpu_gem_object_create()`, every
+later allocation. `#patchB5` (Change 19) reaps the cores on timeout and, if nothing is in flight,
+forces the leaked count to zero and retries once. **98-line patch attached**, no debug counters.
+**Two limits kept explicit:** B5 treats the *symptom* — the leak itself is unexplained and still
+open; and a single isolated pass proves nothing, because `orkd_dom_api` passes on the **unpatched**
+kernel too when run alone on a fresh boot (the wedge is created by the preceding tests).
+→ [full writeup](Exp-2026-10-09-PR390-Alone-Does-Not-Fix-The-Domain-Switch)
+
 ### 2026-10-09 (II) — The fp16 K-slice win is a TIE end-to-end: ggml-ork never calls fp16
 **Board** 10.3.0.236 · kernel `6.1.115-vendor-rk35xx-fence` · ork-driver 1.0.160 → 1.0.165 · fork `e32561c79`
 
