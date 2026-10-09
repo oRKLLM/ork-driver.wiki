@@ -104,6 +104,40 @@ run writes a plain RTN pack while exiting 0. That flag explains every anomaly in
 | + promotion (hybrid prior) / RHT+GPTQ+promo | **48.81 / 48.78** | best |
 | **Q4_K_M target** | **37.12** | gap **1.31×** |
 
+**★ 2026-10-08, MIXED-RADIX ROTATION — 1.7% on seen text, 0.33% held-out. A null where it counts,
+and the clearest demonstration of why the held-out eval had to come first.**
+
+`b = K & -K`, so the FWHT was applied block-diagonally. At K=3072 (= 2¹⁰·3) that left `ffn_down` —
+the largest weight, carrying the top qerr — rotated only within three independent 1024-channel
+groups, unable to spread an outlier beyond its own third. Every other shape here is a power of two
+and already got a full-K rotation. Fixed by Kronecker: `R = Q₃ ⊗ H_b`, i.e. FWHT each block then a
+3-point orthogonal ACROSS blocks at each position, O(K·m). `ork_w4a4_rot_k`; `ORK_I4_NOKRON=1`
+reverts. Six call sites (3 weight-side, 3 activation-side) had to change in lockstep — a basis
+change silently corrupts if the two operands disagree.
+
+Verified before measuring: dot products preserved to 6.1e-05 over 3072 terms with planted outliers
+(so `⟨Ra,RW⟩ = ⟨a,W⟩` holds), and energy escaping block 0 went 0% → **66.7%**, the 2/3 a uniform
+3-way mix gives. An orthogonal transform that left the blocks independent would have passed the
+first check and changed nothing, which is why both were needed.
+
+| arm (same binary, same recipe, `ORK_I4_NOKRON` the only variable) | seen | held-out |
+|---|---|---|
+| block-diagonal (control) | 45.60 | 56.72 |
+| **Kronecker full-K** | **44.85** | **56.53** |
+| | −1.7% | −0.33% |
+
+**A five-fold divergence between seen and held-out.** The mechanism is clean: the rotation sets the
+basis GPTQ's Hessian is accumulated in, so better mixing gives a better-conditioned Hessian and a
+better fit TO THE CALIBRATION TEXT — and that extra fit is most of what fails to transfer. The
+transform does real work; the benefit is largely not generalisable. **Treat a seen-text gain as
+unproven from here on.**
+
+Also recorded, since it is awkward: the best held-out number remains `lad_d03` at **56.13**, built
+with the FIXED-16 clip grid. Self-tuning cost ~1% held-out (56.13 → 56.72) and Kronecker recovered
+a third of it (→ 56.53). All three are inside the ~2% screen and mutually indistinguishable, so
+self-tuning is not shown to be harmful — but it shipped on a "tie" measured on seen text, and on
+held-out it sits on the wrong side of that tie.
+
 **★★ 2026-10-08, HELD-OUT EVAL — the real gap is 1.27×, and every ladder number before this was
 measured with our method calibrated on the evaluation text.** Each arm calibrated GPTQ on
 `ppl_screen.txt` and then scored perplexity on the same text, while Q4_K_M never saw it. Four cells
