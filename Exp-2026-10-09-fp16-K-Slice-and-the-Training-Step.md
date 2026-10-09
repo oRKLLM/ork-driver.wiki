@@ -11,14 +11,20 @@ parameters, 4 A76 threads (`taskset -c 4-7`, `OMP_NUM_THREADS=4`).
 
 ## 1. The headline
 
-| | s/step | tok/s |
-|---|---|---|
-| baseline (this build line, same board/kernel/day) | 112.626 (sd 0.013) | 9.1 |
-| + fp16 K-slice, blocked weight tile, NEON host side | 73.240 (sd 0.025) | 14.0 |
-| + GDN chunk matmuls on the CPU | **44.968 (sd 0.016)** | **22.8** |
+| | s/step | tok/s | |
+|---|---|---|---|
+| baseline (this build line, same board/kernel/day) | 112.626 (sd 0.013) | 9.1 | |
+| + fp16 K-slice, blocked weight tile, NEON host side | 66.784 (sd 0.050) | 15.3 | 1.69x |
+| + GDN chunk matmuls on the CPU | 44.924 (sd 0.034) | 22.8 | 2.51x |
+| + `ORK_NPU_MC=1` (one NPU core — see §6) | **30.133 (sd 0.045)** | **34.0** | **3.74x** |
 
-**2.505x**, correctness unchanged at the fp16-operand level and the RMSNorm positive control still
-failing at 3.1e-1.
+Correctness unchanged at the fp16-operand level (worst spot-check gradient tensor 2.451e-03 against
+3.351e-03 before this work), the RMSNorm positive control still failing at 3.1e-1, and `make test`
+green on the board. The last row is an environment variable, not a library default — §6 says why.
+
+The two bottom rows are a within-sequence A/B and the **single-core arm ran FIRST**, i.e. from the
+position that eats mode entry, the first DMA and the page warm. It still won by 1.49x, which is well
+outside the ~1.13x arm-position bias this board is known for.
 
 A note on the baseline. The earlier r104 report quotes **140.67 s/step** for the same tree and the
 same fixture; rebuilt here with `cc -O2 -fopenmp -DWITH_NPU` it is **112.626 s/step** with a
@@ -116,6 +122,20 @@ below 64 Ki elements.
 contiguous in *both* operands — now one `memcpy` per row) and the K-slice accumulate (now NEON, with
 the first slice storing instead of accumulating into a known zero). Both bit-identical.
 
+### The one regression the K-slice caused — `orki_f16_bfull`
+
+Several fp16 paths run **one program per task** and therefore need the whole K as a single
+`[NT][K/32][16][32]` cube: the fused `ork_f16_mm_run_silu` (and the rsqrt LUT built on it in
+`npu/norm.c`), `ork_f16_mm_run_f16out`, and the stream/chain entries. All gated on `Sk==1`, which at
+the old K-slice meant `K<=2048` and at 1024 would mean `K<=1024` — silently **refusing** a range
+that used to work. `make test` caught it (`test_bmm` `[rsqrt-lut] run failed` at n=2048).
+
+`orki_f16_bfull` re-lays the slices into that cube once and caches it on the weight. It is **not**
+`w->Bbc`: Bbc concatenates whole slices, and the tile is N-tile-**major**, so slice *s*'s `nt` block
+does not follow slice *s−1*'s. The re-lay is one memcpy per `(nt, slice)`. `K<=1024` still takes the
+untouched `Sk==1` branch, so everything the suite already covered is byte-for-byte the old path, and
+the `Sk>1` branch is validated by the very case that caught the bug.
+
 ---
 
 ## 4. The host side: 51 s of scalar C
@@ -179,21 +199,25 @@ fp32 operands instead of fp16.
 
 ## 6. The split now, and what is left
 
-Per step, GDN on the CPU, steps 2..4 of a 4-step run (step 1 excluded as warm-up):
+Per step, GDN on the CPU, steps 2..4 of a 4-step run (step 1 excluded as warm-up). Both NPU core
+counts, since §6's finding makes the choice a real one:
 
-| | s | % |
+| | 3-core (default) | one core (`ORK_NPU_MC=1`) |
 |---|---|---|
-| NPU repack+run | 32.896 | 73.2 |
-| &nbsp;&nbsp;of which weight re-tile (repack) | 3.23 | |
-| &nbsp;&nbsp;of which submit+run | 29.65 | |
-| GDN chunk block, CPU (wall) | 3.862 | 8.6 |
-| rest (RMSNorm/SwiGLU/conv/gates/rope) | 3.255 | 7.2 |
-| host prep linear | 2.791 | 6.2 |
-| AdamW | 1.329 | 3.0 |
-| attention softmax | 0.337 | 0.8 |
-| cross-entropy | 0.302 | 0.7 |
-| host prep attention | 0.196 | 0.4 |
-| **total** | **44.968** | |
+| NPU repack+run | 32.896 (73.2%) | **18.083 (60.0%)** |
+| &nbsp;&nbsp;of which weight re-tile | 3.23 | 2.75 |
+| &nbsp;&nbsp;of which submit+run | 29.65 | 15.19 |
+| GDN chunk block, CPU (wall) | 3.862 | 3.843 |
+| rest (RMSNorm/SwiGLU/conv/gates/rope) | 3.255 | 3.238 |
+| host prep linear | 2.791 | 2.794 |
+| AdamW | 1.329 | 1.323 |
+| attention softmax | 0.337 | 0.338 |
+| cross-entropy | 0.302 | 0.296 |
+| host prep attention | 0.196 | 0.217 |
+| **total** | **44.924** | **30.133** |
+
+Everything outside the NPU bucket is identical between the two, as it must be — the only thing that
+changed is how the matmuls were dispatched.
 
 **The NPU is now 73% of the step and that is where the next work is.** Per class, per step:
 
@@ -214,8 +238,38 @@ three `pthread_create`/join per call, and — for `Sk==1` shapes, which is all o
 K-slice change: `K=2048..6144` now have `Sk=2..6` and so moved ONTO the parallel accumulate.)
 
 Attention is the extreme case: 19 GFLOP/s in-model against 237/277 standalone, 27.8 ms per call
-against 2.0 ms. This was already true before any of this work (5.71 s at baseline) and is the single
-clearest next lever. **Diagnosing it is library work and has not been done here.**
+against 2.0 ms. This was already true before any of this work (5.71 s at baseline).
+
+### And the cost is the multi-core colsplit itself
+
+`ORK_NPU_MC=1` caps the core budget at one, which for fp16 bypasses `ork_dyn_begin_colsplit`
+entirely and runs `orki_run`'s single-core loop. The same step, same tree, same board:
+
+| | s/step | tok/s | linear `run` | attention `run` |
+|---|---|---|---|---|
+| default, 3-core colsplit | 45.013 | 22.7 | 21.62 s / 214 GFLOP/s | 8.08 s / **19 GFLOP/s** |
+| **`ORK_NPU_MC=1`, one core** | **30.134** | **34.0** | 14.19 s / **325** | 1.03 s / **150** |
+
+**One core is 1.49x faster end to end than three, and 7.8x faster on attention.** The gradient table
+and the step-1 loss are IDENTICAL to the digit between the two (worst tensor 2.451e-03, loss |d|
+3.930e-05), and `--break rms` still fails at 3.120e-01 on both, so this is a cost result, not a
+correctness one — `test_f16colsplit` also still shows nc=3 == nc=1 bit-exact.
+
+Ruled out by measurement, not by reading: it is **not** an `ACT_RESET` (`ORK_DEBUG_RESET=1` over two
+full steps counts **zero**), **not** the mode-transition layer (`ork_npu_enter` returns at its
+`from==to` guard), **not** the weight re-tile (timed separately). What is left sits inside
+`ork_dyn_begin_colsplit` / `ork_dyn_end`: the A gather into `maf[0]`, three `pthread_create`/join per
+call, and — for `Sk==1`, which is all of attention and every `K<=1024` linear — the f32 output
+copy-back, which takes the **single-threaded** `ork_dyn_end` path because the per-core parallel
+accumulate is gated on `oSk > 1`; that path's own comment calls it "5-9x slower". A side effect of
+the K-slice change is that `K=2048..6144` now have `Sk=2..6` and so moved ONTO the parallel
+accumulate, which is part of why linear suffers less than attention.
+
+**The default was NOT changed.** One workload is not enough to flip a library-wide policy that
+ggml-ork and every other fp16 caller depends on, and the ratio must depend on per-call size —
+colsplit was built for, and validated on, far larger matmuls than a 1024x256x1024 attention tile.
+The finding is recorded so the next person measures `ORK_NPU_MC=1` before assuming three cores help
+on a many-small-fp16-matmul workload. Root-causing the fixed cost is the open item.
 
 Minor, measured, declined: the 36 CPU fallbacks are GDN `in_proj_a`/`in_proj_b` `dX`, whose
 contraction is 16 and fails `K%32`. Padding K to 32 with zero rows would be exact and would put them
@@ -258,14 +312,22 @@ win; the instrumentation to answer that question is in the harness (`cpu-fallbac
   15.5x on cross-entropy, the loss strictly closer to MLX, and reversible with one env var.
 - positive control `--break rms` still FAILS at **3.110e-01** (all-NPU) / **3.120e-01** (`--gdn cpu`),
   unchanged — the test did not go blind.
-- `make test` on the board: everything passes, including `test_f16_wide_k`, `test_f16_narrow_n`,
-  `test_f16colsplit`, `test_slice_f16` and `test_f16_load` (pack -> dump -> load bit-exact, which is
-  what proves pack and run agree on the new slice). The **`model` static golden had to be
-  regenerated**: the K-slice moves the fp32 K-partial accumulation, so the NPU output bytes change
-  by design — exactly the "deliberate output-changing edit" case the golden rule names. Its
-  CPU-vs-NPU tolerance check was unaffected (maxabs 0.001239 at ref 7.38 for NL=1, 0.02413 at 25.2
-  for NL=12). `tests/sbc_attest.txt` refreshed. The 56 dmesg lines during the suite are all
-  `RKNPU: soft reset` (deliberate per-call ACT_RESETs) — no `errno=110`, no "NOT dispatching".
+- `make test` on the board: **ALL TESTS PASSED**, including `test_f16_wide_k`, `test_f16_narrow_n`,
+  `test_f16colsplit`, `test_slice_f16`, `test_bmm` and `test_f16_load` (pack -> dump -> load
+  bit-exact, which is what proves pack and run agree on the new slice). `tests/sbc_attest.txt`
+  refreshed and verified against the committed tree. The 56 dmesg lines during the suite are all
+  `RKNPU: soft reset` (deliberate per-call ACT_RESETs) — **zero** non-reset fault/timeout/
+  not-dispatching lines.
+- The **`model` static golden had to be regenerated**: the K-slice moves the fp32 K-partial
+  accumulation, so the NPU output bytes change by design — exactly the "deliberate output-changing
+  edit" case the golden rule names. Its CPU-vs-NPU tolerance check was unaffected (maxabs 0.001239
+  at ref 7.38 for NL=1, 0.02413 at 25.2 for NL=12).
+- **`make test` also caught a real regression**, which is the point of it: `test_bmm`'s
+  `[rsqrt-lut]` at n=2048 started failing, and an A/B of that one test against the pre-change tree
+  (pre PASS / post FAIL) confirmed it was mine rather than the known int16-LUT flakiness. The fused
+  single-submit paths need the whole K as one tile and gated on `Sk==1`, which at the old K-slice
+  meant `K<=2048`; see §3's `orki_f16_bfull`. After the fix `[rsqrt-lut fused] OK M=8 n=2048
+  maxrel=0.0006`, identical to the pre-change arm.
 - Behaviour-preserving check on the final tree: moving `orki_f16_ks` into `f16/regcmd.c` and
   compacting the accumulate reproduced the gradient table and the loss to the digit
   (worst 2.451e-03, loss |d| 3.930e-05).
