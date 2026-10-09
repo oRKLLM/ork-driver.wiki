@@ -104,6 +104,28 @@ run writes a plain RTN pack while exiting 0. That flag explains every anomaly in
 | + promotion (hybrid prior) / RHT+GPTQ+promo | **48.81 / 48.78** | best |
 | **Q4_K_M target** | **37.12** | gap **1.31×** |
 
+**★★ 2026-10-08, HELD-OUT EVAL — the real gap is 1.27×, and every ladder number before this was
+measured with our method calibrated on the evaluation text.** Each arm calibrated GPTQ on
+`ppl_screen.txt` and then scored perplexity on the same text, while Q4_K_M never saw it. Four cells
+so the contamination is MEASURED rather than asserted — `ppl_screen.txt` is ~31733 tokens, both
+calibration (≤3072 rows) and eval (64×256) live in the first half, so the tail is genuinely unseen
+and same-distribution. 56 × 256-token windows throughout:
+
+| | SEEN | HELD-OUT | degradation |
+|---|---|---|---|
+| **ours W4A4** (t16x + damp 0.3) | 45.48 | **56.13** | ×1.234 |
+| **Q4_K_M** | 37.01 | **44.10** | ×1.192 |
+| **gap** | **1.229×** | **1.273×** | |
+
+**The contamination is real but modest.** Ours degrades more than the baseline, the direction
+fitting a Hessian on the eval text predicts — but the gap widens only 1.229× → 1.273×. Most of the
+seen→held-out jump is that the tail is simply harder, which a two-cell design would have blamed
+entirely on contamination. (Prediction before the run was ~1.35×; that over-feared it.)
+
+**Use 56.13 vs 44.10 — 1.27×, about 12 points — as the headline.** Relative orderings among the
+ladder arms stand; their absolute values carry this asterisk. Any future quantisation work here
+should calibrate and evaluate on disjoint text by default.
+
 **★ 2026-10-08, THE PLATEAU BROKE: the GPTQ clip grid was stopping above its optimum. R 52.65 → 50.42.**
 The MSE clip search tried 8 fractions, 1.000 down to 0.781. That floor sits ABOVE the optimum at
 per-row granularity — `ng==1` is every production shape here, one scale spanning all K, pinned by the
