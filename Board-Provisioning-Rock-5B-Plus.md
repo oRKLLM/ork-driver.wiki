@@ -164,7 +164,21 @@ not a misconfiguration.
 `.236`'s live device tree has `<0xf9 0xffff>` on all four — the gate removed. **That is a
 modification carried by `.236`'s custom kernel build, not a board difference**: the vendor DTSI and
 both stock Armbian DTBs ship the gating. So every "A76 @ 2.4 GHz" figure in this wiki was taken on a
-board with the speed bin overridden. Worth knowing; it was previously undocumented.
+board with the speed bin lifted.
+
+That change is already written up at
+[Kernel Modifications § A76 clusters unlocked to 2400 MHz](Kernel-Modifications) (2026-09-01) —
+read it, because it argues the case better than "override" does: all of 2304/2352/2400 specify the
+**same 1.00 V**, the rail already sits at 1.00 V against a 1.05 V ceiling, and RK3588's A76 is
+*specified* at 2.4 GHz, so the part was factory-conservative rather than incapable. The residual
+risk is timing closure on the individual die, which is what the sustained-load run tests.
+It also records that `.236`'s two clusters binned *differently* from each other (2304 and 2352) off
+identical DT tables — a clean demonstration that the gate is a live per-cluster PVTM measurement.
+
+**The difference here is the mechanism, not the change.** `.236` carries it as an edit to
+`rk3588s.dtsi`, i.e. compiled into the kernel image — which that page itself flags as the wrong
+packaging ("the correct form for an optional feature is a device tree overlay … opt-in, reversible
+by removing one line, and it survives kernel package upgrades"). `.235` uses the overlay form.
 
 ### Fix — a device-tree overlay (reversible, survives kernel updates)
 
@@ -264,9 +278,15 @@ needs a test that actually reaches the ceiling (concurrent CPU+NPU), not a singl
 
 ## Still outstanding on `.235`
 
-- **NPU driver patches.** `.235` runs the stock Armbian vendor kernel, so it has neither the rknpu
-  IOMMU domain-refcount fix nor NPU SRAM. The SRAM enabler is a *board DTS* edit and does **not**
-  carry over from the 5B — it must be re-applied against the 5B+ DTS.
+- **NPU driver patches.** `.235` runs the stock Armbian vendor kernel (`rknpu` is built **in**, not a
+  module, so this needs a full kernel build — RKNPU driver reports v0.9.8 and NPU SRAM is empty).
+  The target is the clean upstreamable series, `oRKLLM/rk3588-kernel` branch `rknpu-iommu-rework`
+  (PR #390) — **not** `.236`'s `#59` diagnostic tree, which carries ~49 numbered working-tree hunks
+  that exist in no branch. See [Kernel Modifications § Where the kernel work lives](Kernel-Modifications).
+- **SRAM enabler: probably skip.** It is explicitly optional, it was A/B'd on 2026-08-26 with **no
+  measurable effect** for our workload, and it costs the video decoders their SRAM. If it is ever
+  wanted on `.235`, do it as a `.dtbo` overlay (the mechanism is already set up here) rather than a
+  dtsi patch — which is what that page recommends and what `.236` does *not* do.
 - `.236`'s own `pvtm-volt-sel` is unread (no persistent journal, dmesg rolled). Worth capturing at
   its next natural reboot: if it is also `2`, that is direct evidence the 2400 override is safe on
   sibling silicon rather than a lucky bin.
