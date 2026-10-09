@@ -8,6 +8,40 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-10-09 (II) — The fp16 K-slice win is a TIE end-to-end: ggml-ork never calls fp16
+**Board** 10.3.0.236 · kernel `6.1.115-vendor-rk35xx-fence` · ork-driver 1.0.160 → 1.0.165 · fork `e32561c79`
+
+`ork_bench` on `qwen3-1.7b-f16.gguf` (P=128/G=32/ubatch=128, 3 reps, warm, governors verified, new
+arm run **first** i.e. disadvantaged):
+
+| arm | prefill tok/s | decode tok/s |
+|---|---|---|
+| 1.0.165 (with the K-slice fix) | **192.98** | **6.19** |
+| 1.0.160 | 192.23 | 6.20 |
+
++0.4% / −0.2% — inside the ~2% screen and far below the arm-position bias band. **A tie.** The
+reason is dispatch, not the fix: `ORK_PROFILE` shows `run_i8: 501 calls` and nothing else, because
+**ggml-ork routes even an f16 GGUF through the int8 datapath**, so `ork_f16_mm_*` is never reached.
+The 2.3–5.0× measured on fp16 shapes in isolation is real but lives in the training path, not here.
+The bump is therefore *safe and neutral*. Caveat recorded: ork-driver has no fp16 profile counter, so
+"zero fp16 calls" is an absent line rather than a measurement — hence the timing A/B was run anyway.
+→ [full writeup](Exp-2026-10-09-fp16-K-Slice-Is-Inert-On-The-Inference-Path)
+
+### 2026-10-09 (I) — fp16 K-slice at 1024: a full training step 3.74× faster
+**Board** 10.3.0.236 · kernel `6.1.115-vendor-rk35xx-fence` · ork-driver PR #25
+
+`orki_f16_sched`'s window is `[128,2048)` and the SoC's fp16 K-slice was **2048**, so *every* full
+fp16 K-slice landed on `sched=0`, whose M-cap is one CBUF bank of activations — **8 rows**. A submit
+re-streams its whole weight slice regardless of row count, so a tied head's dX issued 15616 submits
+× 4 MB = **64 GB** of weight DMA (64 GB / 7.9 s = 8.3 GB/s, exactly the single-core DRAM
+weight-stream rate). Slicing at 1024 gives **65.9 → 330.5 GFLOP/s (5.01×)** on that shape, 2.3–2.5×
+at ordinary K, with three `Sk=1` controls flat at 1.00–1.01×. Full Qwen3.5-0.8B training step
+**112.626 → 30.133 s (3.74×)**, 9.1 → 34.0 tok/s, worst gradient tensor *improving* 3.351e-03 →
+2.451e-03. Also recorded there, and **not** acted on: the fp16 multi-core colsplit is a net loss on
+that workload (one core 1.49× faster than three; a fixed ~24 ms/call on the 3-core path, located but
+not root-caused).
+→ [full writeup](Exp-2026-10-09-fp16-K-Slice-and-the-Training-Step)
+
 ### 2026-10-08 (II) — A legitimate W4A4 output equal to the doorbell seed is not a dropped round
 **Board** 10.3.0.236 · kernel `6.1.115-vendor-rk35xx-fence` · ork-driver PR #15
 
