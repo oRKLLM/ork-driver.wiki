@@ -256,16 +256,47 @@ win; the instrumentation to answer that question is in the harness (`cpu-fallbac
   fp16-level noise, on a tensor whose own max|g| is 2.95e-03. Everything here is one band, and the
   config that actually gets recommended is the best of the lot. Keeping the NEON forms is the call:
   15.5x on cross-entropy, the loss strictly closer to MLX, and reversible with one env var.
-- positive control `--break rms` still FAILS at **3.110e-01**, unchanged — the test did not go blind.
-- `make test` re-run on the board; `tests/sbc_attest.txt` refreshed.
+- positive control `--break rms` still FAILS at **3.110e-01** (all-NPU) / **3.120e-01** (`--gdn cpu`),
+  unchanged — the test did not go blind.
+- `make test` on the board: everything passes, including `test_f16_wide_k`, `test_f16_narrow_n`,
+  `test_f16colsplit`, `test_slice_f16` and `test_f16_load` (pack -> dump -> load bit-exact, which is
+  what proves pack and run agree on the new slice). The **`model` static golden had to be
+  regenerated**: the K-slice moves the fp32 K-partial accumulation, so the NPU output bytes change
+  by design — exactly the "deliberate output-changing edit" case the golden rule names. Its
+  CPU-vs-NPU tolerance check was unaffected (maxabs 0.001239 at ref 7.38 for NL=1, 0.02413 at 25.2
+  for NL=12). `tests/sbc_attest.txt` refreshed. The 56 dmesg lines during the suite are all
+  `RKNPU: soft reset` (deliberate per-call ACT_RESETs) — no `errno=110`, no "NOT dispatching".
+- Behaviour-preserving check on the final tree: moving `orki_f16_ks` into `f16/regcmd.c` and
+  compacting the accumulate reproduced the gradient table and the loss to the digit
+  (worst 2.451e-03, loss |d| 3.930e-05).
 
 ## 8. Reproducing
 
+On the board, in an ork-driver checkout, with the MLX fixture at `$F`:
+
+```sh
+make -j8 libork_npu.a f16_mm_rows_probe
+cc -O2 -fopenmp -DWITH_NPU -Iinclude -Isrc -Itools -o tte tools/train_tiny_e2e.c libork_npu.a -lm -pthread
+
+# one shape, alone, fp64 reference on sampled rows + a wrong-column control that must FAIL
+sudo tools/util/npu_guard.sh -- timeout -s TERM 600 \
+     env OMP_NUM_THREADS=4 taskset -c 4-7 ./f16_mm_rows_probe 1024 248320 1024 3
+
+# the step: correctness, then the positive control, then timing
+sudo tools/util/npu_guard.sh -- timeout -s TERM 3600 env OMP_NUM_THREADS=4 \
+     taskset -c 4-7 ./tte $F --all npu --gdn cpu --scale 1 --cpufast --noemu --steps 0
+sudo tools/util/npu_guard.sh -- timeout -s TERM 3600 env OMP_NUM_THREADS=4 \
+     taskset -c 4-7 ./tte $F --all npu --gdn cpu --scale 1 --cpufast --noemu --steps 0 --break rms
+sudo tools/util/npu_guard.sh -- timeout -s TERM 3600 env OMP_NUM_THREADS=4 \
+     taskset -c 4-7 ./tte $F --all npu --gdn cpu --scale 1 --cpufast --nocheck --noemu --steps 4
+
+# A/B the library change against itself
+... env ORK_F16_KTILE=2048 ...           # the old 2048 K-slice
+# A/B the host numerics
+... env ORK_CE_REF=1 ORK_RMS_REF=1 ...   # libm-double cross-entropy + scalar RMSNorm-backward dot
 ```
-# board, ~/train-e2e/r105
-./bld.sh                       # library + tte + f16probe
-./probe.sh shapes.txt          # per-shape rates, each alone, with controls
-./runstep.sh <tag> 4 --all npu --gdn cpu --scale 1 --cpufast --nocheck --noemu
-```
-All NPU work goes through `sudo tools/util/npu_guard.sh -- timeout -s TERM <s> <cmd>`; faults are
-counted by dmesg **timestamp** after each run's start, never by line count.
+
+Every NPU run goes through `sudo tools/util/npu_guard.sh -- timeout -s TERM <s> <cmd>` (the guard
+holds an flock for the command's lifetime, so check-and-launch is not a race), governors are verified
+before timing, and kernel faults are counted by dmesg **timestamp** after each run's start — never by
+line count, because the ring rotates.
