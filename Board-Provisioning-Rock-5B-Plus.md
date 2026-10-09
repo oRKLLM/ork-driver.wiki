@@ -1,0 +1,272 @@
+# Board Provisioning — Radxa ROCK 5B+ (10.3.0.235)
+
+How the second RK3588 board was brought up to the project's
+[benchmark standard](Benchmark-Standards-and-Methodology) (`performance` governors, DDR and A76 at
+their rated clocks). Two things were missing out of the box and **neither is a kernel problem** —
+one lives in the bootloader, one in the device tree.
+
+Sibling page: [Kernel Modifications](Kernel-Modifications), which covers the *other* board
+(`10.3.0.236`) and its NPU-specific kernel patches.
+
+| | `.236` (ROCK 5B, reference) | `.235` (ROCK 5B+) before | `.235` after |
+|---|---|---|---|
+| DDR type | LPDDR4X | LPDDR5 | LPDDR5 |
+| DDR clock | 2112 MHz | **no `dmc` device at all** | **2400 MHz** |
+| A76 max | 2400 MHz | 2304 MHz | **2400 MHz** |
+| BL31 | rkbin | upstream TF-A | rkbin v1.56 |
+| OS / root | Armbian, custom kernel | Armbian `6.1.115-vendor-rk35xx`, NVMe | unchanged |
+
+`.235` is therefore **+13.6% DDR clock** over `.236` and matched on A76. The two boards are *not*
+interchangeable for measurement — see "Comparability" at the bottom.
+
+---
+
+## Part 1 — DDR DVFS (the `dmc` devfreq device was absent)
+
+### Symptom
+
+`/sys/class/devfreq/` contained only `fb000000.gpu` and `fdab0000.npu`. No `dmc`, so no way to pin
+the DDR governor — step 3 of the benchmark standard was simply unperformable. Boot log:
+
+```
+rockchip-dmc dmc: current ATF version 0x0
+rockchip-dmc dmc: trusted firmware unsupported, please update
+```
+
+### Root cause
+
+DDR DVFS on RK3588 is **not** done by the kernel. The `rockchip-dmc` driver asks BL31 to retrain the
+DRAM through a Rockchip-private SIP interface. Armbian's `rock-5b-plus` U-Boot package is built from
+mainline U-Boot **v2026.04** with **upstream TF-A** as BL31, and upstream TF-A does not implement
+that interface. So the driver's version probe returns `0x0` and it disables itself.
+
+This was confirmed by symbol presence, not inferred. Comparing the flashed SPI against a rebuild:
+
+| symbol | Armbian's stock SPI | rebuild with rkbin BL31 |
+|---|---|---|
+| `rockchip_plat_sip_handler` | 1 | 1 |
+| `ddr_plat_smc_handler` | **0** | 1 |
+| `ddr_round_rate` | **0** | 1 |
+| `dfs DDR fsp_params` | **0** | 1 |
+| `DDR_MCU init status error` | **0** | 1 |
+
+Upstream TF-A has the generic Rockchip SIP *dispatcher* but none of the DDR services behind it —
+exactly the shape of failure the `0x0` version probe reports.
+
+> **Do not use the FIT node name as the discriminator.** U-Boot's binman labels the BL31 slot
+> `tfa-bl31` regardless of which file you feed it, so that string is present in *both* images. The
+> blobs are told apart by the rkbin version string (`bl31-v1.56`) and by the DDR SIP symbols above.
+
+### Fix — rebuild U-Boot with rkbin BL31
+
+Armbian's `rockchip64_common.inc` already names the right DDR blob; the defect is that
+`UBOOT_TARGET_MAP` passes a bare `BL31=bl31.elf`, i.e. Armbian's own upstream-TF-A build. Rebuilding
+the same U-Boot tag from Armbian's own `.config`, substituting rkbin's BL31, is enough.
+
+Build natively on the board — no cross toolchain needed (gcc 14.2, dtc 1.7.2, ~47 s on 8 cores):
+
+```sh
+sudo apt-get install -y gcc make bison flex libssl-dev device-tree-compiler \
+                        python3-dev python3-setuptools swig python3-pyelftools
+mkdir -p ~/ubuild && cd ~/ubuild
+git clone --depth 1 -b v2026.04 https://github.com/u-boot/u-boot.git
+git clone --depth 1 https://github.com/rockchip-linux/rkbin.git
+
+cd u-boot
+# Armbian's exact config, straight from the installed package — do not guess a defconfig
+cp /usr/lib/linux-u-boot-vendor-rock-5b-plus/u-boot-config-target-1 .config
+make olddefconfig
+
+R=$HOME/ubuild/rkbin
+make -j8 BL31=$R/bin/rk35/rk3588_bl31_v1.56.elf \
+         ROCKCHIP_TPL=$R/bin/rk35/rk3588_ddr_lp4_2112MHz_lp5_2400MHz_v1.24.bin
+# -> u-boot-rockchip-spi.bin   (2,185,216 B; RKNS idbloader magic at 0x8000)
+```
+
+Notes:
+
+- **No Armbian board patches exist for `rock-5b-plus`** (only generic rk3588 ones), so a vanilla
+  v2026.04 build from Armbian's `.config` is faithful to what the package would have produced.
+- Armbian pins BL31 v1.48 / ddrbin v1.20; rkbin HEAD (`3e288fe`, 2026-06-26) no longer carries those,
+  so the newer vendor-matched pair v1.56 / v1.24 was used. rkbin's own compatibility string
+  (`current trust bl31 need match with loader ddr bin V1.13 or newer`) is satisfied. The stock SPI
+  image self-reports `DDR … fwver: v1.20`; the rebuild reports `v1.24` and `bl31-v1.56`.
+- **The DDR blob auto-detects the memory type.** `rk3588_ddr_lp4_2112MHz_lp5_2400MHz` means
+  *LPDDR4 → 2112, LPDDR5 → 2400*; one blob serves both. This is why the 5B+ reaches 2400 and the 5B
+  does not — the blob is the same, the DRAM is not. **Do not read a DDR frequency off the DT OPP
+  table**: `/proc/device-tree/dmc-opp-table` is SoC-generic and lists frequencies the board will
+  never run (reading 2750 MHz there led to a wrong LPDDR5-speed guess early in this work).
+- `tee-os` (OP-TEE) is reported missing by binman — **ignore it**. Neither board runs OP-TEE
+  (no `/dev/tee*`, no `/sys/bus/tee`), and `.236`'s DDR DVFS works regardless. BL31 logs
+  `BL31: BL32 initialization failed` and continues.
+
+### Flashing
+
+```sh
+# BACK UP FIRST, and copy the backup OFF the board — if it won't boot you can't fetch it later
+mkdir -p ~/spi-backup
+sudo dd if=/dev/mtd0 of=~/spi-backup/mtd0-original-$(date +%Y%m%d).img bs=1M
+# ... scp it to a workstation now ...
+
+sudo apt-get install -y mtd-utils        # binaries land in /usr/sbin, not on the user PATH
+sudo /usr/sbin/flashcp -v u-boot-rockchip-spi.bin /dev/mtd0
+sudo dd if=/dev/mtd0 bs=1 count=$(stat -c%s u-boot-rockchip-spi.bin) of=/tmp/readback.bin
+sha256sum /tmp/readback.bin u-boot-rockchip-spi.bin    # must match
+sudo reboot
+```
+
+`mtd0` is 16 MB with a 4 KB erase size. The new image (2,185,216 B) fully covers the old image's
+data extent (2,119,679 B), so no stale tail is left behind and a whole-chip erase is unnecessary.
+`flashcp -v` verifies as it writes; the independent `dd` + `sha256sum` readback is a second check
+worth doing anyway.
+
+### Verification
+
+```
+rockchip-dmc dmc: current ATF version 0x100      <- was 0x0
+/sys/class/devfreq/dmc/available_frequencies: 534000000 1320000000 1968000000 2400000000
+/sys/class/devfreq/dmc/cur_freq:              2400000000
+```
+
+### Recovery
+
+- SPI backup: `~/spi-backup/mtd0-original-20261009.img` on the board **and**
+  `~/spi-backup-235/` on the Mac (sha256 `f13c22d2…`). Restore with the same `flashcp`.
+- If it does not boot at all: maskrom + `rkdeveloptool` with an `rk3588_spl_loader` from rkbin.
+  **This needs physical access** — there is no remote recovery from a format-valid bootloader that
+  hangs, because the BootROM only falls through to SD/USB when the SPI image is *invalid*. Weigh
+  that before flashing a board you cannot reach.
+
+---
+
+## Part 2 — A76 capped at 2304 MHz (PVTM speed-bin gating)
+
+### Mechanism
+
+The OPP *frequencies* are identical on both boards; the gate is the **second cell of
+`opp-supported-hw`**, which is a `pvtm-volt-sel` mask. At boot the kernel measures the die's PVTM
+ring oscillator, derives `pvtm-volt-sel`, and enables an OPP only if `(1 << pvtm-volt-sel)` matches.
+
+Stock values — identical in Rockchip's vendor `rk3588s.dtsi` *and* in Armbian's shipped
+`rk3588-rock-5b.dtb` and `rk3588-rock-5b-plus.dtb`:
+
+```
+opp-2256000000   opp-supported-hw = <0xf9 0x13>;   /* volt-sel 0,1,4 */
+opp-2304000000   opp-supported-hw = <0xf9 0x24>;   /* volt-sel 2,5   */
+opp-2352000000   opp-supported-hw = <0xf9 0x48>;   /* volt-sel 3,6   */
+opp-2400000000   opp-supported-hw = <0xf9 0x80>;   /* volt-sel 7     */
+```
+
+`.235` reports `pvtm-volt-sel=2` on both A76 clusters (`cpu4`, `cpu6`; `bin=0`, `leakage=7`), so only
+`0x24` matches and cpufreq tops out at **2304 MHz**. That is Rockchip's binning working as designed,
+not a misconfiguration.
+
+`.236`'s live device tree has `<0xf9 0xffff>` on all four — the gate removed. **That is a
+modification carried by `.236`'s custom kernel build, not a board difference**: the vendor DTSI and
+both stock Armbian DTBs ship the gating. So every "A76 @ 2.4 GHz" figure in this wiki was taken on a
+board with the speed bin overridden. Worth knowing; it was previously undocumented.
+
+### Fix — a device-tree overlay (reversible, survives kernel updates)
+
+Patching the DTB in place gets overwritten by the next kernel package; an overlay does not.
+
+`/boot/overlay-user/rk3588-a76-2400.dts`:
+
+```dts
+/dts-v1/;
+/plugin/;
+
+&{/cluster1-opp-table/opp-2256000000} { opp-supported-hw = <0xf9 0xffff>; };
+&{/cluster1-opp-table/opp-2304000000} { opp-supported-hw = <0xf9 0xffff>; };
+&{/cluster1-opp-table/opp-2352000000} { opp-supported-hw = <0xf9 0xffff>; };
+&{/cluster1-opp-table/opp-2400000000} { opp-supported-hw = <0xf9 0xffff>; };
+&{/cluster2-opp-table/opp-2256000000} { opp-supported-hw = <0xf9 0xffff>; };
+&{/cluster2-opp-table/opp-2304000000} { opp-supported-hw = <0xf9 0xffff>; };
+&{/cluster2-opp-table/opp-2352000000} { opp-supported-hw = <0xf9 0xffff>; };
+&{/cluster2-opp-table/opp-2400000000} { opp-supported-hw = <0xf9 0xffff>; };
+```
+
+```sh
+dtc -@ -I dts -O dtb -o rk3588-a76-2400.dtbo rk3588-a76-2400.dts
+
+# dry-run the merge and diff it BEFORE touching boot — should be exactly 8 property changes
+cp /boot/dtb/rockchip/rk3588-rock-5b-plus.dtb /tmp/base.dtb
+fdtoverlay -i /tmp/base.dtb -o /tmp/merged.dtb rk3588-a76-2400.dtbo
+dtc -I dtb -O dts -o /tmp/base.dts /tmp/base.dtb
+dtc -I dtb -O dts -o /tmp/merged.dts /tmp/merged.dtb
+diff /tmp/base.dts /tmp/merged.dts
+
+sudo mkdir -p /boot/overlay-user
+sudo cp rk3588-a76-2400.dtbo /boot/overlay-user/
+echo "user_overlays=rk3588-a76-2400" | sudo tee -a /boot/armbianEnv.txt
+sudo reboot
+```
+
+Armbian's `/boot/boot.cmd` applies `user_overlays` and, on `fdt apply` failure, **reloads the
+original DT** — so a malformed overlay degrades to the stock boot rather than bricking it.
+
+### Result and stability
+
+```
+scaling_available_frequencies: ... 2208000 2256000 2304000 2352000 2400000
+cpuinfo_max_freq:              2400000
+```
+
+`opp-microvolt` is `1000000` for all four of these OPPs, so the override **does not raise voltage** —
+it asks a lower-binned die for 2400 MHz at the same 1.0 V. That must be load-tested, and the failure
+mode to look for is a *wrong answer*, not a hang:
+
+```sh
+taskset -c 4-7 stress-ng --cpu 4 --cpu-method all --verify --metrics-brief --timeout 300
+```
+
+Result on `.235`: **4 passed / 0 failed**, 256,338 bogo-ops, held 2400 MHz for the full 300 s, peak
+62 °C (throttle is 85 °C), no throttling/MCE/oops in `dmesg`. Treat that as sufficient for
+provisioning, not as a proof of long-run stability at this bin.
+
+**To revert:** remove the `user_overlays=` line from `/boot/armbianEnv.txt` and reboot.
+
+---
+
+## Governor persistence
+
+Governors reset on every reboot, which has silently invalidated measurements before. `.235` now
+pins them at boot via `/etc/systemd/system/ork-governors.service`:
+
+```ini
+[Unit]
+Description=Pin RK3588 DDR + A76 governors to performance (ork-driver benchmark standard)
+After=multi-user.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c "echo performance > /sys/class/devfreq/dmc/governor"
+ExecStart=/bin/sh -c "for c in 4 5 6 7; do echo performance > /sys/devices/system/cpu/cpu$c/cpufreq/scaling_governor; done"
+[Install]
+WantedBy=multi-user.target
+```
+
+`.236` has no equivalent — governors there are still set by hand.
+
+---
+
+## Comparability
+
+**Results from `.235` and `.236` are not directly comparable.** They differ in DDR type (LPDDR5 2400
+vs LPDDR4X 2112), kernel (stock Armbian vendor vs the patched tree in
+[Kernel Modifications](Kernel-Modifications) — NPU SRAM enabler + rknpu IOMMU refcount fix), and
+bootloader. Record `uname -r`, the DDR clock and the board IP with any number that matters.
+
+A STREAM-style triad does **not** distinguish the two memory systems — it saturates at ~22 GB/s on
+both because it is CPU-bound, well under the ~30 GB/s DRAM ceiling measured in
+[Exp-2026-09-05](Exp-2026-09-05-Session-Findings). Any claim that `.235` has more usable bandwidth
+needs a test that actually reaches the ceiling (concurrent CPU+NPU), not a single-engine triad.
+
+## Still outstanding on `.235`
+
+- **NPU driver patches.** `.235` runs the stock Armbian vendor kernel, so it has neither the rknpu
+  IOMMU domain-refcount fix nor NPU SRAM. The SRAM enabler is a *board DTS* edit and does **not**
+  carry over from the 5B — it must be re-applied against the 5B+ DTS.
+- `.236`'s own `pvtm-volt-sel` is unread (no persistent journal, dmesg rolled). Worth capturing at
+  its next natural reboot: if it is also `2`, that is direct evidence the 2400 override is safe on
+  sibling silicon rather than a lucky bin.

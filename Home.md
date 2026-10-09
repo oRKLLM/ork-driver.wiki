@@ -48,6 +48,12 @@ and why the driver is shaped this way*.
   craters ork-driver decode ~40× via CPU big-core scheduling (NOT NPU contention), and the affinity fix.
 - **[Heterogeneous Serving & Scheduling](Heterogeneous-Serving-and-Scheduling)** — design for
   splitting prefill/decode across NPU/GPU/CPU and multiplexing workloads (mechanism vs policy).
+- **[Board Provisioning — ROCK 5B+](Board-Provisioning-Rock-5B-Plus)** — bringing a second RK3588
+  board (`.235`) to the benchmark standard: why Armbian's upstream-TF-A BL31 leaves it with *no*
+  `dmc` devfreq at all (and the rkbin-BL31 rebuild that fixes it — LPDDR5 trains to 2400 MHz), and
+  the PVTM speed-bin gate that caps the A76 at 2304 MHz (and the DT overlay that lifts it). Also
+  records that `.236` carries that same gate **overridden** — so every "A76 @ 2.4 GHz" figure in
+  this wiki was taken on a bin-overridden board.
 - **[Recording Investigation Notes](Recording-Investigation-Notes)** — how to add findings here.
 - **[Robustness & Defensive Guards](Robustness-and-Defensive-Guards)** — userspace protection layers (memory overlap, register sanitization) to prevent IOMMU page faults and hardware wedges.
 - **[Fuzzing & Dynamic Tracing](Fuzzing-and-Dynamic-Tracing)** — our structural exploration framework: dynamic tracing, memory mappings, and automated differential testing on the NPU silicon.
