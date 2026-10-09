@@ -1,0 +1,98 @@
+diff --git a/drivers/rknpu/rknpu_iommu.c b/drivers/rknpu/rknpu_iommu.c
+index a2e6b19a6ae4..215ba882d6e2 100644
+--- a/drivers/rknpu/rknpu_iommu.c
++++ b/drivers/rknpu/rknpu_iommu.c
+@@ -600,6 +600,21 @@ int rknpu_iommu_switch_domain(struct rknpu_device *rknpu_dev, int domain_id)
+ 	return ret;
+ }
+ 
++/*
++ * A domain switch waits for iommu_domain_refcount to read zero. One leaked
++ * reference therefore wedges the device permanently: every later switch burns
++ * its full RKNPU_SWITCH_DOMAIN_WAIT_TIME_MS and fails, and because
++ * rknpu_gem_object_create() switches domains, every later allocation fails too.
++ * On a timeout, reap whatever is still held by the cores and, if nothing is
++ * actually in flight, treat the residual count as leaked and retry once.
++ */
++static unsigned int rknpu_dom_reclaim = 1;
++module_param_named(dom_reclaim, rknpu_dom_reclaim, uint, 0644);
++MODULE_PARM_DESC(dom_reclaim,
++		 "reclaim a leaked IOMMU domain reference on switch timeout (default 1)");
++
++void rknpu_reap_all_cores(struct rknpu_device *rknpu_dev);
++
+ int rknpu_iommu_domain_get_and_switch(struct rknpu_device *rknpu_dev,
+ 				      int domain_id)
+ {
+@@ -607,6 +622,7 @@ int rknpu_iommu_domain_get_and_switch(struct rknpu_device *rknpu_dev,
+ 		msecs_to_jiffies(RKNPU_SWITCH_DOMAIN_WAIT_TIME_MS);
+ 	unsigned long start = jiffies;
+ 	int ret = -EINVAL;
++	int reclaimed = 0;
+ 
+ 	while (true) {
+ 		mutex_lock(&rknpu_dev->domain_lock);
+@@ -640,6 +656,42 @@ int rknpu_iommu_domain_get_and_switch(struct rknpu_device *rknpu_dev,
+ 				rknpu_dev->dev,
+ 				"switch iommu domain time out, failed to switch iommu domain, id: %d\n",
+ 				domain_id);
++
++			if (rknpu_dom_reclaim && !reclaimed) {
++				unsigned long f;
++				int k, busy = 0;
++
++				reclaimed = 1;
++				rknpu_reap_all_cores(rknpu_dev);
++
++				spin_lock_irqsave(&rknpu_dev->irq_lock, f);
++				for (k = 0; k < rknpu_dev->config->num_irqs; k++)
++					if (rknpu_dev->subcore_datas[k].job)
++						busy++;
++				spin_unlock_irqrestore(&rknpu_dev->irq_lock, f);
++
++				if (!busy) {
++					int rc = atomic_read(
++						&rknpu_dev->iommu_domain_refcount);
++
++					if (rc != 0) {
++						LOG_DEV_ERROR(
++							rknpu_dev->dev,
++							"reclaim: no jobs in flight but refcount=%d -- forcing to 0\n",
++							rc);
++						atomic_set(&rknpu_dev->iommu_domain_refcount,
++							   0);
++					}
++					start = jiffies;
++					continue;
++				}
++
++				LOG_DEV_ERROR(
++					rknpu_dev->dev,
++					"reclaim: %d job(s) survived the reap -- cannot release the domain\n",
++					busy);
++			}
++
+ 			return -EINVAL;
+ 		}
+ 	}
+diff --git a/drivers/rknpu/rknpu_job.c b/drivers/rknpu/rknpu_job.c
+index fc0d245802bc..b46248a0e139 100644
+--- a/drivers/rknpu/rknpu_job.c
++++ b/drivers/rknpu/rknpu_job.c
+@@ -793,6 +793,16 @@ static void rknpu_job_timeout_clean(struct rknpu_device *rknpu_dev,
+ 	}
+ }
+ 
++void rknpu_reap_all_cores(struct rknpu_device *rknpu_dev)
++{
++	uint32_t mask = 0;
++	int i;
++
++	for (i = 0; i < rknpu_dev->config->num_irqs; i++)
++		mask |= rknpu_core_mask(i);
++	rknpu_job_timeout_clean(rknpu_dev, mask);
++}
++
+ static int rknpu_submit(struct rknpu_device *rknpu_dev,
+ 			struct rknpu_submit *args)
+ {

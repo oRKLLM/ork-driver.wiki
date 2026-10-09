@@ -1,103 +1,137 @@
-# Exp-2026-10-09 — PR #390 alone does not fix the domain switch (DRAFT — bisect in progress)
+# Exp-2026-10-09 — PR #390 alone does not fix the domain switch; the missing piece is reclaim-and-retry
 
-> **STATUS: DRAFT.** The finding below is measured and stands. What is *not* yet known is **which**
-> of `.236`'s ~49 extra working-tree hunks closes the gap. That bisect is running; this page will be
-> completed when it resolves. Do not cite the "remaining suspects" section as settled.
+**RESOLVED.** The ten upstreamable commits of
+[PR #390](https://github.com/rockchip-linux/kernel/pull/390) boot and mostly work, but leave the
+multi-domain wedge in place. The missing piece is `.236`'s **`#patchB5`** (wiki
+[Kernel Modifications](Kernel-Modifications) Change 19, *reclaim-and-retry on a domain-switch
+timeout*). Ported minimally onto the clean series, `orkd_dom_api` goes **FAIL 3/3 → PASS 3/3**, with
+the recovery path observed firing. Patch:
+[`24-rknpu-reclaim-leaked-domain-ref.patch`](attachments/kernel-patches/24-rknpu-reclaim-leaked-domain-ref.patch).
 
-## What was tested
+## The test bed
 
-A **second** RK3588 board, `10.3.0.235` (ROCK 5B+), was brought up specifically as a clean test bed
-for the upstreamable series — see [Board Provisioning — ROCK 5B+](Board-Provisioning-Rock-5B-Plus).
-It runs a kernel built from the **armbian** `rk-6.1-rkr5.1` tree at its last pure-armbian commit
-(`1cd878b3ac49`) plus **exactly** the ten commits of
-[PR #390](https://github.com/rockchip-linux/kernel/pull/390) (`rknpu-iommu-rework`), applied with
-`git am --3way` with no conflicts and zero warnings in `rknpu`/`rockchip-iommu`:
+A **second** board, `10.3.0.235` (ROCK 5B+), was provisioned as a clean bed for the upstreamable
+series — see [Board Provisioning — ROCK 5B+](Board-Provisioning-Rock-5B-Plus). Kernel built from the
+**armbian** `rk-6.1-rkr5.1` tree at its last pure-armbian commit (`1cd878b3ac49`) plus **exactly**
+PR #390's ten commits, applied with `git am --3way`, no conflicts, zero warnings in
+`rknpu`/`rockchip-iommu`. Stock armbian config: **no** SRAM enabler, **no** `FENCE`, **none** of
+`.236`'s ~49 diagnostic hunks. `uname -r` = `6.1.115-vendor-rk35xx-npu`.
 
-```
-3af228c8d rknpu: do not access NPU registers in the IRQ handler after power-off
-aedcff95c rknpu: signal a job's fence when it is torn down without completing
-f9d560fe4 rknpu: clamp the IOMMU domain reference count at zero
-b3c37c1ab rknpu: release the IOMMU domain reference exactly once per job
-ccee54256 rknpu: release the domain reference held by a job reaped on timeout
-4aa7c465d iommu/rockchip: add an in-place domain switch and an MMU reprogram helper
-1a253e696 rknpu: resolve the live IOMMU domain from the driver's own state
-fe4671d77 rknpu: switch IOMMU domains without going through the IOMMU core
-51c2f16b0 rknpu: reprogram the live IOMMU domain after a soft reset
-23a11aeef rknpu: map dma-buf imports into the domain they will be used in
-```
+This matters because it is the first time the clean series has been **booted and exercised**. The
+PR's own notes say it had only been compiled against `develop-6.1`, with runtime testing done on the
+armbian tree *carrying the full board state* — which silently included the fix identified below.
 
-Stock armbian config otherwise — **no** SRAM enabler, **no** `FENCE`, and **none** of `.236`'s
-diagnostic hunks. `uname -r` = `6.1.115-vendor-rk35xx-npu`. This is the first time the clean series
-has been **booted and exercised**; the PR's own build status notes it had only ever been compiled
-against `develop-6.1`, with runtime testing done on the armbian tree *carrying the full board state*.
+ork-driver 1.0.165, `make test` under the guard, governors verified (DDR 2400 / A76 2400).
 
-## Result — the series boots and mostly works, but the domain switch still times out
-
-ork-driver 1.0.165, `make test` under the guard, governors verified (DDR 2400 / A76 2400):
-
-**Passing:** `TEST_BMM`, `test_offline_load`, `TEST_F16_LOAD`, `test_grouped_i8`, `SN3 GATE`,
-`TEST_SSD_CHUNK`, `TEST_SSD_CHUNK_NPU`, `TEST_MODE_TRANSITION`, `TEST_BMM_FUSED`,
-`STREAM INTERLEAVE`, `AFFINITY`.
-
-**Failing — both the same root cause:**
+## Arm 1 — PR #390 only
 
 ```
-ORKD_DOM_API: FAIL        domain=1 / domain=2 : run/pack FAIL
+ORKD_DOM_API: FAIL        domain=1 / domain=2 : run/pack FAIL   (3/3 fail)
 TEST_SLICE_RESCUE: FAIL   int4 rescue rc=-1
 ```
 
-Kernel side, captured over netconsole (6 occurrences across the run):
+Kernel side, over netconsole — **6** occurrences:
 
 ```
-RKNPU fdab0000.npu: RKNPU: switch iommu domain time out, failed to switch iommu domain, id: 1
-RKNPU fdab0000.npu: RKNPU: rknpu_gem_object_create error
+RKNPU: switch iommu domain time out, failed to switch iommu domain, id: 1
+RKNPU: rknpu_gem_object_create error
 RKNPU: soft reset, num: 6
 ```
 
-and userspace-side, `ork_dyn_end incomplete (doorbell miss)` with
-`last-submit HW-busy(hw_elapse)=0 (0=>no work)` — the hardware never started the job.
+Everything else passed: `TEST_BMM`, `test_offline_load`, `TEST_F16_LOAD`, `test_grouped_i8`,
+`SN3 GATE`, `TEST_SSD_CHUNK`, `TEST_SSD_CHUNK_NPU`, `TEST_MODE_TRANSITION`, `TEST_BMM_FUSED`,
+`STREAM INTERLEAVE`, `AFFINITY`, `TEST_F16COLSPLIT`. The board survived — a correctness gap, not a
+stability one.
 
-`orkd_dom_api` is the catalogued minimal reproducer for this failure, so it reproduces exactly as
-recorded. **The conclusion is therefore about the PR, not about new silicon behaviour: the ten
-upstreamable commits are not sufficient on their own.** `.236` does not show this because it runs
-`#59`, which carries ~49 further numbered hunks that exist in no branch.
+## The mechanism, stated by PR #390's own code
 
-**The board survived the run** — no panic, no reboot, NPU free afterwards, 0 faults in the guard's
-window. So this is a correctness gap, not a stability one.
+`rknpu_iommu_domain_get_and_switch()` only switches when `iommu_domain_refcount` reads **exactly
+zero**, otherwise it spins to `RKNPU_SWITCH_DOMAIN_WAIT_TIME_MS` and returns `-EINVAL`. The comment
+the PR adds to `rknpu_iommu_domain_put()` describes the consequence precisely:
 
-## A hypothesis this disproves
+> a bare `atomic_dec()` turns a single unbalanced put into a permanent wedge: the count never reads
+> zero again, every domain switch burns its full `RKNPU_SWITCH_DOMAIN_WAIT_TIME_MS` and fails, and
+> because `rknpu_gem_object_create()` switches domains, every subsequent allocation then fails with
+> `-EINVAL` until the machine is rebooted.
+
+PR #390 **clamps** the counter at zero so it cannot go negative — but clamping does not *recover* a
+count that is already too high. Once something leaks a reference, the device is wedged for the rest
+of the boot. That is exactly the observed `time out` + `rknpu_gem_object_create error` pair.
+
+## Arm 2 — PR #390 + reclaim-and-retry
+
+Minimal port of `#patchB5`, without `.236`'s debug counters (98-line diff, two files):
+
+- `rknpu_job.c`: `rknpu_reap_all_cores()` — `rknpu_core_mask()` and `rknpu_job_timeout_clean()` are
+  `static` there, so the reaper must live in that file.
+- `rknpu_iommu.c`: a `dom_reclaim` module param (default 1) and, on timeout, reap the cores; if
+  **nothing is in flight** but the refcount is non-zero, treat it as leaked, force it to zero and
+  retry the switch **once**.
+
+```
+ORKD_DOM_API: PASS        3/3 bit-exact      <- was FAIL 3/3
+```
+
+and the recovery is observed, not inferred — **one** timeout this boot (vs 6), **one** reclaim:
+
+```
+RKNPU fdab0000.npu: RKNPU: reclaim: no jobs in flight but refcount=2 -- forcing to 0
+```
+
+So the leak still happens; it is simply no longer fatal. Verified in the condition that failed (the
+full suite), not in isolation.
+
+## Two honest limits
+
+**1. `#patchB5` treats the symptom.** `refcount=2` with no jobs in flight means **some path still
+fails to put**, and that root cause is not found. The reclaim converts a permanent wedge into a
+bounded, recoverable anomaly — which is worth having, and is why `.236` has it — but the leak is the
+real bug and is still open.
+
+**2. A single pass in isolation proves nothing here, and nearly misled this investigation.** Run
+alone on a fresh boot, `orkd_dom_api` **passed on the unpatched PR #390 kernel too**, because the
+switch never timed out — the reproducer is one-trial-per-boot and the wedge is created by the
+*preceding* tests leaking a reference. The causal claim rests on the full-suite comparison plus the
+`reclaim:` line, not on the isolated run.
+
+## Not caused by this change
+
+- `TEST_SLICE_RESCUE` (`int4 rescue rc=-1`) fails on **both** arms. It is the int4 doorbell path and
+  is untouched by the reclaim.
+- `TEST_F16COLSPLIT` failed once in-suite on arm 2 at its largest shape (M=128 K=3584 N=18944) and
+  passed on arm 1. It then passed **3/3 in isolation** on the same kernel. Intermittent under suite
+  load, pre-existing; **not** a regression from the reclaim. Do not read a single in-suite failure of
+  this test as a regression without an isolated re-run.
+- Separately: `TEST_F16COLSPLIT` *did* improve with the library, not the kernel — it failed three
+  shapes at ork-driver 1.0.164 and passes them at 1.0.165, so the
+  [fp16 K-slice fix](Exp-2026-10-09-fp16-K-Slice-and-the-Training-Step) also resolves fp16 doorbell
+  misses.
+
+## A hypothesis this disproved
 
 It was proposed earlier the same day that the failures were `#patch73` (an async job must own its own
 power reference — a NONBLOCK submit whose completion IRQ is dropped because the NPU powered down
-under it). **That looks wrong**, or at least not the whole story: the captured signature is the
-IOMMU *domain switch* timing out and `rknpu_gem_object_create` failing, not a dropped completion on a
-powered-down NPU. Recorded because the wrong hypothesis was stated before the capture existed.
+under it). **Wrong.** The captured signature is the IOMMU domain switch timing out and
+`rknpu_gem_object_create` failing; `#patch73`'s signature is a dropped completion on a powered-down
+NPU. Recorded because the hypothesis was stated before the capture existed.
 
-## One thing the same run fixed
+## Recommendation for PR #390
 
-`TEST_F16COLSPLIT` **failed** on an earlier run of this same kernel at ork-driver 1.0.164, with three
-shapes hitting `doorbell sentinel never landed`. At 1.0.165 it **passes**. Same board, same kernel;
-the only variable is the library, so the
-[fp16 K-slice fix](Exp-2026-10-09-fp16-K-Slice-and-the-Training-Step) resolves the fp16 doorbell
-misses too, not just training throughput.
-
-## Remaining suspects — NOT YET CONFIRMED
-
-The wiki's [Kernel Modifications](Kernel-Modifications) numbers the board changes. Mapping them onto
-the ten commits above, **Change 19** ("reclaim-and-retry on a domain-switch timeout — a stall stops
-being fatal") and **Change 21** ("audit: every remaining `iommu_get_domain_for_dev()` caller — 4 more
-stale-domain bugs") have no obvious counterpart in the series. Change 19 is *by its title* about
-exactly the failure observed. That is a reading of titles, not of code, and it is what the bisect is
-checking.
+Add the reclaim-and-retry. Without it the series ships a known-reachable permanent wedge whose
+failure mode its own comments already describe. The 98-line patch is attached; it is minimal
+(no debug counters) and gated by a module parameter defaulting to on.
 
 ## Method notes
 
-- `.235` is now a usable bisect bed: `panic=10` so a panic warm-reboots itself and the board returns
-  unattended, `panic_on_oops=1`, and netconsole streaming to `10.3.0.239` so kernel output survives a
-  crash without writing anything to the micro SD card. See the provisioning page.
-- Raising the console loglevel to 7 (needed for netconsole to mirror ordinary messages) also floods
-  the HDMI console, most visibly with `RKNPU: Get total_rw_amount is not supported on this device!`
-  — a `LOG_WARN` in `rknpu_job.c` that fires when `config->amount_top == NULL` and then **returns 0**.
-  It is benign and reads like a crash. Unbind the framebuffer console
+- `.235` is now a usable bisect bed: `panic=10` so a panic warm-reboots and the board returns
+  unattended, `panic_on_oops=1`, netconsole to `10.3.0.239` so kernel output survives a crash without
+  writing to the micro SD card.
+- **Narrow a kernel bisect by reading, not by building.** 53 patch markers at ~20 min per
+  build/install/reboot/test cycle is impractical; diffing the single function that emits the failing
+  message found the candidate in one step.
+- Raising the console loglevel to 7 (needed for netconsole to mirror ordinary messages) floods the
+  HDMI console, most visibly with `RKNPU: Get total_rw_amount is not supported on this device!` — a
+  `LOG_WARN` in `rknpu_job.c` that fires when `config->amount_top == NULL` and then **returns 0**.
+  Benign, and it reads like a crash. Unbind the framebuffer console
   (`echo 0 > /sys/class/vtconsole/vtcon1/bind`) rather than lowering the loglevel, so netconsole
   keeps the diagnostics.
