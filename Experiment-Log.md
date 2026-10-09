@@ -160,6 +160,27 @@ entirely on contamination. (Prediction before the run was ~1.35×; that over-fea
 ladder arms stand; their absolute values carry this asterisk. Any future quantisation work here
 should calibrate and evaluate on disjoint text by default.
 
+**★★ 2026-10-08, THE CLIP-GRID WIN SURVIVES HELD-OUT — the one genuine quality result of the day.**
+Same recipe, same binary, clip depth the only variable, both texts at 56 × 256-token windows:
+
+| grid floor | seen | held-out |
+|---|---|---|
+| 0.781 (the historical default) | 46.62 | **57.90** |
+| self-tuning (reaches ~0.53) | 44.85 | **56.53** |
+| | −3.8% | **−2.4%** |
+
+2.4% held-out, right at the screen's resolution but on the correct side — unlike the mixed-radix
+rotation, which collapsed from 1.7% seen to 0.33% held-out. So the clip fix is real and the Kronecker
+rotation is not, and only the held-out eval distinguishes them. **That is the day's methodological
+result: a seen-text gain is a hypothesis, not a finding.**
+
+The same build also gave the counter its strongest confirmation. On the real 140-weight pack at
+K=3072 the old 8-point grid pins **100% of rows** against its floor — every single row wanted a
+tighter scale than the search could reach, and the quantiser never said so. Offline the pinned
+fraction falls with depth: 76.6% at floor 0.781, 71.9% at 0.656, 50.0% at 0.531, 40.6% at 0.406, and
+**0.0% only for the self-tuning search**. Even 16 — briefly the default — left half the rows pinned.
+That argues for the self-tuning grid better than its PPL tie did.
+
 **★ 2026-10-08, THE PLATEAU BROKE: the GPTQ clip grid was stopping above its optimum. R 52.65 → 50.42.**
 The MSE clip search tried 8 fractions, 1.000 down to 0.781. That floor sits ABOVE the optimum at
 per-row granularity — `ng==1` is every production shape here, one scale spanning all K, pinned by the
