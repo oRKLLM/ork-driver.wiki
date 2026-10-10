@@ -282,3 +282,85 @@ on its own; the first one did not, and needed an operator.
 a reboot. Setting `ORK_I4_WB=64` removes two of the four shapes and makes `test_slice_rescue` pass;
 the K=2048 H overshoot still needs a per-K table fix before `.235` can run int4 prefill on the parity
 kernel safely.
+
+### The envelope is a function of the DRAM CLOCK, not the NPU
+
+The obvious reading of "the constants do not transfer between two RK3588s" is that they are a
+property of the die. They are not. With the geometry ladder disabled (`ORK_I4_NOLADDER=1`), one
+known-bad shape (K=2048 N=64 M=16, i.e. the table's H=8) and one known-good control
+(K=512 N=64 M=16) were run while the NPU devfreq and then the DMC devfreq were capped:
+
+| | K=2048 N=64 M=16 (bad) | K=512 N=64 M=16 (control) |
+|---|---|---|
+| baseline: NPU 1000 MHz, DDR 2400 | `rc=-1` | `rc=0` `aa699d86…` |
+| NPU **800** MHz, DDR 2400 | `rc=-1` | `rc=0` `aa699d86…` |
+| NPU **600** MHz, DDR 2400 | `rc=-1` | `rc=0` `aa699d86…` |
+| NPU **400** MHz, DDR 2400 | `rc=-1` | `rc=0` `aa699d86…` |
+| NPU 1000 MHz, DDR **1968** | **`rc=0` `f28a3df8…`** | `rc=0` `aa699d86…` |
+| NPU 1000 MHz, DDR **1320** | **`rc=0` `f28a3df8…`** | `rc=0` `aa699d86…` |
+
+**The NPU clock is irrelevant across its whole range; the DRAM clock decides it.** And
+`f28a3df8f9118d1d` is the *correct* answer — the same checksum H=2/3/4 produce and the same one the
+ladder arrives at — so the lower DDR clock is not merely "not failing", it is computing the right
+thing.
+
+Control, because switching the DMC governor to `userspace` is itself a change: holding the governor
+at `userspace` and varying only the frequency gives 2400 → `rc=-1`, 1968 → `rc=0`, 2400 → `rc=-1`
+again. Frequency is the variable.
+
+### What that explains
+
+- **It is a DMA/timing envelope, not a CBUF capacity one.** A capacity limit cannot care how fast
+  DRAM runs, and would not be unmoved by a 2.5x change in NPU clock. The batch's weight/activation
+  streaming cannot keep up at the higher memory clock for that tile geometry, and the task never
+  starts (`hw_elapse=0`, `int_status=0x0`).
+- **Why the table held until now.** `.236` is LPDDR4X at **2112 MHz**, below the threshold, which
+  sits between 1968 and 2400. `.235` is LPDDR5 at **2400 MHz**, above it. Every board this project
+  had ran under the threshold, so a DRAM-frequency term in the envelope was invisible. This is a
+  sampling limit, not a modelling error — with one memory configuration it could not have been seen.
+- **`Wb` is a different story and IS a modelling gap.** Unlike the H table, `Wb` is documented as
+  architectural — one CBUF weight bank, "DO NOT RAISE IT" — and a pure bank-containment rule has no M
+  term. But `Wb=256` fails at M=8 and works at M=64 at the same K and N. So the real constraint
+  couples tile width to M-group height, and that coupling is in neither board's model.
+
+### Consequence for the H table
+
+`orki_i4_hcap()` is valid *for DDR at or below ~2112 MHz*. It is not a SoC constant and must not be
+treated as one. Re-measuring it per DRAM clock is possible but would need a table per memory
+configuration; the geometry ladder below handles it without one, by discovering at run time that a
+geometry will not take and stepping down.
+
+### The fix: a geometry ladder in `orki_i4_run_bchain_db`
+
+Because the envelope has a DRAM-frequency term that no table captures, the durable fix is not a
+second table — it is to discover at run time that a geometry will not take, and step down. The entry
+point now runs the batch up to three times:
+
+1. the measured geometry (today's behaviour, and the only step a board under the threshold ever runs),
+2. the narrowest N-tile (`Wb=64`),
+3. that plus a shorter M-batch (`H=4`).
+
+Both steps are bit-exact — same tiles, same kernel, only the grouping changes — and a step that would
+not change the geometry is skipped, so a board where the measured constants hold pays nothing.
+`ORK_I4_NOLADDER=1` disables it for an A/B.
+
+**H is only ever LOWERED.** Raising it past `orki_i4_hcap()` does not fail, it miscomputes silently,
+which is the trap a blanket `ORK_I4_H` override walks into (it makes all 16 `i4` shapes report
+`maxerr=0` while `i4-wideK` and `i4-rem2560` return `rc=0` with the wrong golden).
+
+**Every retry is preceded by `ork_npu_mode_reset()`, and that is not optional.** The first cut of the
+ladder had no reset and turned `test_slice_rescue`'s `i4-refuse` from a miss into a **wrong answer** —
+308202 mismatches between the natural and forced arms. A geometry the part will not take leaves CBUF
+residue and the next attempt computes against it. This is the same stale-CBUF-residue mode the
+`orki_i4_hcap` K=2560 entry already documents. With the reset in place the case reports
+`OK (natural refuse->rescue, rc=0, ==forced, golden 0x928fbeeca9293205)`.
+
+Result on `.235`, with **no env knobs at all**:
+
+| | before | after |
+|---|---|---|
+| `i4` (16 shapes) | 4x `rc=-1` | **all 16 `maxerr=0`** |
+| `test_slice_rescue` | **FAIL** | **PASS**, all 11 cases, every golden matching `.236` |
+
+The goldens matching is the proof: they were generated on the other board, so the ladder is arriving
+at the same numbers, not merely at a number.
