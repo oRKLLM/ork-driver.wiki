@@ -201,3 +201,84 @@ SRAM config line.
 **Still unrun on this kernel: `i4` and `test_slice_rescue`.** They are the known wedger here, and
 `.235` has no remote power control, so re-running them costs a human walking over to press RST if it
 goes the same way. Decide that deliberately rather than by habit.
+
+### The int4 failures, root-caused: the N-tile width — and why the panic happened
+
+With the board back, `i4` and `test_slice_rescue` were run on the board-tree + SRAM kernel.
+
+**SRAM changes nothing.** `freeSRAM=956KiB` now appears in the dumps (was `0KiB`) and the same four
+`i4` shapes fail with the same signature. So the SRAM enabler is not the variable between `.235` and
+`.236`.
+
+**Two independent causes, separated by probe.**
+
+*1. The bank-width N-tile `Wb = (131072/K) & ~63` is too wide on `.235`.* M=8 K=512 at **N=64**
+(`Wb`→64, `Wmax=1`) passes; at **N=256** (`Wb`=256, `Wmax=4`) it fails; forcing `ORK_I4_WB=64` on the
+N=256 shape makes it pass. Same for M=32 K=1024 N=128 (`Wb`=128). With `ORK_I4_WB=64` alone:
+
+| | default | `ORK_I4_WB=64` |
+|---|---|---|
+| `i4` M=8 K=512 N=256 | `rc=-1` | **`maxerr=0`** |
+| `i4` M=32 K=1024 N=128 | `rc=-1` | **`maxerr=0`** |
+| `test_slice_rescue` | **FAIL** | **PASS**, all 11 cases |
+
+Every `test_slice_rescue` golden matches the `.236`-generated value (`0x42a675c1…`, `0x0166d951…`,
+`0xf1e54fbd…`, …). **Matching a golden computed on the other board is what proves the output is
+identical, not merely non-erroring** — a plain `rc=0` would not.
+
+`Wmax>1` is not universally broken: M=64 / 128 / 256 at K=512 N=256 pass at the default `Wb=256`. So
+the envelope depends on the M-group height as well as the tile width, and the exact law was not
+derived — do not guess one from these points.
+
+*2. H=8 at K=2048 is an overshoot on `.235`.* `i4_hcap_probe` at K=2048 N=64 M=16: H=2/3/4 agree on
+one checksum; H=6, **8 (the table value)**, 16, 24, 32, 48, 64 all fail. That is what the two
+remaining `i4` shapes hit; `test_slice_rescue` survives them through its resubmit loop (7 recoveries
+in the passing run).
+
+**A blanket `ORK_I4_H` override is UNSAFE, and this is the part to remember.** The knob is global, so
+`ORK_I4_H=4` also overrides K where the measured ceiling is *lower*. Under
+`ORK_I4_WB=64 ORK_I4_H=4` every shape **runs** — all 16 `i4` shapes report `maxerr=0` — but
+`test_slice_rescue`'s `i4-wideK` (K=10240) and `i4-rem2560` (K=18944) return `rc=0` with a **wrong**
+golden. An H fix has to be a per-K table edit, never the env knob. Same lesson one level down: at
+K=2048 N=64 M=16, **H=12 returns `rc=0` with a different checksum**. Grade a candidate H by checksum,
+never by `rc`.
+
+### Why the board went down — and it is not silicon
+
+The earlier hard-down and a second, cleaner event during `test_slice_rescue` have the same cause, and
+the board tree's own diagnostics name it:
+
+```
+RKNPU: core 0: NOT dispatching -- still owned by job 000000002f62a97c (flags 0x2, age 2105810us,
+       int_cnt 1, run_cnt 0); queued work will NOT run until it retires
+   ... same for core 1 and core 2 ...
+rockchip-pm-domain fd8d8000...: failed to set idle on domain 'npu1', target_idle = 1, val=0
+Kernel panic - not syncing: panic_on_set_idle set ...
+  rockchip_pmu_set_idle_request <- rockchip_pd_power_off <- genpd_runtime_suspend
+  <- pm_runtime_put_sync <- rknpu_power_off <- rknpu_power_off_delay_work
+```
+
+The int4 overshoot strands one NONBLOCK job per core (`flags 0x2`, `run_cnt 0` — the hardware never
+started them). They are never retired. ~93 s later the process exits, the power-off delay fires, and
+the driver powers the genpds down with cores still non-idle; `npu1` will not idle and the **stock
+vendor** `panic()` in `drivers/soc/rockchip/pm_domains.c` kills the machine.
+
+Two things to be precise about:
+
+- **The `panic()` is stock.** `git diff` of `pm_domains.c` between the armbian base `1cd878b3ac49`
+  and the board snapshot is **empty**; the base already has `panic("panic_on_set_idle set ...")`. It
+  is not one of the ~49 diagnostic hunks.
+- **But only the board tree reaches it.** `failed to set idle on domain 'npu1'` appears **exactly
+  once in the whole netconsole history**, on the board-tree kernel — never on the PR #390 kernels or
+  on stock, across many runs of the identical failing shapes. The board tree's power/reset rework is
+  what lets power-off run with cores still owning jobs. The watchdog is not involved
+  (`wd_period_us=0`, `wd_abort_ms=0` by default) and neither is the per-core reset (it fires only on
+  `RKNPU_JOB_STALLED`).
+
+`panic=10` turned the second event into an unattended warm reboot, which is why the board came back
+on its own; the first one did not, and needed an operator.
+
+**Practical consequence for `.235`:** on the board tree, an int4 overshoot is not a failed test, it is
+a reboot. Setting `ORK_I4_WB=64` removes two of the four shapes and makes `test_slice_rescue` pass;
+the K=2048 H overshoot still needs a per-K table fix before `.235` can run int4 prefill on the parity
+kernel safely.
