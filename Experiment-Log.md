@@ -8,6 +8,34 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-10-09 (V) — the colsplit's fixed ~24 ms/call was cache maintenance over dead bytes
+**Board** 10.3.0.236 · kernel `6.1.115-vendor-rk35xx-fence` · governors verified · AFTER arm ran FIRST
+
+`orki_bsync()` syncs `b->size`, and the per-core colsplit scratch (`maf`/`mrc`/`mtk`/`mcc`) only ever
+GROWS — so every call paid DMA cache maintenance over the widest shape the process had ever run.
+Measured with a new `ORK_CS_PROF=1` phase profiler: **1.47 GB/call, 24.6 ms of a 30.4 ms call,
+against a 3.5 ms submit** (59.6 GB/s — a DRAM-rate figure, so the cost is bytes, not ioctls). This is
+the fixed ~24 ms/call that *(I)* below left open, and it refutes all three suspects named there:
+pool dispatch+join is **0.024 ms/call** (the pool is already persistent — there is no per-call
+`pthread_create`), the `Sk==1` copy-back is 1.838 ms, and the "A gather" cost is its trailing
+whole-buffer `orki_bsync`, not the memcpy.
+
+| | before | after |
+|---|---|---|
+| training step, 3-core (default) | 44.752 s | **24.964 s (1.79x)** |
+| training step, 1-core `ORK_NPU_MC=1` (untouched CONTROL) | 30.421 s | 30.104 s (1.01x) |
+| attention `run`, in-model | 20 GF/s | **272 GF/s** (237/277 probed alone) |
+| `ork_bench` qwen2.5-1.5B-Q8_0 prefill (int8 path) | 189.48 t/s | **205.92 / 206.42 t/s (+8.7%)** |
+| sync bytes per colsplit call | 1467 MB | **15.1 MB (97x)** |
+
+**Three cores now BEAT one by 1.21x** where they lost by 1.49x, so the multi-core default stays and
+*(I)*'s `ORK_NPU_MC=1` advice is retired. Byte-identical output: `test_matmul`'s static fp16 golden
+back to the pristine value, `test_f16colsplit` bit-exact, the training gradient table and loss
+unchanged to the digit, `--break rms` still failing, `make test` ALL PASS. The same fix on the
+SINGLE-CORE path is **not yet viable**: it is worth another 5% on the 1-core arm but it changed the
+fp16 cold-run output, caught by that same golden.
+→ [full writeup](Exp-2026-10-09-Colsplit-Whole-Buffer-Cache-Maintenance)
+
 ### 2026-10-09 (IV) — the domain-reference leak, root-caused: a reaped QUEUED job never puts
 **Board** 10.3.0.235 (ROCK 5B+) · kernel `6.1.115-vendor-rk35xx-npu` = armbian + **all 13** PR #390 commits · ork-driver 1.0.165
 
