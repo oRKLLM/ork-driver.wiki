@@ -136,3 +136,41 @@ Prepared as a single commit on `oRKLLM/rk3588-kernel` branch `rknpu-domain-ref-l
 `#patchB5`'s reclaim-and-retry is still worth shipping with this. It is the backstop for any future
 unbalanced path, and it is what turns such a path from a permanent wedge into a logged anomaly. With
 the leak fixed it should simply never fire — which is itself the regression test.
+
+## Postscript — `.235` moved to the `.236` board-tree build, and hard-wedged on the int4 shapes
+
+After the measurement above, `.235` was rebuilt per a direction change onto the SAME source state
+`.236` runs (`board-snapshot-2026-10-09`, `8fac2134ab53`) + `.235`'s stock armbian `.config` +
+`CONFIG_ROCKCHIP_RKNPU_SRAM=y` + the leak fix above. Boot verification passed:
+
+| | |
+|---|---|
+| `uname -r` | `6.1.115-vendor-rk35xx-npu` |
+| DDR | `performance` @ 2400 MHz (set by the SPI bootloader, unaffected by the kernel change) |
+| A76 cpu4 / cpu6 | 2400 / 2400 MHz — **but only with the overlay**, see below |
+| NPU SRAM | **live**: `rockchip,sram` present in the DT, `sram region: [0xff001000, 0xff0f0000), size 0xef000` (956 KB) |
+
+**The A76 OPP ungating is NOT in the current board snapshot.** Booted without
+`user_overlays=rk3588-a76-2400`, `.235` came up at cpu4=2304 / cpu6=2352 — PVTM-binned, i.e. still
+gated. Decompiling the installed `rk3588-rock-5b-plus.dtb` shows `opp-2304000000` at `<0xf9 0x24>`
+and `opp-2400000000` at `<0xf9 0x80>`, and the tree's own `rk3588s.dtsi` `cluster1-opp-table` ungates
+only up to `opp-2208000000`, leaving 2256/2304/2352/2400 gated. So the statement on
+[Board Provisioning — ROCK 5B+](Board-Provisioning-Rock-5B-Plus) that `.236`'s DT carries
+`<0xf9 0xffff>` on all four does **not** hold for this snapshot. The overlay was restored and remains
+the mechanism that gets `.235` to 2400.
+
+**Then the first NPU workload on that kernel hard-wedged the board.** `./i4` under the guard, with
+`rknpu.dom_reclaim=0`, went: `allocate iova` then `soft reset, num: 6`, three `HEALTHY commit
+snapshot` / `HEALTHY PCBLK` diagnostic dumps, `soft reset`, `soft reset`, then **silence at 99.9 s
+uptime**. No panic, no oops, no further netconsole output, no ping, no ssh. `panic=10` cannot help
+because nothing panicked.
+
+Two things make this worth recording rather than filing as noise:
+
+- The same `./i4` shapes merely **fail gracefully** (`rc=-1`, recovery exhausted) on both the
+  13-commit PR #390 kernel and the **stock** armbian kernel on this board. On the board-tree kernel
+  the first such failure took the machine down inside 100 s.
+- There is **no remote power control for `.235`**. The only available Home Assistant outlet is
+  `Rock 5B Plug`, which is `.236`. The `Office` outlet `Radxa Rock 5B Blue - 32GB` reads
+  `unavailable`. Recovery needs a physical power cycle — and per the provisioning page, a hard cut
+  during an NPU submit is exactly what can corrupt the SPI bootloader.
