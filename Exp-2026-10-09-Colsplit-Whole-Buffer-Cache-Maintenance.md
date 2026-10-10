@@ -78,9 +78,12 @@ allocated, in a 4 GiB domain, for a matmul that never used a byte of either — 
 scratch sync was billed against it. fp16 also grew `maf[1]`/`maf[2]`, which the fp16 arm never reads
 (it gathers A once into `maf[0]` and points all three cores at it).
 
-This is also why the cost fell on **attention hardest**: `Sk==1` shapes (all of attention, and every
-`K<=1024` linear) are exactly the ones whose worker still synced `maf[i]` TO_DEVICE, the largest of
-the four buffers. `Sk>1` skipped that one line and so lost "only" ~1.5x.
+It also explains WHICH shapes hurt most. The worker skipped the `maf` sync when `oSk > 1`, so a
+`Sk==1` call — all of attention, and every `K<=1024` linear — synced the LARGEST of the four buffers
+(`maf`, 444 MB) on top of the two `mcc` passes, ~1050 MB, while a `Sk>1` call synced ~680 MB. Against
+attention's 2 ms of real work that is a 14x tax; against a linear's tens of ms it is ~1.5x. Hence
+"attention 7.8x slower on three cores, linear only 1.5x" — the same absolute cost, divided by very
+different denominators.
 
 ## 4. The fix
 
@@ -97,15 +100,34 @@ the four buffers. `Sk>1` skipped that one line and so lost "only" ~1.5x.
 5. An over-long fp16 chain is declined **before** any scratch is grown (the program count depends
    only on M and the K-slicing, so it is decidable up front), and `maf[i>0]` is no longer grown on
    the fp16 path.
-6. Same bug, single-core path: `orki_run`'s loop synced the whole **2 MB** `c->regcmd` for the 896
-   bytes it had just written, the whole `c->Af`, and `orki_submit1_db` the whole `c->Cc`. All three
-   now take the live extent.
+### 4a. And one that is NOT YET VIABLE, with the measurement that stopped it
+
+The same bug exists on the single-core path: `orki_run`'s loop syncs the whole **2 MB** `c->regcmd`
+for the 896 bytes it just wrote, plus the whole `c->Af`, and `orki_submit1_db` the whole `c->Cc`.
+Narrowing those three measured **24.420 -> 24.248 s/step** (3-core) and **30.104 -> 28.593** (1-core,
+5%) — and it **changed the fp16 output**, so it is NOT in the change.
+
+How it was caught, and this is the value of a static golden: `make test`'s `test_matmul` reported
+`GOLDEN MISMATCH fp16 {256,3584,256} (mism=0)`. The `mism=0` is the tell — the test hashes a first
+set of four runs (`M = 1, 1, 4, 256`) and then RE-RUNS them against an fp32 reference, so "hash
+wrong, reference exact" means the FIRST, cold run differed and the warm re-run did not. `M=1` fp16
+goes single-core, which is exactly what this change touched. Bisected: pristine `origin/main`
+0xd659053d19504e43 twice; with the single-core syncs 0x8b9b3b3e78d8e6c9 twice; with them reverted
+0xd659053d19504e43 twice. Deterministic in all three, so it is a real behaviour change, not flake.
+
+The likely mechanism, unconfirmed: the CNA fetches the activation in CBUF **data-bank** units (the
+`0x1040` split, 32 KB per bank), so cleaning only `mc*Kp*esz` + a page leaves part of a cold fetch
+window unflushed. A correct version would round the `c->Af` clean out to the emitted DATA_BANK
+capacity rather than to a page. Not attempted — it needs the bank count read back from the
+synthesised `0x1040`, the way `orki_f16_mcap_n`'s cap already does.
+
+The same hazard does NOT apply to the colsplit extents, and the goldens say so: with items 1-5 alone
+`test_matmul`'s fp16 golden passes bit-for-bit, twice.
 
 ## 5. Results
 
-One training step, `--gdn cpu`, steps 2..3 of a 3-step run (step 1 excluded as warm-up). Items 1-5 of
-the fix only (the single-core item 6 landed after this batch started, which is why the 1-core arm here
-is a clean control). **The AFTER arm ran FIRST**, i.e. from the position this board's ~1.13x
+One training step, `--gdn cpu`, steps 2..3 of a 3-step run (step 1 excluded as warm-up). This is the
+shipped change — colsplit only — so the 1-core arm is an untouched control. **The AFTER arm ran FIRST**, i.e. from the position this board's ~1.13x
 arm-position bias penalises.
 
 | arm | s/step | tok/s | linear `run` | attention `run` |
@@ -124,6 +146,8 @@ arm-position bias penalises.
   probed alone (r105 §6). The fixed residue is GONE, not reduced.
 - A/A spread 24.964 vs 24.420 = 2.2%, inside the known position bias and in the direction it predicts.
 
+(The §4a single-core arm, which is NOT in the change, measured 24.248 / 28.593 — see there.)
+
 Correctness, all arms:
 
 - step-1 losses byte-identical before and after on every 3-core arm (0.899665 / 0.929848 / 0.914556).
@@ -133,6 +157,26 @@ Correctness, all arms:
 - positive control `--break rms` still FAILS at **3.120e-01**: the test did not go blind.
 - `test_f16colsplit` nc=3 == nc=1 **BIT-EXACT, maxerr 0.00e+00** on all 8 shapes including
   `M=128 K=3584 N=18944`.
+- `test_matmul`'s static fp16 golden `{256,3584,256}` back to **0xd659053d19504e43**, twice, i.e.
+  byte-identical NPU output to pristine `origin/main`.
+
+### An inference workload too, because one workload is not evidence
+
+`ork_bench` (the fork's bench target) on qwen2.5-1.5B-instruct-Q8_0, prompt 256, P=256 G=64
+ubatch=256, `-t 4`. This is the **int8** datapath, and it does reach colsplit — 501 calls per run at
+2.172 ms/call, confirmed with `ORK_CS_PROF=1`. BEFORE is a pristine `origin/main` build of the same
+fork; AFTER ran first.
+
+| arm | prefill tok/s | decode tok/s |
+|---|---|---|
+| AFTER (ran first) | **205.92** | 13.02 |
+| BEFORE (pristine) | 189.48 | 13.04 |
+| AFTER, repeat | **206.42** | 13.00 |
+
+**Prefill +8.7%**, decode flat. (An earlier pass of the same A/B against a differently-built pristine
+read 195.61 -> 208.07/208.42, +6.4%; the two BEFORE builds differ by 3%, so call it +6-9%.) Note the
+generated text is NOT a determinism check here — the same binary produced different continuations on
+two runs, so it says nothing either way.
 
 ### The same probe, after
 
@@ -185,12 +229,29 @@ sudo tools/util/npu_guard.sh -- ./test_f16colsplit
 Every NPU run goes through `sudo tools/util/npu_guard.sh -- timeout -s TERM <s> <cmd>`, governors are
 verified before timing, and kernel faults are counted by dmesg **timestamp** after each run's start.
 
-## 7. What this leaves for next time
+## 7. The default: unchanged, and now correct as it stands
 
-- `orki_bsync()` on a **high-water-marked reused buffer is a bug pattern, not a line**. The three
-  remaining whole-buffer syncs on reused scratch that this change did NOT touch are
-  `orki_mc_recover_resubmit`'s (rare, correctness-safe at full size) and `orki_submit1`'s `c->Cc`
-  (the ZC-OUT path, which has no `nout`). A grep for `orki_bsync(.*&c->` is the audit.
+fp16 multi-core colsplit was ALREADY the library default; what r105 found was that the default was
+losing. It no longer is — three cores beat one by 1.21x on the training step and prefill is up 8.7%
+on an int8 inference benchmark, both from the disadvantaged arm position, with the single-core arm
+as an untouched control. So **nothing is flipped**, and r105's standing advice to try `ORK_NPU_MC=1`
+on a many-small-fp16-matmul workload is retired rather than promoted.
+
+## 8. What this leaves for next time
+
+- `orki_bsync()` on a **high-water-marked reused buffer is a bug pattern, not a line**. A grep for
+  `orki_bsync(.*&c->` is the audit. The ones this change did NOT touch: the single-core trio in §4a
+  (worth 5% on the 1-core arm, blocked on the bank-granularity question),
+  `orki_mc_recover_resubmit`'s (rare, correctness-safe at full size), and `orki_submit1`'s `c->Cc`
+  (the ZC-OUT path, which has no `nout`).
+- **A narrowed sync is a CORRECTNESS change, not a performance one, and must be gated as such.**
+  §4a is the proof: the only thing that caught it was a static golden over a COLD first run. If you
+  narrow another one, the test to run is `make test` (not a relerr probe), and the thing to look for
+  is a golden mismatch with `mism=0`.
+- `make test` is intermittent in-suite at its largest shapes, and it cost a diagnosis here: one run
+  failed `test_f16_load` (16 floats = exactly one cache line, which looks damning) and the same
+  binary passed it 5/5 standalone, as did pristine `origin/main`. Re-run in isolation before
+  believing an in-suite failure; the registry already says this about `test_f16colsplit`.
 - The NPU is now **~50%** of the training step rather than 73%. The next lever is the host side
   (weight re-tile 2.96 s, host prep 2.99 s, GDN recurrence 3.85 s, "rest" 3.26 s), not the submit.
 - The one shape still declined by colsplit is the tied head's `dX` (1411 programs against the
