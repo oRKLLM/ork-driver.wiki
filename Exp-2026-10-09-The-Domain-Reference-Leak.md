@@ -311,9 +311,24 @@ again. Frequency is the variable.
 ### What that explains
 
 - **It is a DMA/timing envelope, not a CBUF capacity one.** A capacity limit cannot care how fast
-  DRAM runs, and would not be unmoved by a 2.5x change in NPU clock. The batch's weight/activation
-  streaming cannot keep up at the higher memory clock for that tile geometry, and the task never
-  starts (`hw_elapse=0`, `int_status=0x0`).
+  DRAM runs, and would not be unmoved by a 2.5x change in NPU clock.
+
+- **The DIRECTION rules out starvation, and an earlier revision of this page had it backwards.**
+  FASTER memory is what breaks it: 2400 fails, 1968 and 1320 work. "The DMA cannot keep up" predicts
+  the opposite and is wrong. More bandwidth and lower latency breaking a fixed-function pipeline is
+  the signature of a **race that the faster delivery wins** — data or a descriptor arriving before the
+  sequencer is ready to own that buffer — not of a starved one. The `0x1040` bank split the registry
+  already describes is a bank-OWNERSHIP mechanism, and its documented failure modes ("poison pill",
+  "computes row 0 only") are the shape a lost ownership handshake would take. That is a hypothesis,
+  not a measurement; what IS measured is the direction, and the direction excludes starvation.
+
+- **It is the clock, not the DRAM type.** `.235` is LPDDR5 at 2400, 1968 AND 1320 — only the clock
+  changes across those three, and only the 2400 case fails. So "LPDDR5 behaves differently from
+  LPDDR4X" is not the explanation on its own.
+
+- **It is an interaction, not a blanket speed limit.** The control shape (K=512 N=64 M=16) is correct
+  at 2400. Only some tile geometries break, so the race window depends on how the program walks banks,
+  which is why it presents as a per-(K, M, N) envelope rather than "this board is too fast".
 - **Why the table held until now.** `.236` is LPDDR4X at **2112 MHz**, below the threshold, which
   sits between 1968 and 2400. `.235` is LPDDR5 at **2400 MHz**, above it. Every board this project
   had ran under the threshold, so a DRAM-frequency term in the envelope was invisible. This is a
