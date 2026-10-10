@@ -174,3 +174,30 @@ Two things make this worth recording rather than filing as noise:
   `Rock 5B Plug`, which is `.236`. The `Office` outlet `Radxa Rock 5B Blue - 32GB` reads
   `unavailable`. Recovery needs a physical power cycle — and per the provisioning page, a hard cut
   during an NPU submit is exactly what can corrupt the SPI bootloader.
+
+### After the RST — the board-tree + SRAM kernel is good, minus the two int4 tests
+
+The board was reset by hand and came back on the same kernel (`uname -r`
+`6.1.115-vendor-rk35xx-npu`, DDR 2400, A76 2400/2400, SRAM region present). **The kernel boots; the
+wedge was a runtime NPU/IOMMU lockup ~100 s into a workload, not a boot failure.**
+
+`make test`'s full list **minus `i4` and `test_slice_rescue`** (the two that drove the wedge), same
+order, under the guard: **fail=0 — everything passes**, including `ORKD_DOM_API`, `orkd_seq_probe`,
+`chain_xition_probe`, `test_bmm_fused`, `chainrr_conc_probe`, `test_ssd_chunk_npu` and
+`test_mode_transition`. Kernel log for the whole run: **0** `reclaim`, **0** domain-switch timeouts,
+0 `failed to switch` (53 soft resets, the ordinary per-call `ACT_RESET`s). So the leak fix holds on
+this tree as well as on the PR #390 one.
+
+Two things got *better* relative to the 13-commit PR #390 build on the same board:
+
+| | PR #390 build | board tree + SRAM |
+|---|---|---|
+| `test_speed` 3-core | 3637.7 us (**FAIL**, 3600 us limit) | **3405.0 us** (scaling 1.65x → **1.78x**) |
+| `TEST_F16COLSPLIT` | FAIL (largest shape, intermittent) | **PASS** |
+
+Not attributed to SRAM without an A/B — the two kernels differ by the whole board tree, not just the
+SRAM config line.
+
+**Still unrun on this kernel: `i4` and `test_slice_rescue`.** They are the known wedger here, and
+`.235` has no remote power control, so re-running them costs a human walking over to press RST if it
+goes the same way. Decide that deliberately rather than by habit.
