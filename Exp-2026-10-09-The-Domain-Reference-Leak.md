@@ -69,7 +69,50 @@ candidate fix behind `rknpu.dom_fix` so one kernel serves both arms. Indices:
 `[0]` schedule gets, `[1]` done puts, `[2]` abort puts, `[3]` reap-of-running puts,
 `[4]` **jobs freed while still holding a reference**, `[5]` **queued jobs reaped**, `[6]` frees.
 
-ARM_PLACEHOLDER
+### BEFORE — `dom_fix=0`, `dom_reclaim=1` (today's shipping behaviour, plus counters)
+
+```
+dom_dbg = 24224,24192,0,42,3,3,24237,0
+[0] schedule gets          24224
+[1] done puts              24192
+[2] abort puts                 0
+[3] reap-of-RUNNING puts      42
+[4] freed STILL HOLDING a ref  3     <- the leak
+[5] QUEUED jobs reaped         3
+[6] rknpu_job_free calls   24237
+```
+
+same run, kernel log:
+
+```
+RKNPU: switch iommu domain time out, failed to switch iommu domain, id: 1
+RKNPU: reclaim: no jobs in flight but refcount=3 -- forcing to 0
+```
+
+**`[4] == [5] == the reclaimed refcount == 3.`** Every job the reap freed off a `todo_list` arrived
+at `rknpu_job_free()` still holding its reference, and the count of them is exactly the residue the
+reclaim had to force to zero. (An earlier run on the same kernel reclaimed `refcount=4`; the count
+tracks how many dummies happened to be queued, which is why it moves between runs.)
+
+### AFTER — `dom_fix=1`, `dom_reclaim=0` (reclaim backstop DISABLED, so a leak would be fatal)
+
+```
+dom_dbg = 24066,24046,0,49,3,3,24098,0
+[4] freed STILL HOLDING a ref  3     <- the same three reaps happened ...
+[5] QUEUED jobs reaped         3     <- ... and every one was released
+ORKD_DOM_API: PASS
+```
+
+The whole run's kernel log (912 lines) contains **zero** `switch iommu domain time out`, **zero**
+`reclaim: ... forcing to 0`, zero `failed to switch`. The fix alone closes it; the reclaim never has
+to fire.
+
+Board `10.3.0.235` (ROCK 5B+), `6.1.115-vendor-rk35xx-npu` = armbian `1cd878b3ac49` + all 13 PR #390
+commits, DDR 2400 / A76 2400, ork-driver 1.0.165, full `make test` under the NPU guard.
+
+Unchanged and identical across all three arms, so caused by none of this: `TEST_SLICE_RESCUE`,
+`TEST_F16COLSPLIT`, the four `i4` shapes, `test_speed`'s 3637 vs 3600 us limit, and 4x
+`UNEXPECTED ACT_SET_DOMAIN(import) failure errno=22` in `test_f16_load`.
 
 ## The fix
 

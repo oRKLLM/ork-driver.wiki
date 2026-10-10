@@ -286,27 +286,32 @@ rk-pcie fe150000.pcie: PCIe Linking... LTSSM is 0x1
 rk-pcie fe150000.pcie: PCIe Link Fail, LTSSM is 0x0, hw_retries=0
 ```
 
-`LTSSM 0x1` is Detect.Active falling back to `0x0` = **no receiver detected**. Three things were
-ruled out by measurement, so do not re-chase them:
+`LTSSM 0x1` is Detect.Active falling back to `0x0` = no receiver detected at the far end.
 
-- **Not the regulator.** Watching `/sys/class/regulator/*/state` for `vcc3v3_pcie30` across a
-  `rk-pcie` rebind shows it `enabled` for the full ~2 s training window and released on failure.
-  The slot is powered the whole time.
-- **Not the device tree.** The booted DTB was **byte-identical** (same sha256) to a known-good
-  build, `status = "okay"`, `num-lanes = <0x02>`, `reset-gpios` and `vpcie3v3-supply` present.
-- **Not the bootloader.** The NVMe linked fine *twice after* the SPI reflash, and the failure
-  persisted after restoring the original SPI image byte-for-byte.
+**NOTHING BELOW IS CONFIRMED OR ELIMINATED.** The cause is open. What follows is what was
+*observed* and, for each, what the observation does **not** establish — recorded this way because
+an earlier revision of this page wrongly presented these as "ruled out by measurement".
 
-Moving the drive to the board's other M-key slot (`fe160000`) failed identically, which reads like
-"two dead slots" and is misleading.
+| observed | what it does NOT show |
+|---|---|
+| `/sys/class/regulator/…/state` for `vcc3v3_pcie30` reads `enabled` for the ~2 s training window across a `rk-pcie` rebind, released on failure | that 3.3 V actually reached the M.2 connector pins. This is the regulator framework's software state; the enable GPIO can be asserted while the rail is loaded down or the regulator is faulty. **No voltage was measured.** |
+| The booted DTB is byte-identical (sha256) to a locally built one, `status = "okay"`, `num-lanes = <0x02>`, `reset-gpios` and `vpcie3v3-supply` present | that the DTB is *correct for this hardware*. The comparison was against **our own build**, not against a DTB captured from a boot in which the NVMe actually enumerated — so "known-good" was not earned. |
+| The NVMe linked twice *after* the SPI reflash; the failure persisted after restoring the original SPI byte-for-byte | that the bootloader was uninvolved in the original failure. The restore test ran **after** the link had already failed, so it only shows stock SPI does not revive an already-dead link. |
+| The drive fails identically in the other M-key slot (`fe160000`) | that both slots are bad. One latched drive carried between two slots produces exactly this, which is why the observation misleads toward a "two dead slots" reading. |
 
-**The likely cause is the drive latching after an abrupt power cut** (here: a 10 s power-button
-hold while the system was running). Reported independently from earlier Rock 5B experimentation: a
-drive that looks dead comes back once it has been **initialised in another machine** and returned.
-The fix is a USB-M.2 enclosure or any other host, not a board repair.
+**Open lead (one anecdote, untested here):** an NVMe that lost power abruptly — this one took a
+10 s power-button hold while running — may latch into a state where it will not answer link
+training until it has been **initialised in another machine**. Reported from earlier Rock 5B
+experimentation. Plausible and cheap to test; not evidence yet.
 
-Worth resolving rather than leaving: these M.2 controllers are the critical path for the intended
-two-node **RDMA PCIe fabric**, so a wrong "dead slot" verdict would condemn good hardware.
+**Two tests would partition the space, and neither has been run:**
+
+1. A **known-good M.2 device in `.235`'s slot** — discriminates slot vs drive in one step.
+2. **This drive in another host** — discriminates drive-latched vs drive-dead.
+
+Worth resolving rather than routing around: these M.2 controllers are the critical path for the
+intended two-node **RDMA PCIe fabric**, so neither a "dead slot" nor a "dead drive" verdict should
+be accepted without one of the two tests above.
 
 ## Still outstanding on `.235`
 
