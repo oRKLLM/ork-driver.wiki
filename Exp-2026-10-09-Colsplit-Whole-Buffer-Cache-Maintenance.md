@@ -23,43 +23,43 @@ the A gather, three `pthread_create`/join per call, and the single-threaded `Sk=
 calling thread, so its worker phases are wall time, while cores 1-2 run concurrently and would
 double-count. "MB/call" is the byte count handed to the kernel's `MEM_SYNC` ioctl.
 
-3 full steps, 3220 colsplit calls, pre-fix tree:
+3 full steps, ~1073 colsplit calls per step (849 matmuls, but a wide-N matmul calls colsplit once per
+N-slice), warm, pre-fix tree, profiler ON — and the profiler is free: that run measured
+**44.790 s/step** against **44.752** for the same binary with it off.
 
 | phase | ms/call | MB/call |
 |---|---|---|
-| **begin(total)** | **47.456** | |
-| &nbsp;&nbsp;A gather (the memcpy **and its bsync**) | **18.498** | 444.0 |
+| **begin(total)** | **23.675** | |
+| &nbsp;&nbsp;A gather (the memcpy **and its bsync**) | **8.227** | 444.0 |
 | &nbsp;&nbsp;regcmd synth | 0.085 | |
 | &nbsp;&nbsp;full-surface SENT seed | 0.312 | 2.5 |
-| &nbsp;&nbsp;bsync-in (maf+mrc+mtk+mcc TO_DEVICE) | **15.695** | 418.5 |
-| &nbsp;&nbsp;submit — the blocking ioctl, i.e. the NPU | 3.410 | |
-| &nbsp;&nbsp;bsync-out (mcc FROM_DEVICE) | **9.400** | 292.2 |
-| &nbsp;&nbsp;per-core parallel accumulate | 1.177 (n=552) | |
+| &nbsp;&nbsp;bsync-in (maf+mrc+mtk+mcc TO_DEVICE) | **6.510** | 418.5 |
+| &nbsp;&nbsp;submit — the blocking ioctl, i.e. the NPU | 3.517 | |
+| &nbsp;&nbsp;per-core parallel accumulate | 1.172 (n=552) | |
+| &nbsp;&nbsp;bsync-out (mcc FROM_DEVICE) | **4.971** | 292.2 |
 | &nbsp;&nbsp;pool dispatch + join | **0.024** | |
-| **end(total)** | **10.894** | |
-| &nbsp;&nbsp;end bsync (mcc FROM_DEVICE, a SECOND time) | **9.066** | 313.2 |
-| &nbsp;&nbsp;end copy-back | 1.828 | |
+| **end(total)** | **6.737** | |
+| &nbsp;&nbsp;end bsync (mcc FROM_DEVICE, a SECOND time) | **4.898** | 313.2 |
+| &nbsp;&nbsp;end copy-back | 1.838 | |
 
-**~1.47 GB of DMA cache maintenance per call, ~52 ms of a 58 ms call, against a 3.4 ms submit.**
-1467 MB / 52.7 ms = **27.8 GB/s** — a DRAM-rate cache-maintenance figure, not an ioctl-count figure,
-which is what says the cost is *bytes*, not *calls*.
+**1.47 GB of DMA cache maintenance per call — 24.6 ms of a 30.4 ms call, against a 3.5 ms submit.**
+1467 MB / 24.6 ms = **59.6 GB/s**, a DRAM-rate cache-maintenance figure: the cost scales with
+*bytes*, not with ioctl count. r105 estimated the unexplained fixed cost at "about 24 ms per call";
+the sync total here is 24.6 ms and the measured saving below is 22.7 ms.
 
-All three named suspects are refuted by the same table:
+All three suspects r105 named are refuted by the same table:
 
 - `pthread_create` per call — **0.024 ms**. There is no per-call thread creation: the pool is already
   persistent (`orki_npu_pool_ensure` / `c->pgen` + condvar). The suspicion was reasonable from the
   `pthread_*` calls visible in the file, but those are the *dispatch* to an existing pool.
-- the A gather — real, but it is the `orki_bsync` at the end of the gather, not the memcpy.
-- the single-threaded `Sk==1` copy-back — **1.828 ms**.
+- the A gather — real, but it is the `orki_bsync` at the end of the gather, not the memcpy: 444 MB
+  synced for a few MB written.
+- the single-threaded `Sk==1` copy-back — **1.838 ms**, and it is unchanged by the fix.
 
-A caveat on the ABSOLUTE ms/call above, which matters for honesty and not for the diagnosis. That
-profile came from the first NPU run of the session, immediately after a `make -j8` — a cold page
-cache and a box under reclaim — and it measured 69.4 s/step where the same binary measures 44.4 s/step
-warm. The profiler itself is NOT the cause: re-run warm on the fixed tree it costs **24.455 vs
-24.420 s/step**, i.e. nothing. So the inflation was the environment, and it fell on exactly the
-phases that walk memory — which is itself a (weak) corroboration rather than a confound. The
-PROPORTIONS are what the fix was built from; the warm before/after totals below are the numbers to
-quote.
+A note on a misleading first measurement, recorded so the next person does not repeat it. The FIRST
+profile of the session, taken immediately after a `make -j8` with a cold page cache, read 58 ms/call
+and 69.4 s/step — 1.55x the warm figures, with the inflation landing entirely on the memory-walking
+phases. The profiler was suspected and is innocent (see above). Take a profile warm.
 
 ## 3. The mechanism
 
@@ -134,7 +134,30 @@ Correctness, all arms:
 - `test_f16colsplit` nc=3 == nc=1 **BIT-EXACT, maxerr 0.00e+00** on all 8 shapes including
   `M=128 K=3584 N=18944`.
 
-PLACEHOLDER-MORE
+### The same probe, after
+
+Warm, final tree, `ORK_CS_PROF=1` (24.204 s/step with it on — again free):
+
+| phase | before | after |
+|---|---|---|
+| begin(total) | 23.675 ms | **5.646 ms** |
+| &nbsp;&nbsp;A gather | 8.227 ms / 444.0 MB | 0.654 ms / 3.1 MB |
+| &nbsp;&nbsp;bsync-in | 6.510 ms / 418.5 MB | 0.033 ms / 0.8 MB |
+| &nbsp;&nbsp;submit (the NPU) | 3.517 ms | 3.800 ms |
+| &nbsp;&nbsp;bsync-out | 4.971 ms / 292.2 MB | 0.087 ms / 3.0 MB |
+| end(total) | 6.737 ms | **2.054 ms** |
+| &nbsp;&nbsp;end bsync | 4.898 ms / 313.2 MB | 0.216 ms / 9.2 MB |
+| &nbsp;&nbsp;end copy-back | 1.838 ms | 1.837 ms |
+| **total begin+end** | **30.41 ms** | **7.70 ms** |
+| **sync bytes** | **1467 MB** | **15.1 MB (97x less)** |
+
+**22.7 ms/call removed.** The submit is now 49% of the call. The phases the fix does not touch are
+unchanged to three digits (synth 0.085/0.085, seed 0.312/0.313, copy-back 1.838/1.837), which is the
+internal control: only the sync phases moved.
+
+One incidental confirmation: the A-gather counter reads `n=3228` before and `n=3220` after, equal to
+the begin count. Those eight extra gathers were calls that gathered A and then bailed on the
+512-program cap — exactly the case the early decline removes.
 
 ## 6. Reproducing
 

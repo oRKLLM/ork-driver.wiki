@@ -8,6 +8,33 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-10-09 (IV) — the domain-reference leak, root-caused: a reaped QUEUED job never puts
+**Board** 10.3.0.235 (ROCK 5B+) · kernel `6.1.115-vendor-rk35xx-npu` = armbian + **all 13** PR #390 commits · ork-driver 1.0.165
+
+Closes the first open limit of entry (III). `rknpu_job_timeout_clean()` reaps the RUNNING job *and*
+drains the rest of that core's `todo_list` into `schedule_work(&job->cleanup_work)` — but
+`rknpu_job_free()` never looked at `job->dom_held`, so every queued job it frees took a domain
+reference with it. The trigger is ork-driver's own `ork_npu_reap_stuck()`, whose NONBLOCK fp16 dummy
+queues (rather than runs) when the stuck core's job is not yet past its timeout, and which the
+BLOCKING drain behind it does not retire.
+
+Per-callsite counters (`rknpu.dom_dbg`) plus the fix behind `rknpu.dom_fix`, one kernel, two arms,
+full `make test` each:
+
+| arm | jobs freed holding a ref | queued jobs reaped | domain-switch timeouts | reclaim |
+|---|---|---|---|---|
+| `dom_fix=0`, `dom_reclaim=1` | **3** | 3 | 1 | `refcount=3 -- forcing to 0` |
+| `dom_fix=1`, `dom_reclaim=0` | 3 | 3 | **0** | **never fires** |
+
+`[leaked] == [queued reaped] == the reclaimed refcount`. The fix is three lines in
+`rknpu_job_free()`; `ORKD_DOM_API` passes in both arms, and in the second it passes with the reclaim
+backstop **disabled**. Branch `rknpu-domain-ref-leak` in `oRKLLM/rk3588-kernel`, off
+`rknpu-iommu-rework`; keep `#patchB5` as the backstop.
+
+Also settled here: `TEST_SLICE_RESCUE` / the four failing `i4` shapes reproduce **identically on the
+stock armbian kernel**, so they are a `.235` board property, not PR #390 and not our kernel work.
+→ [full writeup](Exp-2026-10-09-The-Domain-Reference-Leak)
+
 ### 2026-10-09 (III) — PR #390 is missing reclaim-and-retry; found on a second board
 **Board** 10.3.0.235 (ROCK 5B+, NEW) · kernel `6.1.115-vendor-rk35xx-npu` = armbian + **exactly** PR #390's ten commits
 
