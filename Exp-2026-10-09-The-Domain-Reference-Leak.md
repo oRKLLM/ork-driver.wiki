@@ -1,0 +1,95 @@
+# Exp-2026-10-09 — the IOMMU domain-reference leak, root-caused
+
+Follow-up to [Exp-2026-10-09 — PR #390 alone does not fix the domain
+switch](Exp-2026-10-09-PR390-Alone-Does-Not-Fix-The-Domain-Switch), which closed with two open
+items. The first — *"`#patchB5` treats the symptom. `refcount=2` with no jobs in flight means some
+path still fails to put, and that root cause is not found"* — is now closed.
+
+## What leaks
+
+`rknpu_job_schedule()` takes exactly one `iommu_domain_refcount` reference per job and records it in
+`job->dom_held`. PR #390 added three release sites, and they are complete for the jobs that reach
+them:
+
+| path | site |
+|---|---|
+| completion | `rknpu_job_done()`, `drivers/rknpu/rknpu_job.c` |
+| abort | `rknpu_job_abort()` |
+| reap of the **running** job | `rknpu_job_timeout_clean()` (commit `ccee4525`) |
+
+A fourth path frees jobs and releases nothing. After retiring the running job,
+`rknpu_job_timeout_clean()` drains the **rest of that core's `todo_list`**:
+
+```c
+do {
+        schedule_work(&job->cleanup_work);
+        spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+        if (!list_empty(&subcore_data->todo_list)) {
+                job = list_first_entry(&subcore_data->todo_list, struct rknpu_job, head[i]);
+                list_del_init(&job->head[i]);
+        } else {
+                job = NULL;
+        }
+        spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+} while (job);
+```
+
+Every job on that list was put there by `rknpu_job_schedule()`, so every one holds a reference — and
+`rknpu_job_cleanup()` → `rknpu_job_free()` never looked at `dom_held`. One leak per queued job
+reaped.
+
+An audit of all eight `rknpu_iommu_domain_get_and_switch()` call sites found this to be the **only**
+unbalanced one. The other seven (`rknpu_gem_object_create`, `rknpu_gem_object_destroy`,
+`rknpu_gem_destroy_ioctl`, `rknpu_gem_sync_ioctl`, `RKNPU_ACT_SET_DOMAIN`,
+`RKNPU_SET_IOMMU_DOMAIN_ID`, `rknpu_iommu_free_domains`) put on every exit including the error paths,
+and a failed get takes no reference, so the `return` in the three-strike retry loops is correct.
+
+## What makes it fire
+
+**ork-driver's own `ork_npu_reap_stuck()`** (`src/npu/core/device.c`), which exists precisely to drive
+`rknpu_job_timeout_clean`. It submits a **NONBLOCK** fp16 dummy per core (`flags=0x1|0x2`,
+`timeout=300`) and logs `ork: reap-stuck: fp16 nonblock dummy core=N (trigger timeout_clean)`.
+
+`rknpu_submit()` calls `rknpu_job_timeout_clean()` *before* scheduling, but it only reaps a job that
+is already **past its own timeout**. When the stuck core's job is not yet past it, the dummy does not
+run — it **queues**. The BLOCKING drain that `ork_npu_reap_stuck` issues next does not retire it
+either: that job is itself aborted, and `rknpu_job_abort()` unlinks only itself. So the dummy sits in
+`todo_list` until some later `timeout_clean`, which frees it — and takes its domain reference away
+with it. Three cores, so up to three per episode; the measured counts were 2 and 4.
+
+This is why the reproducer is the **full `make test`** and not `orkd_dom_api`: the leak is created by
+the earlier tests that drive recovery (`i4`, `test_slice_rescue`, the fp16 colsplit drop path), and
+`orkd_dom_api` is merely the first thing afterwards that needs a domain switch.
+
+## Evidence
+
+A per-call-site counter array (`rknpu.dom_dbg`, module param, built-in → visible at
+`/sys/module/rknpu/parameters/dom_dbg`) was added to the 13-commit series, together with the
+candidate fix behind `rknpu.dom_fix` so one kernel serves both arms. Indices:
+`[0]` schedule gets, `[1]` done puts, `[2]` abort puts, `[3]` reap-of-running puts,
+`[4]` **jobs freed while still holding a reference**, `[5]` **queued jobs reaped**, `[6]` frees.
+
+ARM_PLACEHOLDER
+
+## The fix
+
+Release it in `rknpu_job_free()` — the single destructor every teardown reaches, and the same place
+and shape as the fence rescue PR #390 already put there (`aedcff95`):
+
+```c
+	if (test_and_clear_bit(0, &job->dom_held))
+		rknpu_iommu_domain_put(job->rknpu_dev);
+```
+
+`test_and_clear_bit()` keeps it at most once per job, so the three existing release sites are
+unchanged and the normal completion path is unaffected: by the time `cleanup_work` runs on a job that
+completed, `rknpu_job_done()` has already cleared the bit.
+
+Prepared as a single commit on `oRKLLM/rk3588-kernel` branch `rknpu-domain-ref-leak`, off
+`rknpu-iommu-rework` (PR #390). **Not** fast-forwarded into the PR branch.
+
+## Keep the reclaim anyway
+
+`#patchB5`'s reclaim-and-retry is still worth shipping with this. It is the backstop for any future
+unbalanced path, and it is what turns such a path from a permanent wedge into a logged anomaly. With
+the leak fixed it should simply never fire — which is itself the regression test.

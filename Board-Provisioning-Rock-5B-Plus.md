@@ -14,7 +14,7 @@ Sibling page: [Kernel Modifications](Kernel-Modifications), which covers the *ot
 | DDR clock | 2112 MHz | **no `dmc` device at all** | **2400 MHz** |
 | A76 max | 2400 MHz | 2304 MHz | **2400 MHz** |
 | BL31 | rkbin | upstream TF-A | rkbin v1.56 |
-| OS / root | Armbian, custom kernel | Armbian `6.1.115-vendor-rk35xx`, NVMe | unchanged |
+| OS / root | Armbian, custom kernel | Armbian `6.1.115-vendor-rk35xx`, NVMe | Armbian, **micro SD** (see below) |
 
 `.235` is therefore **+13.6% DDR clock** over `.236` and matched on A76. The two boards are *not*
 interchangeable for measurement — see "Comparability" at the bottom.
@@ -275,6 +275,38 @@ A STREAM-style triad does **not** distinguish the two memory systems — it satu
 both because it is CPU-bound, well under the ~30 GB/s DRAM ceiling measured in
 [Exp-2026-09-05](Exp-2026-09-05-Session-Findings). Any claim that `.235` has more usable bandwidth
 needs a test that actually reaches the ceiling (concurrent CPU+NPU), not a single-engine triad.
+
+## The M.2 slot stopped linking — and that is probably the DRIVE, latched
+
+`.235` now boots from **micro SD**, not the NVMe, because partway through this work the M.2 slot
+stopped training:
+
+```
+rk-pcie fe150000.pcie: PCIe Linking... LTSSM is 0x1
+rk-pcie fe150000.pcie: PCIe Link Fail, LTSSM is 0x0, hw_retries=0
+```
+
+`LTSSM 0x1` is Detect.Active falling back to `0x0` = **no receiver detected**. Three things were
+ruled out by measurement, so do not re-chase them:
+
+- **Not the regulator.** Watching `/sys/class/regulator/*/state` for `vcc3v3_pcie30` across a
+  `rk-pcie` rebind shows it `enabled` for the full ~2 s training window and released on failure.
+  The slot is powered the whole time.
+- **Not the device tree.** The booted DTB was **byte-identical** (same sha256) to a known-good
+  build, `status = "okay"`, `num-lanes = <0x02>`, `reset-gpios` and `vpcie3v3-supply` present.
+- **Not the bootloader.** The NVMe linked fine *twice after* the SPI reflash, and the failure
+  persisted after restoring the original SPI image byte-for-byte.
+
+Moving the drive to the board's other M-key slot (`fe160000`) failed identically, which reads like
+"two dead slots" and is misleading.
+
+**The likely cause is the drive latching after an abrupt power cut** (here: a 10 s power-button
+hold while the system was running). Reported independently from earlier Rock 5B experimentation: a
+drive that looks dead comes back once it has been **initialised in another machine** and returned.
+The fix is a USB-M.2 enclosure or any other host, not a board repair.
+
+Worth resolving rather than leaving: these M.2 controllers are the critical path for the intended
+two-node **RDMA PCIe fabric**, so a wrong "dead slot" verdict would condemn good hardware.
 
 ## Still outstanding on `.235`
 
