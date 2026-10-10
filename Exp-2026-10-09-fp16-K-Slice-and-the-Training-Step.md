@@ -271,6 +271,15 @@ colsplit was built for, and validated on, far larger matmuls than a 1024x256x102
 The finding is recorded so the next person measures `ORK_NPU_MC=1` before assuming three cores help
 on a many-small-fp16-matmul workload. Root-causing the fixed cost is the open item.
 
+> **RESOLVED, same day** — see *Exp-2026-10-09 Colsplit Whole-Buffer Cache Maintenance*. The fixed
+> cost is **whole-buffer DMA cache maintenance over dead bytes**: `orki_bsync()` syncs `b->size` and
+> the per-core colsplit scratch only ever grows, so every call was charged ~1.47 GB of cache
+> maintenance (24.6 ms of a 30.4 ms call) against a 3.5 ms submit. All three suspects named above are
+> refuted by the phase profile — pool dispatch+join is 0.024 ms/call (the pool is already
+> persistent), the `Sk==1` copy-back is 1.838 ms, and the "A gather" cost is its trailing
+> whole-buffer `orki_bsync`, not the memcpy. Syncing the live extent: 3-core 44.752 -> 24.964 s/step,
+> **three cores now beat one by 1.21x**, and the `ORK_NPU_MC=1` advice above is retired.
+
 Minor, measured, declined: the 36 CPU fallbacks are GDN `in_proj_a`/`in_proj_b` `dX`, whose
 contraction is 16 and fails `K%32`. Padding K to 32 with zero rows would be exact and would put them
 on the NPU — but they now cost **0.01 s/step in total** in the NEON `cpu_nn`. There is nothing to
