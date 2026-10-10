@@ -327,3 +327,43 @@ be accepted without one of the two tests above.
 - `.236`'s own `pvtm-volt-sel` is unread (no persistent journal, dmesg rolled). Worth capturing at
   its next natural reboot: if it is also `2`, that is direct evidence the 2400 override is safe on
   sibling silicon rather than a lucky bin.
+
+---
+
+## 2026-10-09 — `.235` moved onto the `.236` board tree, with SRAM
+
+Per a direction call: **one kernel for both nodes**, feature parity except where the hardware
+differs. `.235` no longer runs a bespoke "PR #390 bed" build. It is built from the same source state
+`.236` runs — `oRKLLM/rk3588-kernel` branch `board-snapshot-2026-10-09` (`8fac2134ab53`, a snapshot of
+`.236`'s working tree, armbian `rk-6.1-rkr5.1` + the ork commits + its uncommitted hunks) — with
+`.235`'s own stock armbian `.config`, `CONFIG_ROCKCHIP_RKNPU_SRAM=y`, and the
+[domain-reference leak fix](Exp-2026-10-09-The-Domain-Reference-Leak). `LOCALVERSION` stays
+`-vendor-rk35xx-npu`, so `/boot/RESTORE_STOCK_KERNEL.sh` still reverts to stock in three symlink
+flips. Config delta vs `.235` stock is the SRAM line plus the out-of-tree armbian wifi drivers this
+tree does not carry.
+
+Verified after install: `uname -r` `6.1.115-vendor-rk35xx-npu`; DDR `performance` @ 2400 (bootloader,
+unaffected); NPU SRAM **live** — `/proc/device-tree/npu@fdab0000/rockchip,sram` present and
+`RKNPU: sram region: [0x00000000ff001000, 0x00000000ff0f0000), sram size: 0xef000` (956 KB), where
+before it reported `freeSRAM=0KiB`.
+
+### Correction: the A76 overlay is still REQUIRED
+
+This page says above that `.236`'s DT carries `<0xf9 0xffff>` on all four top OPPs and that the gate
+is "a modification carried by `.236`'s custom kernel build". **That is not true of
+`board-snapshot-2026-10-09`.** Its `rk3588s.dtsi` `cluster1-opp-table` ungates only up to
+`opp-2208000000`; `opp-2256/2304/2352/2400` keep their stock PVTM masks, and the built
+`rk3588-rock-5b-plus.dtb` shows `opp-2304000000 = <0xf9 0x24>`, `opp-2400000000 = <0xf9 0x80>`.
+Booted without `user_overlays=rk3588-a76-2400`, `.235` came up at **cpu4 2304 / cpu6 2352**. With the
+overlay restored it is 2400/2400 on both clusters. So keep the overlay; do not remove it on the
+assumption the DTS covers it, and re-check that assumption for `.236` at its next reboot.
+
+### No remote power control for `.235` — plan around it
+
+Home Assistant exposes exactly one usable outlet, `Rock 5B Plug` (Hallway), and that is **`.236`**.
+The `Office` outlet `Radxa Rock 5B Blue - 32GB` reads `unavailable`. A hard wedge on `.235` therefore
+needs someone physically present. One happened on the very first NPU workload after this kernel
+change (details in [the leak write-up](Exp-2026-10-09-The-Domain-Reference-Leak)): `./i4` drove a
+soft-reset storm and the machine went silent at 99.9 s uptime with no panic, no oops and no
+netconsole output. Until a switchable outlet is wired for `.235`, treat every NPU run on it as
+something you may not be able to recover remotely.

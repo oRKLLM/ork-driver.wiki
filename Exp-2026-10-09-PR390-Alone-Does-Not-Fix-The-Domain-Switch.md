@@ -88,6 +88,14 @@ fails to put**, and that root cause is not found. The reclaim converts a permane
 bounded, recoverable anomaly — which is worth having, and is why `.236` has it — but the leak is the
 real bug and is still open.
 
+> **CLOSED the same day.** The leaking path is `rknpu_job_timeout_clean()` freeing the jobs still
+> QUEUED on a core's `todo_list` without releasing their `dom_held` reference; the fix is one
+> `test_and_clear_bit` + `rknpu_iommu_domain_put()` in `rknpu_job_free()`. Measured: 3 leaks == the
+> reclaimed `refcount=3`, and with the fix the whole suite logs zero domain-switch timeouts even at
+> `dom_reclaim=0`. See
+> [Exp-2026-10-09 — the IOMMU domain-reference leak, root-caused](Exp-2026-10-09-The-Domain-Reference-Leak).
+> Branch `rknpu-domain-ref-leak` in `oRKLLM/rk3588-kernel`, off `rknpu-iommu-rework`.
+
 **2. A single pass in isolation proves nothing here, and nearly misled this investigation.** Run
 alone on a fresh boot, `orkd_dom_api` **passed on the unpatched PR #390 kernel too**, because the
 switch never timed out — the reproducer is one-trial-per-boot and the wedge is created by the
@@ -97,7 +105,11 @@ switch never timed out — the reproducer is one-trial-per-boot and the wedge is
 ## Not caused by this change
 
 - `TEST_SLICE_RESCUE` (`int4 rescue rc=-1`) fails on **both** arms. It is the int4 doorbell path and
-  is untouched by the reclaim.
+  is untouched by the reclaim. **Confirmed 2026-10-09 on the STOCK armbian kernel** (`6.1.115-vendor-rk35xx`,
+  zero ork patches) with shape-for-shape identical results, so it is not PR #390 and not any of our
+  kernel work — it is a `.235` board property. See
+  [Exp-2026-10-09 — the IOMMU domain-reference leak](Exp-2026-10-09-The-Domain-Reference-Leak) and the
+  `run_i4_bchain_db` row in `OPS_REGISTRY.md`.
 - `TEST_F16COLSPLIT` failed once in-suite on arm 2 at its largest shape (M=128 K=3584 N=18944) and
   passed on arm 1. It then passed **3/3 in isolation** on the same kernel. Intermittent under suite
   load, pre-existing; **not** a regression from the reclaim. Do not read a single in-suite failure of
