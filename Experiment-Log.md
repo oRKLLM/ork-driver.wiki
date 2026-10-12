@@ -29,6 +29,19 @@ predicted 2.67×) but the *smaller* term. `Wb` is pinned at 64 for every K ≥ 2
 headroom is. `ORK_I4_NOROT=1` returns **identical** geometry, closing the Hadamard rotation as a
 suspect by measurement rather than by argument.
 
+**Follow-up, same day:** `Wb` **can** be raised — **2.21×** on a single matmul — but the pair that
+unlocks it is **`H`**, not the weight-bank count (the shipped `0x1040` = `0xb1` is already
+DATA=1/WEIGHT=11, i.e. maximally weight-biased, so pairing can only *shrink* the weight side). Best
+valid point **n=2 / Wb=320 at K=2048, 1707 vs 3626 µs**, 56 programs against 512. The lever works at
+**K ≤ 2048 only** — at K ≤ 1536 no split change is needed at all (the shipped `(131072/K)&~63`
+under-uses by 5× at K=1024 and 7× at K=768), and at K ≥ 4096 it is dead, because `0x1040` also carries
+the K-reduction schedule and only the captured `0xb1` survives there. Three predictions were written
+down first and measured against: maximising `n(12−n)` is the **wrong objective** (the binding term is
+activation DMA `M·N·K/Wb`, a function of `Wb` alone); **transposition is net negative** (the weight
+already streams once CBUF-resident, and `nc ≤ ceil(M/Wb)` would cap a transposed prefill at 2 cores);
+and **K-slicing below 2048 is 4.5× slower**, though slicing *to* 2048 to reach the lever pays 1.24×.
+Expect **~1.5–1.7× overall** on a real model — worth taking for **capacity**, not speed parity.
+
 Same page: the reset toll on mixed-precision packs (**~105 ms per weight**, 221 resets), the fix being
 **arrangement not policy** (contiguous promotion 221 → 4 resets, 5.57×), scatter beating contiguous
 **1.92×** once resets are free, and the ladder's real cost — **GPTQ is free and worth 12%, SmoothQuant

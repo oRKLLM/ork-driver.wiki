@@ -440,7 +440,16 @@ value-driven, not geometric — garbage values hit the in-band int16 doorbell se
 cost misses and retries (see [[NPU-Quirks]], the int4 doorbell seed being in-band for int16 output).
 Its output is garbage by construction and its correctness is not reported.
 
-### Derivations this opens — NOT yet measured
+### Derivations this opens — ⚠ ALL THREE NOW MEASURED IN §8, AND TWO ARE REFUTED
+
+> **Read §8 before acting on anything below.** These were arithmetic over the measured `hcap` table
+> and the `Wb` expression, written down as predictions so that measurement could test them. It did:
+> **(a)** the `n(12−n)` objective is **wrong** — the binding term is activation DMA, a function of
+> `Wb` alone, and the knob that unlocks `Wb` is **`H`**, not the weight-bank count; **(b)** the DMA
+> asymmetry is **inverted** (the weight streams *once*, the activation is re-streamed) and
+> transposition is net negative; **(c)** the slicing table is arithmetically right but **physically
+> wrong** — slicing below K=2048 is 4.5× *slower*. What survives: `Wb` genuinely can be raised, worth
+> **2.21×**, at K ≤ 2048 only. The text is kept unedited below as the record of what was predicted.
 
 Flagged explicitly as arithmetic over the measured `hcap` table and the `Wb` expression, pending a
 board run:
@@ -495,3 +504,213 @@ The gap is **not** "int4 issues more submits" and **not** `H` alone. The int4 da
 each matmul into ~855× more chained programs — `Wb`=64 N-tiling at ×43 and `H` at ×19 — against a
 48× lower per-program cost, netting 3.50×. **`Wb` is where the remaining headroom is**, and the
 12-bank split is the mechanism that would move it.
+
+## 8. `Wb` CAN be raised — 2.21× — but the pair is `H`, not the bank count, and only at K ≤ 2048
+
+Section 7 left three derivations open. **All three are now measured, and two are refuted.** Board
+10.3.0.236 · kernel `6.1.115-vendor-rk35xx-fencefix` · governors verified · matmul-level through
+`ork_i4_mm_run` (the production BCHAIN path) at real shapes.
+
+The headline: `Wb` can be raised, worth up to **2.21×** on a single matmul — but the mechanism is not
+the hypothesised one, the objective function proposed in §7(a) is wrong, and the lever dies entirely
+at K ≥ 4096.
+
+### 8.1 "DO NOT RAISE IT" is an artifact of an unpaired knob — but the missing pair is `H`
+
+**Measured (git archaeology).** The 2026-08-21 commit order was `e730244` (23:57, "5.5× too small")
+→ `4796f8c` (00:07, "M=64-only, times out at production M") → `0c89c31` (00:13, "containment rule,
+DO NOT RAISE IT") → `0a7a6f1` (00:33, the 0x1040 crack) → `105438e` (11:59, `ORK_I4_DBNK` added).
+**`ORK_I4_DBNK` did not exist when the `Wb` sweep ran**, and the sweep set only `ORK_I4_WB`.
+`i4_bank_sweep.c` still had exactly two modes — `wb` alone and `split` alone. Nothing had ever swept
+them jointly. So §7's suspicion that the knob was unpaired is confirmed.
+
+**But §7's reasoning for why that mattered was backwards.** The int4 default `0x1040` is the captured
+value `0xb1` = DATA=1 / WEIGHT=**11**, and `mregs` defaults to `0x5f`, which deliberately excludes bit
+`0x20` — so int4 never recomputes `0x1040` and the split is frozen at its **most weight-biased**
+setting. There was never any weight-bank capacity to be gained by pairing; pairing can only *shrink*
+the weight side. Leaving the split alone was the most favourable choice for a large `Wb`.
+
+**Measured controls** (K=2048, N=2048, M=128, 2 passes each):
+
+| arm | H | Wb=64 | Wb=128 | Wb=256 |
+|---|---|---|---|---|
+| n=1 (`0xb1`, WEIGHT=11) — shipped | 8 | ok | SELFHEAL | SELFHEAL |
+| n=2 (`0xa2`) with H **forced back to 8** | 8 | ok | SELFHEAL | SELFHEAL |
+| n=4 (`0x84`) with H **forced back to 8** | 8 | ok | SELFHEAL | SELFHEAL |
+| n=2 (`0xa2`), H=16 (its natural value) | 16 | ok | ok | **ok** |
+| n=1 (`0xb1`) with H **forced to 16** | 16 | WRONG | WRONG | WRONG |
+
+**The split alone unlocks nothing. `H` is what unlocks `Wb`** — and `H` in turn needs the split,
+because DATA=1 cannot hold H=16. So the pairing is real but runs through `H`.
+
+**The two failure modes are distinct, and that is diagnostic:** capacity violations give **WRONG**
+(silent miscompute); H-gate violations give **SELFHEAL** (hardware stall, driver retry, *correct*
+checksum after ~4.7 s). `4796f8c`'s observation was correct; its attribution — "a correctness wall at
+the bank width" — was not.
+
+### 8.2 The joint matrix
+
+**Measured**, K=2048 N=2048 M=128, 4 reps, both validity criteria applied (bit-exact against the
+default-config reference **and** not time-inflated). Baseline 3570–3654 µs.
+
+| n | 0x1040 | H | Wb=64 | 128 | 192 | 256 | 320 |
+|---|---|---|---|---|---|---|---|
+| 1 | `0xb1` | 8 | ok 3661 | SELFHEAL | – | SELFHEAL | – |
+| 2 | `0xa2` | 16 | ok 3301 | ok 2260 | ok 1999 | ok **1773** | ok **1707** |
+| 3 | `0x93` | 24 | ok 3198 | ok 2223 | ok 1925 | ok 1718 | WRONG |
+| 4 | `0x84` | 32 | ok 3150 | ok 2238 | ok 1968 | ok 1807 | WRONG |
+| 5 | `0x75` | 40 | – | ok 2136 | ok 1887 | WRONG | WRONG |
+| 6 | `0x66` | 48 | ok 3145 | ok 2171 | ok 1960 | WRONG | WRONG |
+| 8 | `0x48` | 64 | ok 3088 | ok 2372 | – | WRONG | – |
+| 11 | `0x1b` | 64 | rc-fail | rc-fail | rc-fail | – | – |
+
+**Best valid point: n=2 / Wb=320 → 1707 µs = 2.09×, 56 programs against 512.**
+
+The **WRONG** boundary is predicted exactly by the weight-bank capacity rule
+`Wb·K/2 ≤ (12−n)·32768` for every n=2…8. Only n=1 breaks it, because the separate H-gate bites first.
+
+### ⚠ `n(12−n)` is REFUTED as the objective — the binding term is activation DMA
+
+§7(a) proposed maximising `H·Wb ∝ n(12−n)`, predicting n=6 and up to 3.27×. **The measurement is not
+program-count-bound at the margin.** n=4/Wb=256 has 32 programs and is *slower* (1807 µs) than
+n=3/Wb=256 with 48 (1718 µs) and n=2/Wb=320 with 56 (1707 µs). The best point has `n(12−n)` = 20, not
+36, and **6/6 does not even reach it** (n=6 caps at Wb=192, 1.82×).
+
+The binding term is **activation DMA = `M·N·K/Wb`**, which depends on **`Wb` alone** (see §8.3). The
+correct objective is therefore: **take the smallest `n` that clears the H-gate, leaving the most
+weight banks for the largest `Wb`.** At K=2048 that is n=2.
+
+### The gate is a non-monotonic measured table, not a formula
+
+**Measured**, K=2048 n=2, H forced, Wb=128/256: H=8 SELFHEAL, H=10 SELFHEAL, **H=12 ok**, H=14
+SELFHEAL, **H=16 ok**, H=24/32/40/48/64 ok. At K=1536 the default H=11 already clears it. No
+H-threshold, byte-budget or mod-4 rule survives all points. Same shape as `orki_i4_hcap` and the fp16
+K=128 envelope: **scan, never bisect.**
+
+### K generalisation — this is the real limit on the lead
+
+**Measured**, M=128, N=2048 unless noted:
+
+| K | default µs | best (n, Wb) | µs | speedup |
+|---|---|---|---|---|
+| 768 | 1725 | n=1, 256 | 1458 | 1.18× |
+| 1024 | 1892 | n=1, 640 | 1478 | 1.28× |
+| 1280 | 2693 | n=1, 256 | 1697 | 1.59× |
+| 1536 | 2913 | n=2, 384 | 1615 | 1.80× |
+| **2048** | 3626 | **n=2, 320** | **1707** | **2.09×** |
+| **2048, N=6144** | 10393 | **n=2, 320** | **4704** | **2.21×** |
+| 4096 | 5327 | *none valid* | — | 1.00× |
+| 5120 | 6697 | *none valid* | — | 1.00× |
+
+At **K ≤ 1536 no split change is needed at all** — `Wb` raises at the shipped `0xb1`, because `H` is
+already ≥ 11 there. The shipped `(131072/K)&~63` under-uses by **5× at K=1024 and 7× at K=768**.
+`e730244`'s 11-bank reading was right *at those K*; `4796f8c`'s correction was right only at
+K=2048/H=8. **Both were partial, which is why the question stayed open for seven weeks.**
+
+At **K ≥ 4096 the lever is dead**: `0x1040` ≠ `0xb1` gives rc-fail at *every* `Wb` including the
+default 64 (n=2/4/6/8 all rc-fail at K=4096 and K=5120), and `Wb`>64 at `0xb1` also rc-fails. `0x1040`
+carries the K-reduction schedule as well as the split, and the captured value is K-sensitive — only
+`0xb1` survives at large K. The boundary in (2048, 4096) is unmeasured.
+
+**M-independence (measured):** 2.09× at M=128, 2.07× at M=256, 2.08× at M=512; n=1/`Wb`>64 self-heals
+at M=32…512 alike. The gate is **H**, not `NG` and not M.
+
+### 8.3 Q1 — transposition is REFUTED, and the DMA asymmetry is the INVERSE of §7(b)
+
+The algebra is **confirmed**: ratio exactly 1.000 at K=1024/2048/4096/8192; 0.993 at K=5120. §7's
+0.7% figure stands.
+
+But §7(b) guessed the streaming direction wrong. **Measured from the code**
+(`i4/chain.c:363-390`, `i4/run.c:121`): the loop is **N-tile outer / M-group inner**, and
+`ORK_I4_WREUSE` defaults to 1, setting `CBUF_CON0[13]` for every `g>0` — so each weight N-tile is
+loaded **once** and held CBUF-resident across all `NG` M-groups. Therefore:
+
+- weight DMA = `N·K/2` — **the whole weight, exactly once** (2 MiB at K=2048 N=2048);
+- activation DMA = **`M·N·K/Wb`** — re-streamed every program (8.4 MiB at Wb=64, **1.68 MiB at Wb=320**).
+
+**The big matrix already streams once; the *small* 128 KiB activation is the one re-streamed ~65×.**
+That is also the mechanism behind §8.2 — `Wb` is the activation-re-stream divisor, which is why time
+tracks `Wb` and not `H·Wb`.
+
+Transposition is **net negative**, on three counts: (1) program count invariant; (2) the activation
+term `M·N·K/Wb` is *identical* under transposition — only the once-streamed term changes, 2 MiB →
+128 KiB; (3) **decisive — `nc` is clamped to `NC = ceil(dim/Wb)`**, so transposed `NC' = ceil(M/Wb)`
+and at M=128 you would need `Wb ≤ 42` for 3 cores, below the hard 64 minimum. **A transposed prefill
+matmul could never use more than 2 cores.** Plus `Cᵀ` must be transposed back (measured 244 µs) against
+a ~1.9 MiB saving worth ~410 µs — a wash before the core loss, clearly negative after.
+
+### 8.4 Q2 — padding negligible; K-slicing arithmetically right but physically REFUTED
+
+**Padding: confirmed negligible.** `N%64==0` is enforced at `chain.c:445`, so there is no `Wb`
+remainder. M-padding recovers `ceil(M/H)` slack only: 0.8% at M=128/H=3, worst case **3.1%** (H=22 at
+K=768), 0–0.3% at the lever's configs.
+
+**§7(c)'s table reproduces exactly — and measured time goes the other way** (M=128, N=2048):
+
+| Ks | programs | µs/slice | × slices | total NPU | + host accum (244 µs/extra slice) |
+|---|---|---|---|---|---|
+| 2048 | 512 | 3626 | 1 | **3626** | 3626 |
+| 1024 | 256 | 1892 | 2 | 3784 | 4028 |
+| 512 | 128 | 1569 | 4 | 6277 | 7009 |
+| 256 | 64 | 2053 | 8 | 16426 | 18135 |
+
+**8× fewer programs costs 4.5× more time.** There is a ~1.5 ms per-call floor (submit + drain +
+A-stage) that does not shrink with K. Confirmed end-to-end through the real sliced path (K=4096 as
+2×2048): unsliced 5327/5397 µs, sliced 7643 µs — **1.43× worse**.
+
+The premise also partly fails on paper: `Wb` floors to 64 for **all** K ≥ 2048, so 4096→2048 does not
+raise `Wb` at all and the program count is exactly neutral.
+
+**The one form that pays — the refined version.** Slice down **to** 2048, not below, not to cut
+programs but to move a K out of the dead zone into the range where the `Wb` lever is valid:
+
+| shape | unsliced | sliced + lever (n=2) | result |
+|---|---|---|---|
+| K=4096 N=2048 M=128 | 5327 µs | 2×2048, Wb=320 → **4285 µs** | **1.24×** |
+| K=5120 N=2048 M=128 | 6697 µs | 2×2048+1024, Wb=256 → 6474 µs | 1.03× (noise) |
+
+**Bit-exact verified** — unsliced `ref=10db0b1a8dc63164` (K=4096) and `1e842b943ba3c7e4` (K=5120) are
+identical to the sliced and lever-arm checksums.
+
+**Reachability:** the K-slice→BCHAIN decomposition **already exists** (`i4/run.c:195-240`) and already
+accumulates `C[e] += Ct[e]`. The only gate is the pack-time slice width, `#define ORK_I4_KS 10752`
+(`src/npu/internal.h:567`) — **10752, not 8192; 8192 is the int8 value.** It is a compile-time macro
+used by the loaders, so lowering it changes the `.orkpack` tile layout and existing packs must be
+rebuilt. The accumulate loop is scalar with a per-call `malloc` — both easy wins if pursued.
+
+### 8.5 Why this might not be worth shipping
+
+1. **It does not make native W4A4 competitive.** On Qwen3-1.7B (hidden 2048, ffn 6144), q/k/v/o/gate/up
+   are K=2048 and get ~2.1–2.2×; `ffn_down` is K=6144 and gets nothing without slicing, ~1.2× with it.
+   Expect **~1.5–1.7× overall**, leaving W4A4 still ~2× behind the inflate→W8A8 path. **Worth taking
+   for capacity** (half the weight RAM, the documented reason native W4A4 exists), not for speed parity.
+2. **The dominant failure mode is SELFHEAL, which the geometry ladder never sees.** The ladder in
+   `orki_i4_run_bchain_db` protects against `rc=-1` only; a self-heal returns a *correct* answer
+   ~1300× slower. One point (n=2/H=8/Wb=128) was fast-and-correct on pass 1 and a 4.7 s self-heal on
+   pass 2 — **non-deterministic at the frontier**. Any shipped point needs margin, and the self-heal
+   path needs to feed the ladder.
+3. **The best point has zero margin** — n=2/Wb=320 is *exactly* 10 banks (327680 B). Ship **Wb=256**
+   (2.01×, one bank of slack) over 320 (2.09×).
+4. **`nc ≤ NC = ceil(N/Wb)` starves multi-core on narrow N.** At N=512, Wb=320 leaves 2 chunks → 2
+   cores. Any new rule needs `Wb ≤ N/cores`.
+5. **`ORK_I4_DBNK` has a latent bug.** It computes `H = n * orki_i4_hcap(K)`, and `hcap` is a *ceil* at
+   non-dividing K, so it overshoots: at K=768, n=2 gives H=44 against a true ceiling of 42 — **measured
+   WRONG at every `Wb` tried.** It needs `min(n*hcap(K), n*16384/K)` or a per-(K,n) table.
+6. **Per-part risk.** `chain.c:542` records that `Wb` and `hcap` were measured on one die and that a
+   second RK3588 stalls at geometries the first runs. Shipping a *wider* default enlarges exposure to
+   exactly that.
+
+### Corrections this section forces on §7
+
+- **§7(a) `n(12−n)` is refuted as the objective.** The binding term is activation DMA `M·N·K/Wb`,
+  a function of `Wb` alone. Correct rule: smallest `n` clearing the H-gate. n=6 is not optimal and
+  cannot reach the best point.
+- **§7(a)'s "pairing would unlock weight capacity" is backwards.** The shipped split is already
+  maximally weight-biased; pairing only shrinks the weight side. The pair that matters is `H`.
+- **§7(b)'s DMA asymmetry is inverted.** The weight streams once (CBUF-resident); the activation is
+  the re-streamed operand. Transposition is net negative, decisively on the `nc ≤ ceil(M/Wb)` core clamp.
+- **§7(c) is arithmetically right and physically wrong.** Slicing below 2048 is strictly negative
+  (per-call floor ~1.5 ms); slicing *to* 2048 to reach the lever is the version that pays, 1.24×.
+- **`ORK_I4_KS` is 10752, not the 8192 named in §7(c)** — 8192 is the int8 slice width.
+- **No end-to-end model number was taken.** The gate for one is a dense W4A4 model where int4 matmuls
+  dominate prefill; Qwen3-1.7B-W4A4 is the shape that would answer it.
