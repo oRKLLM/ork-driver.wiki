@@ -714,3 +714,111 @@ rebuilt. The accumulate loop is scalar with a per-call `malloc` — both easy wi
 - **`ORK_I4_KS` is 10752, not the 8192 named in §7(c)** — 8192 is the int8 slice width.
 - **No end-to-end model number was taken.** The gate for one is a dense W4A4 model where int4 matmuls
   dominate prefill; Qwen3-1.7B-W4A4 is the shape that would answer it.
+
+## 9. Transposition REFUTED by measurement — and the `Wb` ceiling is confirmed to be reuse staleness
+
+§8 killed transposition on a core clamp. A follow-up tested whether re-optimising the bank split
+rescued it, on the argument that **the two reuse bits are one capability attached to whichever
+operand sits in the weight role** — so transposing would move the matrix you want resident into the
+role that the validated `WEIGHT_REUSE[13]` already covers, and the corrupting `DATA_REUSE[12]` would
+never be needed. The staleness cap tops out near 360 KiB, and only the *small* matrix fits under it
+untiled, which would give `NC=1` and both operands read exactly once.
+
+**It is expressible, and it is slower.** Board 10.3.0.236 · `6.1.115-vendor-rk35xx-fencefix` ·
+full-random int4 data · `ORK_I4_NOLADDER=1` so a refused geometry reports `rc!=0` instead of being
+silently re-tiled · new probe `tools/re/i4_role_probe.c`.
+
+### The discriminator, K=2048, identical MAC count
+
+| shape | `n:Wb:nc` | H | progs | cores | µs | |
+|---|---|---|---|---|---|---|
+| untransposed `N=2048 M=128` | default | 8 | 512 | 3 | 3536–3668 | ok |
+| untransposed | `2:320:3` | 16 | 56 | 3 | **1738** | ok |
+| untransposed | `2:320:1` | 16 | 56 | 1 | **259 930** | ⚠ SELFHEAL |
+| untransposed | `8:128:1` | 64 | 32 | 1 | **3106–3191** | ok |
+| **swapped `N=128 M=2048`** | **`8:128:1`** | 64 | 32 | 1 | **3642–3678** | ok, bit-exact |
+
+The clean comparison controls everything except role assignment — same split, same `Wb`, same 32
+programs, same per-program geometry, same single core, same A/B position: **3106 µs untransposed
+against 3642 µs swapped. The swapped shape is ~15% slower while moving roughly half the bytes.**
+Reproduced at K=1024 (2884 vs 2239 single-core). The prediction was that single-core transposed would
+beat a third of the untransposed 3-core time (~580 µs); it missed by **6.3×**.
+
+### Why the derivation failed — three steps, and the third was not on anyone's board
+
+**(a) The DMA arithmetic was overstated 2×.** The activation is **nibble-packed** (`need_af =
+NG·(2H)·(K/2)`), so the term is `NC·M·K/2`, not `NC·M·K`. The transposed advantage over the
+untransposed *best* is **1.35×, not 1.73×**.
+
+**(b) Decisive: these shapes are not activation-DMA-bound, so the saving buys nothing.** At matched
+programs, split and cores, **2.13 MiB took more time than 4.0 MiB**. Program count is not binding
+either at this working point — on the swapped shape 32 programs → 3642 µs, 43 → 3732, 64 → 3771,
+**512 → 4977**: a 16× swing in program count costs 37%. **Neither of the two terms the derivation
+optimises is the one setting the clock here.**
+
+**(c) The roles are not symmetric in SOFTWARE, even where they look symmetric in hardware.** The
+weight role is packed **once**; the activation role is nibble-packed **on the host, every call**, on
+the critical path (`orki_i4_tile_Aslice` in `bch_db_worker`):
+
+| | host A-pack |
+|---|---|
+| M=128, K=2048 | **23.9 µs** |
+| M=2048, K=2048 | **385.0 µs** |
+
+The measured single-core deficit is 3678 − 3190 = **488 µs**; the host-pack delta is **361 µs, ~74% of
+it.** A real `Cᵀ = Bᵀ·Aᵀ` puts the *big* matrix into the per-call host-pack role and the small one
+into the pre-packed resident role — **a 16× increase in per-call host work, structurally, and the
+exact opposite of what the idea was reaching for.** On top of the ~244 µs `Cᵀ` transpose-back, and on
+top of `ork_i4_mm_pack` having to run per call rather than once, since the activation changes every call.
+
+### The `NG`-axis core split: real, localized, and not worth building
+
+`nc ≤ NC` exists only because work is distributed by N-tile (`lc0 = i·NC/nc`). CBUF is per-core, so
+splitting the `g` axis instead is a pure work-distribution change — **~60–100 lines over 4 files**,
+mechanical, no new hardware risk. But measured 3-core scaling at fixed geometry is **1.35×**, which
+puts the transposed best at ~2700 µs (~2140 µs on an optimistic 1.70×) against **1738 µs today**.
+Removing the clamp just makes the transposed route lose by less.
+
+`NC=1` is also not a general regime: it is reachable only because the transposed weight is tiny.
+`K=2048 N=2048 M=128` at `Wb=2048` (`NC=1`, 8 programs, reuse off) was **REFUSED — doorbell miss.**
+
+### ✅ The `Wb` ceiling IS weight-reuse staleness — confirmed by removing the reader
+
+`K=2048 N=2048 M=128`, `n=2` (WEIGHT=10 banks → the law predicts `Wb ≤ 320`):
+
+| Wb | progs | `WREUSE=1` | `WREUSE=0` |
+|---|---|---|---|
+| default (64) | 512 | 3600 ok | 4725 ok |
+| 256 | 64 | 1851 ok | 2435 ok |
+| **320** | 56 | **1767 ok** | 2323 ok |
+| **384** | 48 | **WRONG** (1726 µs) | **2236 ok** |
+| **448** | 40 | **WRONG** (1714 µs) | **2331 ok** |
+| **512** | 32 | **WRONG** (1776 µs) | **2426 ok** |
+
+**The WRONG boundary vanishes entirely with reuse off**, confirming `ork_regs.h:139` by removing the
+reader of the retained bytes rather than by inference. It does **not pay** — best-with-reuse 1767 µs
+beats best-without 2071 µs (`6:512:3`, 12 programs), and reuse is worth 1.31× at the default geometry
+— but **`Wb` and the reuse flag are a pair that nothing enforces**: `orki_i4_bchain_try` picks `Wb`
+with no reference to `ORK_I4_WREUSE`, so setting `ORK_I4_WREUSE=0` silently forfeits ~1.6× of legal
+`Wb` headroom, and a `Wb` raise validated with reuse off would miscompute the moment reuse came back on.
+
+### ⚠⚠ Two hazards this surfaced, both live
+
+**1. The WRONG points were the FASTEST in the sweep (1714–1776 µs).** A timing-only sweep would have
+crowned `Wb=448` as the optimum. Combined with the known RNG trap — a patterned generator hides this
+corruption from a checksum — **neither gate alone is close to sufficient**, and the failure mode is
+*not* the slow self-heal the existing tooling is built to catch. **It is fast and wrong.**
+
+**2. Geometry validity is CORE-COUNT-dependent, and nothing in the code models that.** `2:320` is the
+best known config at `nc=3` (1738 µs) and fine at `nc=2` (1924 µs) — but at `nc=1` it took
+**259 930 µs**, a 150× self-heal storm. Same `K,N,M,H,Wb`; only the per-core chain length changed (56
+programs on one core against ≤24). `orki_i4_bchain_try` chooses `Wb` **from `K` alone**, so any future
+`Wb` table keyed on `(K)`, or even on `(K,N,M)`, is unsound. This is a live wedge risk independent of
+everything else here.
+
+### What this leaves — the lever is untransposed, and it is large
+
+**`2:320:3` at 1738 µs against the shipped default 3536–3668 µs is a 2.03× bit-exact single-matmul
+win, already expressible with env knobs.** The shipped `Wb = (131072/K)&~63` is **5× below its legal
+ceiling** at K=2048, and the default `0x1040 = 0xb1` (DATA=1) starves `H`. The blockers to making it a
+default are the two hazards above, not the speedup.

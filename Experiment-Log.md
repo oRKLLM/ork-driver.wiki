@@ -42,6 +42,23 @@ already streams once CBUF-resident, and `nc ≤ ceil(M/Wb)` would cap a transpos
 and **K-slicing below 2048 is 4.5× slower**, though slicing *to* 2048 to reach the lever pays 1.24×.
 Expect **~1.5–1.7× overall** on a real model — worth taking for **capacity**, not speed parity.
 
+**Transposition, tested and refuted (§9).** The follow-up idea — that the two reuse bits are one
+capability attached to whichever operand holds the *weight role*, so transposing would put the small
+matrix under the validated `WEIGHT_REUSE[13]` and never need the corrupting `DATA_REUSE[12]` — is
+expressible on this path and **measurably slower**: at matched split, `Wb`, programs and cores,
+**3106 µs untransposed against 3642 µs swapped, while moving half the bytes.** Three reasons, the
+third new: the activation is nibble-packed so the DMA advantage was overstated 2×; these shapes are
+**not DMA- or program-count-bound** (a 16× swing in program count costs 37%); and decisively, **the
+roles are not symmetric in software** — the weight role is packed once, the activation role is
+nibble-packed on the host *every call*, so transposing moves the big matrix into that role for a
+**16× rise in per-call host work** (23.9 → 385.0 µs), which is 74% of the measured deficit.
+**Confirmed in the same run:** the `Wb` WRONG boundary **vanishes entirely with `ORK_I4_WREUSE=0`**,
+so the ceiling is reuse staleness, not containment — proven by removing the reader of the retained
+bytes. ⚠ Two live hazards fell out: the WRONG points were the **fastest in the sweep** (a timing-only
+sweep would crown an incorrect `Wb`, and the failure is fast-and-wrong, not the slow self-heal the
+tooling catches), and **geometry validity is core-count-dependent** — `2:320` is best at `nc=3` but
+self-heal-storms to **259 930 µs at `nc=1`**, so any `Wb` rule keyed on `K` alone is unsound.
+
 Same page: the reset toll on mixed-precision packs (**~105 ms per weight**, 221 resets), the fix being
 **arrangement not policy** (contiguous promotion 221 → 4 resets, 5.57×), scatter beating contiguous
 **1.92×** once resets are free, and the ladder's real cost — **GPTQ is free and worth 12%, SmoothQuant
