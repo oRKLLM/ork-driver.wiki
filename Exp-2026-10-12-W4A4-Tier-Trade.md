@@ -822,3 +822,121 @@ everything else here.
 win, already expressible with env knobs.** The shipped `Wb = (131072/K)&~63` is **5× below its legal
 ceiling** at K=2048, and the default `0x1040 = 0xb1` (DATA=1) starves `H`. The blockers to making it a
 default are the two hazards above, not the speedup.
+
+## 10. What actually sets the clock — and two instrumentation lies
+
+§8–9 reasoned about DMA volume. This section measures where the time goes, after a challenge that
+the DMA accounting was comparing non-fungible quantities. It was. Board 10.3.0.236 ·
+`6.1.115-vendor-rk35xx-fencefix` · whole-process `MEM_SYNC` census over **both** `orki_bsync` and
+`orki_bsync_off` · full-random data · new probe `tools/re/i4_sync_prof.c`.
+
+### The weight is genuinely zero-copy — measured, not inferred
+
+24.0–24.9 `MEM_SYNC` ioctls per matmul call, **16 138 KB/call**, against a per-buffer prediction of
+15 684 KB — residual 454 KB. Weight sizes for the three shapes are 2048 / 6144 / 6144 KB; **nothing
+of that order appears.** Every weight `orki_bsync` is in `i4/pack.c`, at pack time. Nothing to win.
+
+### Per-shape attribution, M=128, nc=3, shipped geometry
+
+| shape | wall µs | A nibble-pack | **regcmd synth** | all bsyncs | submit | **poll (NPU exec)** | de-tile |
+|---|---|---|---|---|---|---|---|
+| K2048 N2048 | 3625 | 49 | **401** | 151 | 10 | **2630** | 243 |
+| K2048 N6144 | 10569 | 77 | **1301** | 322 | 11 | **7613** | 858 |
+| K6144 N2048 | 7406 | 164 | **1084** | 192 | 11 | **5457** | 252 |
+
+**NPU execution is 72–73%.** The host activation nibble-pack — the term §9 credited with deciding the
+transposition A/B — is **1.3–2.2%**. **Host regcmd synthesis is 11–14%, four to eight times the
+nibble-pack, and nobody had accounted it.**
+
+**Neither operand's DMA sets the clock.** Weight bandwidth is **0.55–0.85 GB/s against a ~30 GB/s
+DRAM ceiling** — two orders of magnitude off. The NPU time is *per-program dispatch*. Decisive: at
+`n=2/Wb=320` the program count drops ~7× and the NPU poll falls **2630 → 1357 µs (1.94×)** while the
+*same* weight and activation bytes move.
+
+So §9's conclusion survives and is strengthened, but **its stated cause was wrong by an order of
+magnitude** — the host asymmetry is real and is not a clock-setter at these M.
+
+> ⚠ **Unresolved tension, recorded rather than smoothed over.** §9's transposed A/B had program
+> counts *matched* at 32, so program count cannot explain that particular 536 µs delta, and §9's
+> host-pack attribution (361 of 488 µs) remains the only account of it. The two findings are
+> consistent if read precisely — the nibble-pack is small in *absolute* terms across the shapes that
+> matter, while still dominating the *delta* of a matched-geometry swap at M=2048. The claim
+> "program count decided that A/B" is not supported for the matched case. **Transposition stays
+> refuted either way**; only the attribution is open.
+
+**Reframing the `Wb` win** (K2048 N2048 M=128, shipped → `n=2/Wb=320`): wall 3625 → 1853, poll
+2630 → 1357 (−1273), synth 401 → 43 (−358), de-tile 243 → 151. **~72% of the saving is NPU-side,
+~20% is host regcmd synthesis** — the latter unaccounted until now.
+
+### ⚠ Lie 1 — the grow-only buffers also have fixed pre-allocation FLOORS
+
+The premise that only a *multi-shape* run could expose the whole-buffer `orki_bsync` overage is
+**wrong**. The four scratch buffers are not merely high-water marked, they are pre-sized:
+
+- `ork_npu_init` → `core/sched.c:113-114`: **mcc 2 MiB per core, unconditionally**
+- `orki_mc_ensure` → `core/sched.c:380`: **mrc 64 KiB, mtk 64 KiB, maf 256 KiB per core**
+
+Both deliberate, to dodge a real `bcreate` EINVAL under import pressure — so **shrinking the
+allocation is the wrong lever**; `orki_bsync_live` is the right one. Consequence: a **single-shape**
+process already overpays. Measured process-level overage: K2048 N2048 **2.84×**, K6144 N2048
+**2.36×**, `n=2/Wb=320` **2.97×** (mcc 3.20×, mtk 16×, mrc 4×). Only K2048 N6144 is ~1.0×, its live
+bytes exceeding the floors. Multi-shape high-water adds on top (maf 1.81× / mrc 1.39× / mcc 1.84×).
+
+**Prior sweeps missed this because they never looked at sync cost — not because the shape was single.**
+
+### What the `orki_bsync_live` fix is worth
+
+Same binary both arms (`ORK_BCH_LIVE`), arms alternated, order flipped:
+
+| arm | core-0 cache maint. µs/call | wall µs/pass | speedup |
+|---|---|---|---|
+| 3-shape interleave, shipped geometry | 282.9 → **169.0** | 21654.8 → 21140.1 | 1.024× |
+| + high-water skew | 339.0 → **165.7** | 21931.0 → 21213.4 | 1.034× |
+| **optimised geometry** (`n=2/Wb=320`) | 178.4 → **93.2** | 1843.4 → **1691.2** | **1.090×** |
+
+Order-independent (the live arm won from first position too, 1675 vs 1786). `MEM_SYNC` traffic
+21 764 → 9 864 KB/call. **Bit-exact** — `fnv64(C)` identical across every arm and both geometries
+under full-random weights *and* activations.
+
+**It compounds with the geometry change**, because the cost is absolute while the call gets 1.9×
+shorter: 1.6–2.4% shipped, 3.4% with skew, **8.3% at the geometry worth shipping.**
+
+Sites — **`core/dyn.c:91` is the largest and was missed**: mcc `FROM_DEVICE` in `ork_dyn_done_i`,
+live `h->nout[i]*2`, ~100 µs of the 152 µs wall delta at the optimised geometry. Plus
+`i4/chain.c:371` (maf), `:395` (mrc), `:399` (mtk), `:421` (mcc seed). `core/dyn_ctl.c:393` is
+**already** `orki_bsync_live`. Same pattern unmeasured at `chain.c:581/601/605/612/628` and
+`:911/:983` (MoE expert chains).
+
+### ⚠⚠ Lie 2 — `ORK_DOM_PROFILE` undercounts domain swaps by ~420×
+
+`_sw_t0` (`core/domain.c:217`) starts **after** `orki_dom_drain(c)` and `ork_dom_flush_if_dirty(c)`,
+so it reports **0.97 µs/swap**. Timing the whole of `orki_dom_activate`:
+
+```
+ndom=2, 20 switches:  410.7 us/swap = drain 300.7 + flush 0.3 + park/restore/first-touch 109.7
+ndom=3, 29 switches:  396.7 us/swap = drain 288.8 + flush 0.3 + park/restore/first-touch 107.5
+```
+
+**Steady-state ≈ 290–300 µs/swap, essentially all `orki_dom_drain`** — three *blocking* sacrificial
+f16 matmuls, one per core, plus an `Af` bsync. `ork_dom_flush_if_dirty` is 0.3 µs, not a term.
+End-to-end cross-check agrees: +332 µs/swap (ndom=2), +197 µs/swap (ndom=3).
+
+**Anyone trusting the existing hook would conclude domain switching is free. It is ~300 µs.**
+
+Weight in the end-to-end estimate: at today's ~7.2 ms/matmul, a ~7-matmul layer crossing 1–2 domain
+boundaries pays **0.6–1.2% — noise**, so it does *not* undermine §8's 1.5–1.7× extrapolation. **But at
+the optimised geometry a matmul is ~1.7–1.9 ms and one swap is 16–18% of it.** If a domain layout
+made swaps per-*matmul* rather than per-*layer*, domain switching would eat most of the geometry win.
+Worth knowing before laying out domains; not worth optimising now.
+
+### Remaining headroom, in measured order
+
+1. **NPU poll, 72%** — program count; largely banked by the `Wb`/`n` geometry change.
+2. **Host regcmd synthesis, 11–14%** — falls out with the same change (9.3×).
+3. **De-tile, 3.4–8.1% — single-threaded over all cores on the calling thread, untouched.** 858 µs on
+   K2048 N6144. The largest unexamined item.
+4. **Cache maintenance, 2.6–5.2%** — `orki_bsync_live` takes about half.
+
+Not worth pursuing: weight zero-copy work (already zero-copy); attacking the nibble-pack (1.3–2.6%);
+tuning `orki_dom_drain` before knowing whether the target model swaps per-layer or per-matmul; the
+submit ioctl (0.15%).

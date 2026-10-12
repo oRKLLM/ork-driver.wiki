@@ -59,6 +59,21 @@ sweep would crown an incorrect `Wb`, and the failure is fast-and-wrong, not the 
 tooling catches), and **geometry validity is core-count-dependent** — `2:320` is best at `nc=3` but
 self-heal-storms to **259 930 µs at `nc=1`**, so any `Wb` rule keyed on `K` alone is unsound.
 
+**Where the time actually goes (§10), after the DMA accounting was challenged.** It was comparing
+non-fungible quantities — weight bytes are a pure NPU-side read, activation bytes additionally carry
+a host nibble-pack and host cache maintenance. Measured attribution at M=128/nc=3: **NPU execution
+72–73%**, **host regcmd synthesis 11–14%** (four to eight times the nibble-pack, and previously
+unaccounted), de-tile 3.4–8.1%, cache maintenance 2.6–4.2%, nibble-pack 1.3–2.2%, submit 0.15%.
+**Neither operand's DMA sets the clock** — weight bandwidth is 0.55–0.85 GB/s against a ~30 GB/s
+ceiling, and at `n=2/Wb=320` the NPU poll falls 2630 → 1357 µs while the *same* bytes move. Two
+pieces of instrumentation were found to lie: the grow-only scratch also has **fixed pre-allocation
+floors** (mcc 2 MiB/core), so even a single-shape process over-syncs **2.4–3.0×** — switching
+`i4/chain.c` and `core/dyn.c:91` to the existing `orki_bsync_live` is **bit-exact and worth 1.6–2.4%
+shipped, 8.3% at the optimised geometry**, compounding because the cost is absolute while the call
+gets 1.9× shorter; and **`ORK_DOM_PROFILE` undercounts domain swaps ~420×** (its timer starts after
+the drain barrier), reporting 0.97 µs against a real **~300 µs/swap** — noise per-layer today, but
+16–18% of a matmul at the optimised geometry.
+
 Same page: the reset toll on mixed-precision packs (**~105 ms per weight**, 221 resets), the fix being
 **arrangement not policy** (contiguous promotion 221 → 4 resets, 5.57×), scatter beating contiguous
 **1.92×** once resets are free, and the ladder's real cost — **GPTQ is free and worth 12%, SmoothQuant
