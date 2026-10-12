@@ -1,0 +1,120 @@
+# Exp-2026-10-12 — the 4-bit tier trade, and why mixed-precision packs cost 18×
+
+**Board:** RK3588 `10.3.0.236`, kernel `6.1.115-vendor-rk35xx-fence`, governors verified inside every
+run (DDR 2112 MHz / A76 2400 MHz, both `performance`), NPU guard held, 0 faults.
+**Stack:** `llama.cpp-rockchip` `diverged-history` @ `35e76dbd0` + local P0.1/P0.2, ork-driver 1.0.168.
+**Model:** `Qwen3-1.7B-BF16.gguf` for every arm. `ork_bench … 128 8 128`, 2 reps, arms interleaved.
+**Quality:** `ork_ppl`, 8 × 512-token windows, 4088 scored tokens, `ubatch=512`, real wikitext.
+**Calibration is DISJOINT from evaluation:** GPTQ calibrated on `wiki_sub.txt` bytes 20000-60000,
+evaluated on bytes 0-20000. Every arm uses the same split.
+
+## Result — four packs, one model, one baseline
+
+| pack | entry dtypes (census, not inferred) | resident | prefill tok/s | **PPL** | ACT_RESETs |
+|---|---|---|---|---|---|
+| **i4a8** `DT_I4` — today's 27B tier | `I4 × 196` | 2.24 GiB | **169.46** | 34.2987 | **1** |
+| native, rotation only | `I4_NATIVE × 196` | 1.28 GiB | 46.84 | 50.7311 | **1** |
+| arm **T** (+SmoothQuant +GPTQ +promotion) | `I4_NATIVE × 140` + `I8_ROT × 56` | 1.76 GiB | **9.08** | 26.3637 | **221** |
+| arm T, `PROMOTE=i8` | `I4_NATIVE × 140` + `I8 × 56` | 1.82 GiB | **9.10** | **25.7810** | — |
+
+Two findings, and they are independent.
+
+## 1. The quality ladder works
+
+Arm T is **1.30× better PPL than i4a8** (26.36 vs 34.30) and **1.92× better than rotation-only native**
+(50.73). Plain-`DT_I8` promotion is marginally better again at **25.78** — a 2.3% edge over `I8_ROT`,
+which is right at this project's ~2% screen, so call it a tie that leans the way
+[AGENTS.md predicts](Benchmark-Standards-and-Methodology) ("rotation may help int4 and HURT int8").
+
+The promotions genuinely ran, verified by census rather than by size: **56 `I8_ROT`/`I8` entries =
+`attn_v` + `ffn_down` × 28 layers**, with weight blobs 0.657 → 0.848 GiB ≈ **5.16 bpw**.
+
+So native 4-bit, built with the landed ladder, is not merely "acceptable" — it **beats** the i4a8
+storage tier the 27B currently ships.
+
+## 2. Mixed-precision packs pay ~105 ms per weight in mode resets
+
+**And this is the finding that matters, because it was initially mis-attributed.**
+
+The first reading of arm T's profile — `run 25033 ms, 64852 µs/matmul` — was divided by the invocation
+count and read as *"the `DT_I8_ROT` tier is ~11× slower per matmul"*. **That was an inference from an
+average and it was wrong.** Two experiments killed it:
+
+- **`ORK_I4_PROMOTE=i8`** changes the 56 promoted entries from `DT_I8_ROT` to plain `DT_I8`, leaving the
+  rotated path entirely. Prefill: **9.10 / 9.11** against arm T's **9.08 / 9.08**. No change. If the
+  rotated int8 tier were the cost, this would have fixed it.
+- **`ORK_DEBUG_RESET=1`** names the caller, and settles it outright:
+
+| pack | ACT_RESETs | transitions |
+|---|---|---|
+| i4a8 (homogeneous) | **1** | `profile=2 from=-1 to=3` (cold entry only) |
+| native (homogeneous) | **1** | `profile=8 from=-1 to=4` (cold entry only) |
+| **arm T (mixed)** | **221** | **110 × `profile=8 from=3 to=4`** + **110 × `profile=2 from=4 to=3`** |
+
+110 is the promoted-weight invocation count. Every promoted weight drags the datapath
+`I8_CHAIN → I4_CHAIN` and back, once each way.
+
+The arithmetic closes against a price this repo already measured. `src/npu/core/mode.c:148` records
+*"MEASURED 2026-08-24 on the 27B mixed-tier run: mean 105 ms per ACT_RESET, 160 of them = 16.8 s of a
+161.6 s scored run"*. Here: **220 × 105 ms = 23.1 s**, against a measured run time of **25.0 s** — within
+8%, with the residual being the induced cold re-warms the comment says land later in the run path.
+
+**So the cost is the transition, not the tier.** A homogeneous pack of *either* precision pays one
+reset for the whole forward; a mixed pack pays two per promoted weight.
+
+### Why `ORK_MIXED_NOTHRASH=1` did not help
+
+It was delivered correctly (`sudo env ORK_MIXED_NOTHRASH=1 …`, not a bare prefix — `sudo` strips
+`ORK_*`) and measured 9.07 tok/s, unchanged. The reason is now visible in the caller field: that knob's
+keep-warm predicate governs `XP_MC_MM`, and the rows actually firing here are **profiles 8 and 2** on
+the `I8_CHAIN ↔ I4_CHAIN` transition. Different rows, untouched by the knob.
+
+That makes this a **`XSPEC[]` Phase-2 question** of the kind
+[AGENTS.md](https://github.com/oRKLLM/ork-driver/blob/main/AGENTS.md) describes — one row per direction,
+each a literal `RC_*` reset condition — rather than an intrinsic property of mixed precision. Whether
+those two resets are load-bearing or inherited over-conservatism is the next experiment;
+`percore_mode_probe`'s `orki_xspec_nores()` hook exists to answer exactly that.
+
+## Why this is bigger than one arm
+
+- **Every promotion scheme is mixed by construction.** The ladder's promoted arms are all affected
+  together. Their *quality* numbers stand; their *shippability* is what is in question.
+- **MoE packs are mixed by design** (int4 experts, int8 attn/dense) and may have been paying this
+  silently.
+
+## Corrections this experiment forced
+
+- **The "~54×" native-W4A4 prefill claim in the source was stale by ~15×.** Measured 3.62× (169.46 →
+  46.84), and its stated cause — "single-row / no-M-amortization" — was also wrong: the path batches and
+  chains (281.7 programs/ioctl, 1157 of 1158 submits chained). `ORK_I4_BCHAIN` is no longer a knob; it is
+  the default for M≥2. Corrected in `ggml-ork.cpp`.
+- **Native W4A4 buys nothing at decode.** All arms measured 1.02 tok/s, because dense `M==1` is declined
+  by `supports_op` and decode never reaches the NPU. The doc's "decode/streaming regimes where int4's
+  bandwidth wins" do not exist on this stack.
+- **`ORK_GPTQ_CLIP_MIN=0.531` should not be set.** The live default is `0.10` with a self-tuning grid
+  (`src/ork_gptq.c:127`); passing 0.531 would *raise* the floor and regress the result.
+- **GPTQ already skips the int8 tier.** Both builds logged `finalize: 140 weights` against 196 entries
+  with 56 promoted — 140 = 196 − 56 exactly. There is no wasted GPTQ on promoted weights to reclaim.
+
+## Build cost, measured
+
+GPTQ finalize **23.7 min** of a **28.5 min** total build on the 1.7B (140 weights, chunked 8-wide over 8
+cores, 172 MiB Hessian/weight at K=2048). Extrapolating to a 27B by the dominant O(K³) term (K 2048 →
+5120) and weight count (140 → 400) gives **~18 hours** and ~1 GiB Hessian per weight — **an
+extrapolation, not a measurement**, and the largest open risk to making GPTQ a default.
+
+## ⚠ Latent surprise: stub vs full GGUF changes which engine runs decode
+
+`ggml-ork.cpp:11393` returns `true` early — ahead of the N-cap, the `sbits < 5.0` gate **and** the
+`M >= min_m` decode decline — whenever the source is a **stub** and the tensor is in the pack index:
+
+```c
+if ((g_ork_ctx->source_is_stub || cpudec) && g_ork_ctx->persist_idx.count(op->src[0]->name))
+    return true;
+```
+
+So the *same pack* benchmarked against a stub and against a full GGUF routes decode to different
+engines. Anyone comparing those two configurations will get different answers for reasons that have
+nothing to do with what they were measuring. (It is also what makes packing the LM head work: under a
+stub it runs on the NPU at decode, and it cannot fall back to a file hole, because the early-accept
+fires precisely when the source is a stub.)
