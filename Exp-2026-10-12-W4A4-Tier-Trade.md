@@ -71,9 +71,43 @@ the `I8_CHAIN ↔ I4_CHAIN` transition. Different rows, untouched by the knob.
 
 That makes this a **`XSPEC[]` Phase-2 question** of the kind
 [AGENTS.md](https://github.com/oRKLLM/ork-driver/blob/main/AGENTS.md) describes — one row per direction,
-each a literal `RC_*` reset condition — rather than an intrinsic property of mixed precision. Whether
-those two resets are load-bearing or inherited over-conservatism is the next experiment;
-`percore_mode_probe`'s `orki_xspec_nores()` hook exists to answer exactly that.
+each a literal `RC_*` reset condition — rather than an intrinsic property of mixed precision.
+
+## 3. The reset is NOT load-bearing — suppressing it is 6.17× for byte-identical output
+
+`ORK_XSPEC_NORESET=1` suppresses **only** the `ACT_RESET`, leaving the warm/size clears and `last_dt`
+intact (`mode.c:146`). That separation matters: `mode.c:54-57` records that an earlier 27B corruption
+came from a `kw=1` which turned off reset **and** clears together, so which half was load-bearing had
+never been established. This probe establishes it.
+
+| arm T, mixed pack | prefill | NPU run | PPL | NLL |
+|---|---|---|---|---|
+| resets ON (default) | 9.01 / 9.03 → **9.02** | 25033 ms | 26.3637 | 3.271989 |
+| **resets suppressed** | 56.86 / 54.41 → **55.64** | **1810 ms** | **26.3637** | **3.271989** |
+
+- **6.17× faster**, interleaved arms, 2 reps each.
+- **Output is bit-identical** — same PPL to four decimals, same mean NLL to six, and every intermediate
+  window matched (2: 25.2915, 3: 25.7440, 5: 23.3881, 6: 24.2838). The generated text matched too.
+- Run-time delta **25033 − 1810 = 23223 ms** against the 220 × 105 ms = **23100 ms** predicted from
+  `mode.c:148`'s measured price. **Within 0.5%.**
+- With resets gone the profile inverts to the normal shape: quant dominates (2249 ms, 54%), run 44%.
+- The transitions are still *logged* 221 times in the suppressed arm — the log line precedes the
+  suppression — so the mode changes still happen; only the device reset is skipped.
+
+**55.64 tok/s also exceeds the 46.84 homogeneous-native ceiling**, which makes sense: the 56 promoted
+weights run on the faster int8 kernel once they stop paying 105 ms each to get there.
+
+### Which row
+The knob is global, so it suppressed both profiles at once; separating them needs a per-profile
+suppression that does not exist today. But they are not equally suspect: **`XP_I4CHAIN` (profile 8) is
+`{ KWP_NONE, RC_ALWAYS, … }` — an unconditional reset with no keep-warm predicate at all**, which is
+both why `ORK_MIXED_NOTHRASH` could never affect it and why nobody has had cause to question it.
+`XP_CHAIN_NT` (profile 2) is `RC_NOTLIVE_NOTKW`, which already has an escape. Giving `XP_I4CHAIN` a
+keep-warm predicate like its peers is the obvious one-row candidate.
+
+⚠ **Changing an `XSPEC` row has a mandatory validation procedure** (AGENTS.md § "To TEST a transition
+change"): full `make test` byte-identical, once per keep-warm knob, `mode_probe`'s 56-pair sweep, and an
+`ORK_DEBUG_RESET` count diff. This probe justifies that work; it does not substitute for it.
 
 ## Why this is bigger than one arm
 
