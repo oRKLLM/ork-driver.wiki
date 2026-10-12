@@ -1642,6 +1642,43 @@ A local (not upstreamed) refcount diagnostic also fired five times that boot: fo
 `subcore_data->job` occupied so the first never completes and the second is still queued with
 `last_task == NULL`. With one job in flight the branch is unreachable.
 
+### The non-destructive reproduction did NOT fire — and what that is worth
+
+With `CONFIG_DEBUG_LIST=y` the fault becomes a `WARN` from `__list_del_entry_valid()` naming
+`LIST_POISON1` instead of a panic (`CONFIG_BUG_ON_DATA_CORRUPTION=n`; validators confirmed live in
+`/proc/kallsyms`). The intent was a non-destructive before/after A/B. **It did not reproduce.**
+~1 h of the triggering workload on the unfixed `-predbg` kernel:
+
+| arm | `job commit failed` | `list_del` WARNs |
+|---|---|---|
+| 3 cores, `ORK_MM_TIMEOUT` 60 s (default) | 5 | **0** |
+| `ORK_NPU_MC=2`, 3 s | 1 | **0** |
+| 3 cores, 3 s | 3 | **0** |
+| **total** | **9** | **0** |
+
+Blocking drops were distributed **2 / 4 / 6 across cores 0 / 1 / 2**, so core 0 does fail — but no
+core-0 failure ever coincided with the soft-reset window that produces the commit-failed path. The
+panic needs that **conjunction**, which is why the original took 763 s of a long session to happen once.
+
+**Two explanations survive, and this data cannot separate them.** (a) the core asymmetry — only a
+core-0 job is poisoned, because `rknpu_job_wait()`'s loop indexes by `use_core_num` and a single-core
+job on core 1/2 searches list 0 and never finds itself; or (b) `rknpu_job_next()` had already dequeued
+the job with `list_del_init()` before the reset, leaving nothing to poison. The per-core numbers above
+are **aggregate drop counts, not per-event attribution**, so they are consistent with (a) without
+establishing it. Anyone resuming this should add the core mask to the `"job commit failed"` log line
+first — that one change distinguishes them.
+
+**The panic trace remains the evidence of record**, and it does not need the WARN: register-level
+confirmation of the `LIST_POISON` arithmetic plus the 106 ms `msleep(100)` interval tying both unlinks
+to one submit.
+
+#### ★ Positive result extracted from the failed arm: the race needs a SECOND submit stream
+
+`ORK_NPU_MC=1` produced **86 soft resets and ZERO `job commit failed`**. Pinning to one core removes
+the bug's trigger entirely — with a single submit stream there is nothing to land on a core while
+another core's abort is soft-resetting the device. That is a structural statement about the mechanism,
+and it also means **`ORK_NPU_MC=1` is a genuine mitigation** on an unfixed kernel.
+
 ### ⚠ `.236` was never immune
 
 `board-snapshot-59` (`.236`'s `#59`) carries `#patch67` **and** the poisoning `list_del` — the same
@@ -1696,3 +1733,28 @@ sudo /boot/SELECT_KERNEL.sh 6.1.115-vendor-rk35xx-fix && sudo reboot
 ```
 
 **Re-baseline after the flip.** A number taken on `-fixdbg` is not comparable to one taken on `-fix`.
+
+#### Measured cost of `CONFIG_DEBUG_LIST=y`: NOT DETECTABLE ON THIS WORKLOAD
+
+Single-variable A/B on `.235`, both kernels **unfixed**, differing only in `DEBUG_LIST`; governors
+verified `performance` @ 2400 on both; `ork_bench` Qwen3-1.7B-Q8_0, P=256/G=64/ubatch=256:
+
+| kernel | `DEBUG_LIST` | prefill tok/s |
+|---|---|---|
+| `6.1.115-vendor-rk35xx-npu` | n | 196.99, 202.90 |
+| `6.1.115-vendor-rk35xx-predbg` | **y** | 199.94, 204.23 |
+| `6.1.115-vendor-rk35xx-fix` (production, post-flip re-baseline) | n | 200.21, 200.57, 204.52 |
+
+The checks measured **+1.1% *faster*** — i.e. no detectable cost; the ranges overlap almost entirely.
+The third row is the post-flip production re-baseline and is the number to compare future work
+against. **All three overlap**, which also confirms the `#patch74` fix itself is performance-neutral —
+expected, since it is a one-word change on an error path that a healthy run never takes.
+
+> ⚠ **Do not cite this as "`DEBUG_LIST` is free".** Two caveats are part of the result:
+> 1. **This is an NPU-bound prefill workload.** `DEBUG_LIST` taxes list operations, which are not on
+>    this hot path. A CPU- or kernel-heavy workload can differ, and nothing here measures that.
+> 2. **The `DEBUG_LIST` arm ran second**, and arm position on this board is worth up to **1.126x** on
+>    its own (see the A/A control in [[Experiment-Log]] — *arm position bias*). That is larger than
+>    the effect being measured, so the +1.1% is not evidence of a speedup either.
+>
+> Read it as **"not detectable on this workload"**, not as "proven zero".

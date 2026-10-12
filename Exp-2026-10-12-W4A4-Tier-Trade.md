@@ -274,6 +274,44 @@ That is expected and not a knob failure: `mode.c:143` logs the transition, `:146
 *after*. The counter measures transitions-that-would-reset. Evidence the knob worked is the timing and
 the unchanged output.
 
+## 6. What the ladder actually costs: GPTQ is free, **SmoothQuant is strictly dominated** (on this model)
+
+2-factor isolation, all **scatter** (`attn_v`,`ffn_down`), all under `ORK_XSPEC_NORESET=1` so nothing
+hides behind the reset toll. All three packs have **identical census and resident** (`I4_NATIVE × 140`
++ `I8_ROT × 56`, 1.230 GiB), so any difference is purely runtime. Interleaved, order swapped, 2 reps.
+
+| arm | prefill | **PPL** | NLL |
+|---|---|---|---|
+| **C** — neither | 59.32 / 59.55 → **59.44** | 28.4573 | 3.348405 |
+| **B** — GPTQ only | 58.52 / 59.69 → **59.11** | **25.4084** | 3.235081 |
+| **A** — GPTQ + SmoothQuant | 54.96 / 54.94 → **54.95** | 26.3637 | 3.271989 |
+
+**GPTQ is free and worth 12.0%.** C→B is 28.4573 → 25.4084 in PPL for **0.6% prefill — a tie**. This also
+settles the alternative that could not be excluded from arithmetic: a GPTQ-altered weight does **not**
+measurably change the doorbell-miss rate. GPTQ has no runtime footprint, as its pack-time-only nature
+predicts.
+
+**SmoothQuant costs 7.0% prefill AND 3.8% PPL.** B→A is 59.11 → 54.95 and 25.4084 → 26.3637. Both
+deltas are outside the 2% screen. On this model it is **worse on both axes at once** — strictly
+dominated, and it should not be an unconditional default.
+
+⚠ **Model-dependent, not a refutation of the recorded result.** AGENTS.md records SmoothQuant as the
+first technique that *stacks* with GPTQ (57.49 → 52.65) — measured on **qwen3.5-0.8B**. This is
+Qwen3-1.7B with a different promoted set. Both can be true; what it rules out is shipping SmoothQuant
+on by default without a per-model check.
+
+**Best configuration measured: B — scatter + GPTQ, no SmoothQuant, resets off: 59.11 tok/s at PPL
+25.4084.** Better quality *and* faster than the full ladder.
+
+### Correction to an earlier inference on this page
+
+§4 reported the ladder costing ~1.9× prefill, inferred from the **contiguous** pair (no-ladder 50.83 vs
+full-ladder 26.60). **That does not transfer to scatter**, where the measured cost is **7%**. The
+earlier figure came from two contiguous packs and was read as a property of the ladder rather than of
+that arrangement. A plausible reason — unverified — is the same `H` story as §5: contiguous keeps 20
+K=6144 weights on the int4 path, where SmoothQuant's per-element divide is 3× the work it is at K=2048.
+Stated as a hypothesis, not a result.
+
 ### Do NOT edit the `XSPEC` row
 An earlier revision of this page proposed giving `XP_I4CHAIN` (profile 8, `{ KWP_NONE, RC_ALWAYS }`) a
 keep-warm predicate, on the strength of the clean run above. **That proposal is withdrawn.** `42cc655`
