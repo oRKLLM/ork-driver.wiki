@@ -73,6 +73,55 @@ That makes this a **`XSPEC[]` Phase-2 question** of the kind
 [AGENTS.md](https://github.com/oRKLLM/ork-driver/blob/main/AGENTS.md) describes — one row per direction,
 each a literal `RC_*` reset condition — rather than an intrinsic property of mixed precision.
 
+## 2b. ✅ REVALIDATED ON TODAY'S KERNEL — the reset is **no longer** load-bearing
+
+**This supersedes §3's retraction as a statement about the present.** §3 remains correct about what
+`fc06bc6` measured in August and about why my 1.7B probe proved nothing. The question *"is the reset
+needed on the kernel we run today?"* is separate, and is answerable without reference to August.
+
+Built a **hazard-fidelity pack** rather than reusing the August artifact (which is pre-v7 and would be
+regenerated — see the locking note below): Qwen3.6-27B Q8 source, native W4A4, `ORK_I4_PROMOTE=i4a8`,
+scattered `attn_output,ffn_down`, **no GPTQ / no SmoothQuant** (a coherence test, not a ladder arm —
+its PPL is not a quality number). Census: **`DT_I4 × 80` + `DT_I4_NATIVE × 320`**, i.e. the 80 promoted
+ride the int8 datapath while the rest are int4 — exactly what `42cc655` describes.
+
+**All three controls hold**, which is what distinguishes this from the §3 attempt:
+
+| control | result | |
+|---|---|---|
+| 1. baseline coherent | **PPL 10.6407** (NLL 2.364690) | vs August's 10.4421 — 1.9% apart on a *freshly built* pack |
+| 2. **hazard exercised** | **320 resets = 160 each way over 2 windows → 80 each way per forward** | matches `42cc655`'s `80 × XP_CHAIN_NT` + `80 × XP_I4CHAIN` exactly |
+| 3. `NOCLEAR` coherent | **10.6407**, identical, same 320 resets | the knobs still behave |
+
+**The answer:**
+
+| | August (`fc06bc6`) | today (`6.1.115-vendor-rk35xx-fence`) |
+|---|---|---|
+| baseline | 10.4421 | **10.6407** |
+| `ORK_XSPEC_NORESET=1` | **3,442,988.92** (garbage) | **10.6407** (bit-identical, NLL to six digits) |
+
+**On the current kernel the `I4_CHAIN↔I8_CHAIN` ACT_RESET is pure overhead.** The suppressed arm also ran
+faster (190.1 s vs 227.9 s wall).
+
+**Two findings, kept apart.** *Is it needed now?* — answered, fully, by the table above. *Did the kernel
+rework cause the change?* — **not establishable**: neither `fc06bc6` nor `42cc655` records a `uname -r`
+(grepped both), and that window sits inside active kernel work and an unresolved wedge investigation. We
+do not know what we are comparing against, so no causal claim is made.
+
+Scope: 2 windows (enough to separate 10.64 from 3.4M by ~300,000×, but a small sample for subtle
+corruption — the bit-identical NLL across all three arms is the stronger evidence); one fresh pack, not
+the August artifact.
+
+⚠ **The August artifacts are pre-v7 and were unprotected.** `q27_ra8` and `q27_g512` carry 32-byte
+footers that this build reads as `version=2` with a garbage `n_entries`, so it would declare them stale
+and **regenerate over them**. Both are now `.lock`ed (the lock is checked *before* the footer is parsed,
+which is exactly the population that needs it) and `q27_ra8` is copied to `~/ork-archive/`.
+
+**Incidental, and it dissolves the 1.4% budget gap:** this correctly-built pack is **14.22 GiB resident**
+(14.69 with Bf) against the old pack's 22.656 — because 320 of 400 weights stay int4 nibbles instead of
+inflating to int8. Comfortably inside the 22.35 GiB budget. The convert itself logged
+`tracked wcache: 22.66 GiB over 400 weights vs budget 22.35 GiB`, reproducing the original figure exactly.
+
 ## 3. ⚠ RETRACTED — the reset IS load-bearing. This probe did not exercise the hazard.
 
 **Read this correction before the numbers below.** The suppressed-reset run was clean, and that is the
