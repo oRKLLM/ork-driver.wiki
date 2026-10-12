@@ -1151,3 +1151,112 @@ An over-ceiling H=5 run left **core 1 pinned at 99–100% with zero render-node 
 reboot plus governor re-pinning. Expect the guard to block ~120 s on the fault count after a storming run.
 Also, `pgrep -f <script>` from an ssh one-liner **matches the ssh command itself** and killed the agent's
 own session — the `liveness-checks-lie` trap again. Target by pid.
+
+## 13. The CPU activation prep: 1.524× end-to-end prefill, bit-exact — and it was never the rotation
+
+§11 named the CPU-side W4A4 activation rotate+quant as the largest addressable term (33.1% of prefill
+wall) and "100% unattributed". Instrumenting it first — before optimising anything — found the cost in
+a different place than anyone had guessed, and a broken thread schedule nobody was looking at.
+
+Board 10.3.0.236 · `6.1.115-vendor-rk35xx-fencefix` · governors verified · Qwen3-1.7B native W4A4 ·
+fork commit **`a26c9d5ad`** on `diverged-history` (sole file `ggml-ork.cpp`; **no `ork-driver` `src/`
+change**, so no attest refresh).
+
+### Why it reported zero: the counter was never wired to this path
+
+`t_actq` has exactly two `+=` sites and **both are on the int8 path**. On W4A4 it was never incremented
+at all — which is why `ORK_PROFILE` read `arith 0 / resolve 0 / misc 26824`. Not a mis-placed timer, a
+missing one. That is the third piece of lying instrumentation found in this investigation, after
+`ORK_DOM_PROFILE`'s 420× undercount and the `Wb` sweep whose fast points were the wrong ones.
+
+### The breakdown (measured, `ORK_ACTQ_PROF=1`)
+
+```
+wall 26659ms over 1544 calls (440 reuse-hits, 1104 computed)
+1.611 Gelem   8.06 GB   16.55 ns/elem   threads=8
+cpu 127855ms = memcpy 850 (1%)  smooth-div 47 (0%)  rotate 16864 (13%)
+               scale-search 101789 (80%)  quantise 8305 (6%)  | par-eff 4.78x of 8
+```
+
+| stage | share |
+|---|---|
+| **MSE clip search** (`ork_i4_scale_mse`) — 1 absmax + 8 alpha passes, `lrintf` + `double` per element | **80–81%** |
+| FWHT rotate (+ Kronecker) | 12–13% |
+| quantise to int4 codes | 6–7% |
+| row memcpy | 1–2% |
+| SmoothQuant divide | **0%** — this pack carries no smooth vector, so it never runs |
+
+**The rotation was never the problem.** It is 12–13% of the term, and `ork_fwht_norm` — scalar-looking C
+— already compiles to a 4-wide butterfly at `-O3`, running ~**1 cycle per element-pass**. Irreducible.
+
+★ **Two findings that matter more than the table:**
+
+1. **This is a pure-ALU term, not a memory one.** 1.611 Gelem = 8.06 GB over 26.7 s = **0.29 GB/s**, with
+   8–24 KB rows staying L1-resident across ~20 passes. So **"move fewer bytes" — the standard lever in
+   this codebase — is the wrong one here.** An explicitly fused single-pass form measured *slower*
+   (12.3 vs 7.75 ns/elem) on register pressure.
+2. **The thread schedule was broken.** `par-eff 4.78 of 8`. The loop is `#pragma omp parallel for` with
+   the default *static* schedule across 4×A76 + 4×A55. Solving `4(1+k)/k = 4.78` gives **k ≈ 5** — the
+   little cores are ~5× slower on this code, and with an even row split every big core idled ~80% of
+   the loop.
+
+### What changed
+
+NEON clip search (micro 40.0 → 7.75 ns/elem, **5.21×**, reduction-order only — `FRINTN` is exactly
+`lrintf`'s round-to-nearest-even); NEON quantise (5.61 → 0.36 ns/elem, **15.8×**, byte-identical);
+and **`schedule(dynamic)`**, which was worth *more* than the vectorisation and is bit-exact by
+construction since rows are independent.
+
+| | act-prep wall | par-eff | prefill tok/s |
+|---|---|---|---|
+| scalar + static (BASE) | 26712 ms | 4.78 | 49.93 |
+| NEON + static | 11717 ms | 4.79 | 63.13 |
+| **NEON + dynamic (OPT)** | **4654 ms** | **7.51** | **76.18** |
+
+**End-to-end, alternated BASE/OPT/OPT/BASE: prefill 50.28 → 76.62 tok/s = 1.524×.** Activation prep
+27077 → 4689 ms = **5.77×**. Decode unchanged at 1.00 (this path is prefill-only). Chunk sweep:
+`dynamic,1/4/8` tied, `,16/,32` degrade; `static` with `OMP_NUM_THREADS=4` reaches 72.6, independently
+confirming the A55 straggler.
+
+★ **The A/B method is worth copying.** Both arms are the **same binary**
+(`sha256 cceec203…`), selected at runtime by `ORK_ACTQ_SCALAR=1 OMP_SCHEDULE=static`. That *eliminates*
+the `cp -a`/pinned-CMake-path hazard from §11 rather than guarding against it — with one artifact, two
+arms cannot silently be the same code.
+
+### Bit-exactness
+
+Activation digest `025ce13df13cc9ed` over **805 306 368** quantised elements, identical BASE and OPT
+across three builds. `ork_ppl` **52.1747 both**, mean NLL `3.954598` to six digits.
+
+**Stated plainly rather than rounded to zero:** a 90 000-case kernel sweep found **2 mismatches**, both
+on *unrotated* heavy-tailed synthetic rows — not 1-ulp wobbles but alphas two grid steps apart, because
+on such rows the MSE curve is flat to the last bit and a 1e-16 reduction-order difference moves the
+argmin. Every rotated row matched, and the production path always rotates. The conservative half was
+taken anyway: **`ork_w_scale_mse` (the weight clip) is reverted to scalar** — it runs once per weight at
+pack time, vectorising it bought nothing measurable, and a `.orkpack` is persisted and compared across
+builds, so it does not get to wobble.
+
+### Declined, with the arithmetic
+
+- **float32 accumulator in the clip search** — micro says 10.2× instead of 5.21×, ≈1.03× end-to-end. It
+  changes the formula, not just the reduction order, and the 2/90 000 result shows the argmin can flip.
+  **Not worth the exactness risk for 3%.**
+- **Overlap with the NPU** — the most promising structural idea going in, now largely removed by its own
+  success: act-prep is 2.34 s against 13.6 s of NPU run per pass, so perfect double-buffering caps at
+  **~1.10×** for an architectural change to a synchronous ggml op.
+- **Activation-cache reuse** — 440/1544 (28.5%) against a structural ideal of 3-in-7 (42.9%); the gap is
+  `last_abits` being in the reuse key while the pack promotes some weights to 8-bit activations.
+  Recovering it means caching both a 4-bit and an 8-bit quantisation of the same row, worth ≈1.8% of
+  wall. **The next item in this area if anyone returns to it.**
+
+### The picture this leaves
+
+| | before | after |
+|---|---|---|
+| NPU run | 32.5% | **~51%** |
+| activation prep | 32.6% | **8.8%** |
+| dequant | 1.6% | 2.2% |
+| non-matmul remainder (attention, norms, RoPE, KV, CPU lm_head, ggml sched) | ~32.7% | **~38%** |
+
+**The host side of W4A4 prefill is no longer the problem.** The NPU run is, at ~51% — and the ~38%
+non-matmul remainder has never been broken down and is now the second-largest term in the model.
