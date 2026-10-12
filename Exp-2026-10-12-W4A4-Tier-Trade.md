@@ -135,6 +135,31 @@ never been established. This probe establishes it.
 **55.64 tok/s also exceeds the 46.84 homogeneous-native ceiling**, which makes sense: the 56 promoted
 weights run on the faster int8 kernel once they stop paying 105 ms each to get there.
 
+## 4. ✅ The fix is ARRANGEMENT, not policy — 221 → 4 resets, 5.57×, nothing changed
+
+`42cc655` prescribed it: *"The way to cut this churn is to avoid the transition … not to widen the
+macro."* Measured here at **matched budget** — arm T promotes 56 of 196 weights, and 56 is exactly
+8 whole layers × 7 matmuls, so the two arms promote the same count, the same bytes and the same bpw,
+differing **only in where the promoted weights sit**:
+
+| arrangement (56 promoted both) | ACT_RESETs | prefill | resident |
+|---|---|---|---|
+| **scatter** — `attn_v`,`ffn_down` across all 28 layers (arm T's set) | **221** | 9.14 / 9.10 → **9.12** | 1.230 GiB |
+| **contiguous** — every matmul in layers 20-27 | **4** | 51.17 / 50.48 → **50.83** | 1.219 GiB |
+
+**5.57×, with every reset intact and no `XSPEC` row touched.** The reset breakdown shows exactly why:
+scatter pays `110 × profile=2 (4→3)` + `110 × profile=8 (3→4)`; contiguous pays `2 ×` and `1 ×` plus
+the one cold entry. The forward crosses the precision boundary twice instead of 110 times.
+
+This reaches ~91% of the 55.64 tok/s ceiling that the (invalid) suppressed-reset run priced, which is
+the expected result once the transition count is the only thing left to pay for.
+
+⚠ **These are SPEED arms only** — built without GPTQ or SmoothQuant, so their perplexity is not
+comparable to arm T's and is not quoted. **The open question is quality:** contiguous whole-layer
+promotion is a *different selection* from the Q4_K_M structural prior (`attn_v` + `ffn_down`), which
+this project measured to beat qerr ranking by 3.8% at matched bits. Spending the same bits on whole
+layers may cost accuracy. That needs a GPTQ arm and a PPL run to answer.
+
 ### Do NOT edit the `XSPEC` row
 An earlier revision of this page proposed giving `XP_I4CHAIN` (profile 8, `{ KWP_NONE, RC_ALWAYS }`) a
 keep-warm predicate, on the strength of the clean run above. **That proposal is withdrawn.** `42cc655`
