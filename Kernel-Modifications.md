@@ -1570,3 +1570,129 @@ recoveries here for no information.
 - **A bad mode left by a predecessor test** — falsified. A 36-test prefix (the exact suite predecessors)
   survived at every N.
 - **Domain placement** — falsified. `ORK_PIN_DOM=0`, 0 switches, and matching domains at the stall.
+
+---
+
+## #patch74 — the abort-path double `list_del` (the `.235` panic of 2026-10-11)
+
+**Fixes** the kernel Oops at `rknpu_job_abort+0x160`, `dead000000000108`.
+**Upstream** `oRKLLM/rk3588-kernel` branch `rknpu-iommu-rework`, commits `f64e73a` + `d147723`,
+pushed to [rockchip-linux/kernel#390](https://github.com/rockchip-linux/kernel/pull/390).
+
+> ★ **This is a regression introduced by PR #390 itself**, by its own commit `afc9c0412e10`
+> ("unlink an aborted job from the core todo_lists before freeing it", our `#patch67`). Before that
+> commit the overlapping case was a latent, timing-dependent UAF; after it, it is a **deterministic
+> panic** for any blocking submit that times out while queued. The two must land together.
+
+### The mechanism
+
+There are two unlinks of the same `job->head[i]`, back to back on one thread:
+
+| # | site | call |
+|---|---|---|
+| 1 | `rknpu_job_wait()`, the `!last_task` / `"job commit failed"` branch | **`list_del()`** — poisons the node |
+| 2 | `rknpu_job_abort()` (added by `#patch67`) | `list_del_init()` — faults on the poison |
+
+`rknpu_job_wait()` has one caller, and `rknpu_submit()` calls `rknpu_job_abort()` on *every* error
+return from it, so #2 always follows #1. `list_del_init()` is idempotent **against another
+`list_del_init()`, not against `list_del()`** — both reach `__list_del(prev, next)`, whose first
+store is `next->prev = prev`, i.e. a write to `LIST_POISON1 + 8` = **`0xdead000000000108`** on arm64.
+
+`list_del()` in `rknpu_job_wait()` was the only poisoning list deletion in `drivers/rknpu/`.
+
+### Preconditions
+
+Not a race. One thread, one submit, two statements:
+
+- a **blocking** submit — `RKNPU_JOB_PC` set and `RKNPU_JOB_NONBLOCK` clear, so `rknpu_job_wait()` is
+  entered at all (see *Vendor-Kernel-Behaviour* §7);
+- the job times out while still **queued** behind a job the hardware never completed, so
+  `job->last_task` is still NULL.
+
+In ork-driver the trigger is **`ORK_I4_BLOCKVERIFY=1`** (`src/npu/i4/chain.c:419`), which is the only
+int4 mode that takes the blocking submit; the default NONBLOCK doorbell never calls
+`rknpu_job_wait()`. That is why this never appeared before and why it is not an `ORK_I4_BLOCKVERIFY`
+bug — that knob only reaches a kernel path the async path does not.
+
+### `d147723` — a second defect found in the same loop
+
+`rknpu_job_wait()`'s cleanup iterated `for (i = 0; i < job->use_core_num; i++)` while `head[]` and
+`subcore_datas[]` are indexed by **core index**. A single-core submit on core 1 or core 2 therefore
+inspected list **0** and unlinked nothing. Masks dense from core 0 are unaffected, which is why it
+survived. Since `#patch67` the stale link is cleaned up by the abort path, so it is no longer a UAF
+on its own — fixed anyway rather than leaving correctness resting on that.
+
+### Evidence
+
+Full pstore capture (console + dmesg ramoops, provenance, md5s):
+`~/ork-board-evidence/235-rknpu-oops-2026-10-11/` off-board, `~/work/crash/` and
+`~/ork-outbox/235-rknpu-oops-2026-10-11/` on `.235`.
+
+Three things pin it to that pair of statements rather than to a generic UAF:
+
+1. `x0`/`x1` are `LIST_POISON2`/`LIST_POISON1` — the literal arguments of `__list_del()`. A UAF
+   through reused slab gives arbitrary values.
+2. `WnR = 1` — a write, matching `next->prev = prev`.
+3. `"job commit failed"` at `[763.827425]`, Oops at `[763.933142]` — **106 ms**, which is
+   `rknpu_job_abort()`'s own `msleep(100)` sitting between the two unlinks.
+
+A local (not upstreamed) refcount diagnostic also fired five times that boot: four at
+`1 job(s) IN FLIGHT`, all survivable, and the machine died on the **first** at
+`2 job(s) IN FLIGHT`. That matches the mechanism — a second job in flight is what keeps
+`subcore_data->job` occupied so the first never completes and the second is still queued with
+`last_task == NULL`. With one job in flight the branch is unreachable.
+
+### ⚠ `.236` was never immune
+
+`board-snapshot-59` (`.236`'s `#59`) carries `#patch67` **and** the poisoning `list_del` — the same
+pair, verified in the tree. `.236` simply does not enter the permanent int4 doorbell-miss regime that
+makes `last_task == NULL` common, and the project's own earlier instrumentation measured
+`queued-aborts=0` there (Change 14). **Do not read `.236`'s clean history as protection.**
+
+### Kernels on `.235` after this work (2026-10-12)
+
+Armbian boots whatever `/boot/{Image,uInitrd,dtb}` point at, so switching is three symlink flips and
+a reboot — **no files are written to `/`, so the switch itself carries no brick risk.**
+`/boot/SELECT_KERNEL.sh` does all three together and refuses an incomplete release; run it with no
+argument to list what is installed and what is selected.
+
+| release | contents | use |
+|---|---|---|
+| `6.1.115-vendor-rk35xx` | stock Armbian | always-safe fallback (`/boot/RESTORE_STOCK_KERNEL.sh`) |
+| `6.1.115-vendor-rk35xx-npu` | `board-snapshot-2026-10-09` + domain-ref-leak fix | **the kernel that panicked.** Kept only as the pre-fix control |
+| `6.1.115-vendor-rk35xx-fix` | ^ + `#patch74` | **PRODUCTION** |
+| `6.1.115-vendor-rk35xx-fixdbg` | ^ + `CONFIG_DEBUG_LIST=y` | diagnostic only — do **not** benchmark on it |
+| `6.1.115-vendor-rk35xx-predbg` | unfixed + `CONFIG_DEBUG_LIST=y` | reproduces the bug as a non-fatal WARN; delete once that A/B is no longer wanted |
+
+### ⚠⚠ Installing ANY kernel: two traps that are brick-adjacent
+
+**Both of these apply to every kernel install on either board, not just to `#patch74`.**
+
+**1. `update-initramfs` silently re-points `/boot/uInitrd`.** Armbian's hook re-aims `/boot/uInitrd`
+at whatever kernel you just installed — even though you did not ask it to and are not booting that
+kernel yet. The result is `Image` on one release and `uInitrd` on another: a mismatched pair, and an
+initramfs whose modules do not match the kernel that will load it. **This happened on the first
+install of this work** and was caught only by looking. It was latent in the existing procedure.
+Always re-assert **all three** symlinks (`Image`, `uInitrd`, `dtb`) after any install, and refuse to
+reboot while they disagree — which is what `/boot/SELECT_KERNEL.sh` and the installer used here both
+now do.
+
+**2. Never `tar x -C /` a payload containing `./lib/`.** On this usr-merged rootfs GNU tar replaces
+the `/lib -> usr/lib` symlink with a real directory, `/lib/ld-linux-*.so` vanishes, every `exec`
+dies, sshd still listens but every connection resets, and there is **no remote recovery** — it needs
+physical media access. That is how `.235` was bricked on 2026-10-09. Use `--keep-directory-symlink`,
+or rsync a staged tree file-by-file (what this work did), or build a `.deb`; and assert
+`test -L /lib` before **and** after.
+
+### `CONFIG_DEBUG_LIST=y` is TEMPORARY — flip it off when the A/B is done
+
+It is a diagnostic aid, not a permanent config: it adds integrity checks to **every** list operation
+kernel-wide. Leaving it on a benchmarking board taxes every future measurement, and the shift would
+later be attributed to the wrong cause. Both variants are already installed, so removal is a symlink
+flip and a reboot, not another build:
+
+```sh
+sudo /boot/SELECT_KERNEL.sh 6.1.115-vendor-rk35xx-fix && sudo reboot
+```
+
+**Re-baseline after the flip.** A number taken on `-fixdbg` is not comparable to one taken on `-fix`.

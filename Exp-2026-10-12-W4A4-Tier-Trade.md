@@ -209,6 +209,71 @@ promotion is a *different selection* from the Q4_K_M structural prior (`attn_v` 
 this project measured to beat qerr ranking by 3.8% at matched bits. Spending the same bits on whole
 layers may cost accuracy. That needs a GPTQ arm and a PPL run to answer.
 
+## 5. Scatter vs contiguous with the reset toll removed — scatter wins 1.92×, and the ordering FLIPS
+
+§4 measured arrangement with the reset toll in place. With `ORK_XSPEC_NORESET=1` applied to **both**
+arms (interleaved, order swapped, 2 reps, governors verified in-run):
+
+| arm, `NORESET` | prefill | PPL | NLL | resident (census) |
+|---|---|---|---|---|
+| **scatter** (`attn_v`,`ffn_down`) | 56.71 / 55.45 → **56.08** | 26.3637 | 3.271989 | 1.230 GiB |
+| **contiguous** (layers 20-27) | 29.35 / 29.05 → **29.20** | 26.1432 | 3.263590 | 1.219 GiB |
+
+Quality is a tie (0.84%, inside the 2% screen) and resident is a tie (0.9%). **Scatter wins 1.92×.**
+Both arms reproduced their resets-on baselines **bit-identically** (PPL to four decimals, NLL to six),
+which is what makes the timings trustworthy — contiguous had never been run under `NORESET` before.
+
+**So the ordering depends entirely on whether the reset is paid:**
+
+| | scatter | contiguous | winner |
+|---|---|---|---|
+| resets **ON** | 9.00 | 26.60 | **contiguous, 2.96×** |
+| resets **OFF** | **56.08** | 29.20 | **scatter, 1.92×** |
+
+Opposite recommendations. **The arrangement question cannot be answered before the reset question.**
+
+### Why contiguous is still slower — it is WHICH weights, not how many transitions
+
+With the toll removed from both, transition count cannot explain a 1.92×. The cause is the measured
+`orki_i4_hcap` table (`src/npu/i4/chain.c:94`):
+
+```
+K=2048 -> H = 8          K=6144 -> H = 3
+```
+
+`H` is rows-per-batched-int4-submit, and per the weight-DMA amortization principle the per-submit cost
+is dominated by re-streaming the weight and is **independent of row count** — so `H` *is* the
+amortization, and K=6144 is **2.67× worse**.
+
+`ffn_down` is K=6144, the **largest-K tensor in the model**. Scatter promotes all 28 of them off the
+int4 path; contiguous (layers 20-27) leaves 20 of them on it. That is the 1.92×.
+
+(First guess was `Wb = (131072/K) & ~63`. **Wrong** — it clamps to 64 at both K values. Recorded so the
+discarded hypothesis does not get re-derived.)
+
+### This retires arrangement, and makes the structural prior non-arbitrary
+
+**Contiguous promotion is strictly dominated**: tied quality, tied resident, 1.92× slower, and
+**2.3× the build time** (GPTQ 54.4 vs 23.7 min — the K³ term on those same K=6144 weights).
+
+And one fact now explains three observations that had been treated as unrelated:
+
+| axis | effect | cause |
+|---|---|---|
+| runtime | 1.92× | K=6144 weights on the int4 path at H=3 |
+| GPTQ build | 2.3× | K³ term on the same weights |
+| quality | structural prior beats qerr ranking by 3.8% | the same weights are the sensitive ones |
+
+**`attn_v`+`ffn_down` is not a heuristic.** `ffn_down` is the largest-K tensor, and promoting it off
+the int4 tier is right on all three axes simultaneously.
+
+### A counter-reading worth keeping
+
+The `XSPEC-reset` counts under `NORESET` are still **221** (scatter) and **4** (contiguous), not ~0.
+That is expected and not a knob failure: `mode.c:143` logs the transition, `:146` suppresses the reset
+*after*. The counter measures transitions-that-would-reset. Evidence the knob worked is the timing and
+the unchanged output.
+
 ### Do NOT edit the `XSPEC` row
 An earlier revision of this page proposed giving `XP_I4CHAIN` (profile 8, `{ KWP_NONE, RC_ALWAYS }`) a
 keep-warm predicate, on the strength of the clean run above. **That proposal is withdrawn.** `42cc655`
