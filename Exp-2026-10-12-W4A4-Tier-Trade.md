@@ -73,7 +73,45 @@ That makes this a **`XSPEC[]` Phase-2 question** of the kind
 [AGENTS.md](https://github.com/oRKLLM/ork-driver/blob/main/AGENTS.md) describes — one row per direction,
 each a literal `RC_*` reset condition — rather than an intrinsic property of mixed precision.
 
-## 3. The reset is NOT load-bearing — suppressing it is 6.17× for byte-identical output
+## 3. ⚠ RETRACTED — the reset IS load-bearing. This probe did not exercise the hazard.
+
+**Read this correction before the numbers below.** The suppressed-reset run was clean, and that is the
+*expected non-result* at this configuration — not evidence the reset is removable.
+
+`ORK_XSPEC_NORESET` was added by **`fc06bc6`** (2026-08-24), which had already run this experiment on
+the **real 27B mixed-tier workload**:
+
+```
+baseline               PPL      10.4421      160 resets
+ORK_XSPEC_NORESET=1    PPL 3442988.92          0 resets   <- garbage
+ORK_XSPEC_NOCLEAR=1    PPL      10.4421      160 resets   <- fine
+```
+
+> *"So the ACT_RESET is required across I4_CHAIN<->I8_CHAIN; the clears are not."*
+
+**`42cc655`** measured the complement the same morning — widening `ORK_INT_DT` to keep warm across 4→3
+took PPL 10.4421 → **5,029,965.1161** — concluding *"The I4_CHAIN->I8_CHAIN ACT_RESET is load-bearing;
+the datapath cannot cross that boundary warm."*
+
+**Why the run below came out clean.** `fc06bc6` states its own positive control *"stays COHERENT at
+K=512/1024, M=1, plain packs, single domain, so the probe is not exercising the hazard"*, and that
+closing the gap *"needs closer fidelity to the 27B config (large K, M=64, **DT_I4_ROT_A8** packs,
+multi-domain)."* Arm T on the 1.7B is K=2048, single domain, `DT_I8_ROT` — it misses the known-hazard
+configuration in several dimensions at once, so a coherent result there says nothing.
+
+**The lesson that commit exists to teach:** `ORK_XSPEC_NORESET` must never be trusted without a
+**positive control that demonstrably corrupts in the same configuration**. A clean NORESET run at small
+K / single domain is the expected non-result; reading it as "the reset is removable" is precisely the
+misreading `fc06bc6` added its control to prevent. This page made that mistake and is correcting it.
+
+**What the numbers below DO establish: a ceiling.** They price what mixed-tier prefill would cost if
+the transition were *avoided* — which is the real lever, and the direction `42cc655` names: *"The way to
+cut this churn is to avoid the transition (the uniform G=512 pack takes the same model from 160 resets
+to 2), not to widen the macro."* Promoting **contiguous whole layers** instead of a tensor type
+scattered across every layer would cross the boundary twice per forward instead of ~110 times, with
+every reset intact.
+
+### The measurement — valid as a ceiling, NOT as a correctness result
 
 `ORK_XSPEC_NORESET=1` suppresses **only** the `ACT_RESET`, leaving the warm/size clears and `last_dt`
 intact (`mode.c:146`). That separation matters: `mode.c:54-57` records that an earlier 27B corruption
@@ -97,17 +135,15 @@ never been established. This probe establishes it.
 **55.64 tok/s also exceeds the 46.84 homogeneous-native ceiling**, which makes sense: the 56 promoted
 weights run on the faster int8 kernel once they stop paying 105 ms each to get there.
 
-### Which row
-The knob is global, so it suppressed both profiles at once; separating them needs a per-profile
-suppression that does not exist today. But they are not equally suspect: **`XP_I4CHAIN` (profile 8) is
-`{ KWP_NONE, RC_ALWAYS, … }` — an unconditional reset with no keep-warm predicate at all**, which is
-both why `ORK_MIXED_NOTHRASH` could never affect it and why nobody has had cause to question it.
-`XP_CHAIN_NT` (profile 2) is `RC_NOTLIVE_NOTKW`, which already has an escape. Giving `XP_I4CHAIN` a
-keep-warm predicate like its peers is the obvious one-row candidate.
+### Do NOT edit the `XSPEC` row
+An earlier revision of this page proposed giving `XP_I4CHAIN` (profile 8, `{ KWP_NONE, RC_ALWAYS }`) a
+keep-warm predicate, on the strength of the clean run above. **That proposal is withdrawn.** `42cc655`
+already tried the equivalent — widening `ORK_INT_DT` so `KWP_MC` keeps warm across 4→3 — and measured
+PPL **5,029,965**. `RC_ALWAYS` on that row is not unexamined conservatism; it is the conclusion of a
+measurement, and the absence of a keep-warm predicate is deliberate.
 
-⚠ **Changing an `XSPEC` row has a mandatory validation procedure** (AGENTS.md § "To TEST a transition
-change"): full `make test` byte-identical, once per keep-warm knob, `mode_probe`'s 56-pair sweep, and an
-`ORK_DEBUG_RESET` count diff. This probe justifies that work; it does not substitute for it.
+**The lever is transition COUNT, not the reset.** Same ceiling, every reset intact, correctness
+untouched.
 
 ## Why this is bigger than one arm
 
