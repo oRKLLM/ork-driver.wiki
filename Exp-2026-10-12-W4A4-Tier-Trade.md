@@ -365,3 +365,133 @@ engines. Anyone comparing those two configurations will get different answers fo
 nothing to do with what they were measuring. (It is also what makes packing the LM head work: under a
 stub it runs on the NPU at decode, and it cannot fall back to a file hole, because the early-accept
 fires precisely when the source is a stub.)
+
+## 7. The 3.50× native-W4A4 run gap is PROGRAM COUNT, not submit count — and `Wb` dominates `H`
+
+Section 6 left the native-vs-i4a8 run gap attributed to "the int4 datapath" without decomposing it.
+The working hypothesis going in was that native int4 issues ~16× more **weight streams**, because
+`orki_i4_hcap(K)` caps rows-per-batched-submit at H=8 (K=2048) and H=3 (K=6144) where int8 amortizes
+far more rows per weight load. That hypothesis is **half right, and the missing half carries the
+larger coefficient.**
+
+**Board** 10.3.0.236 · kernel `6.1.115-vendor-rk35xx-fencefix` · governors verified · re-baselined
+
+| | prefill t/s | µs/matmul | ioctls | programs | programs/matmul |
+|---|---|---|---|---|---|
+| i4a8 (`DT_I4`, int8 datapath) | 171.92 / 171.78 | 1653 | **1155** | 1,946 | 5.04 |
+| native W4A4 (`DT_I4_NATIVE`) | 47.89 | 5790 | **1155** | **325,696** | 844 |
+
+**Submit counts are identical.** Native int4 does not issue more ioctls — it packs **167× more
+chained programs into the same ones**. The run gap on this kernel is **3.50×** (§6's 3.62× was a
+different kernel; they are not comparable).
+
+### The geometry model
+
+```
+programs = Σ over weights of  ceil(M/H(K)) × ceil(N/Wb(K))
+```
+
+Computed over the model's per-shape census this predicts **329,910** against the measured
+**325,696** — agreement to **1.3%**, so the program count is fully explained by tiling geometry with
+nothing left for a hidden per-call effect.
+
+Decomposing the ~855× per-weight inflation:
+
+| factor | contribution |
+|---|---|
+| **`Wb` — N-tiling at 64 columns** | **×43.1** |
+| `H` — M-grouping (`orki_i4_hcap`) | ×18.7 |
+
+So `H` is a real mechanism — a fixed-N control measured 512 vs 1376 programs, **2.69×**, against the
+predicted H ratio 8/3 = 2.67× — but it is the **smaller** term. The original hypothesis omitted the
+N-tiling dimension entirely, which is exactly why its arithmetic would not close (~8× predicted
+against 3.16× observed).
+
+**Why 855× more programs costs only 3.50× of wall:** per-program cost is **48× lower** on int4 —
+**6.9 µs against int8's 328 µs**. Chaining absorbs most of the inflation. This is consistent with
+the regime-dependent per-task cost recorded in [[NPU-Quirks]]: a task's DMA hides under a
+neighbour's compute.
+
+### `Wb` is pinned at 64 for every production K
+
+```
+K=1024 → 131072/1024 = 128, &~63 = 128
+K=2048 → 64,  &~63 = 64
+K=4096 → 32,  &~63 = 0 → clamped to 64
+K=6144 → 21,  &~63 = 0 → clamped to 64
+```
+
+For every **K ≥ 2048** `Wb` is 64 and cannot widen. That constant is the ×43 term and the better
+optimization target.
+
+Note that at K=6144 a 64-column tile is `64 × 6144 × 0.5 B = 192 KB` — **3× the 64 KB the formula is
+documented to contain.** The clamp already violates its own stated bank-containment invariant at
+large K and works anyway, which matches `OPS_REGISTRY`'s standing note that `Wb` is a modelling gap
+(`Wb=256` fails at M=8 and works at M=64, yet the documented law has no M term).
+
+### Rotation does not change geometry — closed by measurement
+
+`ORK_I4_NOROT=1` on the native pack gives **325,696 programs, 1157 chained, 1155 ioctls — identical**
+to the rotated run. The Hadamard rotation was previously excluded from the run gap by a structural
+argument; it is now excluded by measurement.
+
+Worth recording: NOROT was **slower** (28.48 vs 47.89 tok/s) at *identical* geometry. That is
+value-driven, not geometric — garbage values hit the in-band int16 doorbell sentinel `0x7fff` and
+cost misses and retries (see [[NPU-Quirks]], the int4 doorbell seed being in-band for int16 output).
+Its output is garbage by construction and its correctness is not reported.
+
+### Derivations this opens — NOT yet measured
+
+Flagged explicitly as arithmetic over the measured `hcap` table and the `Wb` expression, pending a
+board run:
+
+**(a) `H` and `Wb` compete for one 12-bank budget.** `0x1040 = ((12-n)<<4)|n` splits CBUF into `n`
+DATA banks and `12-n` WEIGHT banks. `H` scales with the DATA side (`H_max = n×16384/K`, and the
+`hcap` table matches `n = 1` exactly at K=1024/2048/4096); `Wb`'s `131072` constant is 65536 B =
+**2 banks**, i.e. the weight side. Since `programs ∝ 1/(H·Wb) ∝ 1/(n(12-n))`, and `n(12-n)` is **11
+at the current n=1 but 36 at n=6**, the shipped split sits near the *worst* point of that curve — a
+balanced split would be up to **3.27×** better with no new capacity.
+
+The obstacle: `chain.c` says **"DO NOT RAISE IT"**, citing a 2026-08-21 sweep where raising `Wb`
+gave 1–2 **second** submits (the driver self-healing a straddled batch). The open question is
+whether that sweep moved the **bank split** alongside `Wb`; if it raised `Wb` alone, its failure is
+explained without refuting the capacity reading. Any retest needs **both** validity criteria —
+bit-exactness *and* uninflated submit time — because a self-heal returns a *correct checksum* at
+1–2 s, so checksum-only probing cannot distinguish valid from healed.
+
+**(b) Transposing the matmul cannot help program count.** Computing `Cᵀ = Bᵀ·Aᵀ` swaps which
+dimension is divided by `H` and which by `Wb`, and the product is invariant:
+
+```
+untransposed:  (M/H) × (N/Wb)  = M·N / (H·Wb)
+transposed:    (N/H) × (M/Wb)  = M·N / (H·Wb)
+```
+
+At M=128, H=3, N=2048 the ceiling effects are 43×32 = 1376 vs 683×2 = 1366 — **0.7%**. The open part
+is not the count but the **DMA asymmetry**: per program one operand streams as the "weight", and in
+prefill that is the large `K×N` matrix while the activation is small. Whether a transposed
+formulation could make the *small* matrix the streamed operand is unresolved.
+
+**(c) K-slicing, not padding, is the lever on tile shape.** `N` is already forced to a multiple of 64,
+so there is no `Wb` remainder to recover; `M`-padding to a multiple of `H` recovers ~0.8%. But both
+`H` and `Wb` scale as `1/K`, so per-slice programs scale as `K²` while slice count scales as `1/K`,
+making the total **linear in slice width**:
+
+| slice `Ks` | H | Wb | slices | programs (M=128, N=2048, K=2048) |
+|---|---|---|---|---|
+| 2048 | 8 | 64 | 1 | 512 |
+| 1024 | 16 | 128 | 2 | 256 |
+| 512 | 32 | 256 | 4 | 128 |
+| 256 | 64 | 512 | 8 | **64** |
+
+8× fewer and *fatter* programs — a short-K tile fits more rows **and** more columns in the same bank.
+The slicing machinery already exists (`pack.c` slices at 8192), so this may be a threshold change
+rather than new code. The cost is host-side partial-sum accumulation, since CACC partial-sum
+accumulation is architecturally absent on this part; the crossover is unestimated.
+
+### Verdict
+
+The gap is **not** "int4 issues more submits" and **not** `H` alone. The int4 datapath decomposes
+each matmul into ~855× more chained programs — `Wb`=64 N-tiling at ×43 and `H` at ×19 — against a
+48× lower per-program cost, netting 3.50×. **`Wb` is where the remaining headroom is**, and the
+12-bank split is the mechanism that would move it.

@@ -8,6 +8,34 @@ A running blog of NPU experiments for the open inference stack (**ork-driver** �
 
 ---
 
+### 2026-10-12 — the native-W4A4 prefill gap is PROGRAM COUNT, not submits; and the 4-bit tier trade
+**Board** 10.3.0.236 · kernel `6.1.115-vendor-rk35xx-fencefix` · governors verified
+
+Native W4A4 (`DT_I4_NATIVE`) runs prefill **3.50×** slower than i4a8 on the same model, and the cause
+is not what the source claimed. **Submit counts are identical — 1155 ioctls on both paths.** The int4
+datapath packs **167× more chained programs into the same submits** (1,946 vs 325,696), against a
+**48× lower per-program cost** (6.9 µs vs 328 µs), which is why 855× more programs per weight nets
+only 3.50× of wall. A tiling model `programs = Σ ceil(M/H(K)) × ceil(N/Wb(K))` predicts the measured
+count to **1.3%**, leaving nothing for a hidden per-call effect.
+
+| | prefill t/s | µs/matmul | ioctls | programs |
+|---|---|---|---|---|
+| i4a8 (int8 datapath) | 171.92 / 171.78 | 1653 | 1155 | 1,946 |
+| native W4A4 | 47.89 | 5790 | 1155 | 325,696 |
+
+Decomposing the inflation: **`Wb` N-tiling at 64 columns contributes ×43.1, `H` contributes ×18.7** —
+so the `hcap` row-grouping ceiling is a real mechanism (a fixed-N control measured 2.69× against the
+predicted 2.67×) but the *smaller* term. `Wb` is pinned at 64 for every K ≥ 2048 and is where the
+headroom is. `ORK_I4_NOROT=1` returns **identical** geometry, closing the Hadamard rotation as a
+suspect by measurement rather than by argument.
+
+Same page: the reset toll on mixed-precision packs (**~105 ms per weight**, 221 resets), the fix being
+**arrangement not policy** (contiguous promotion 221 → 4 resets, 5.57×), scatter beating contiguous
+**1.92×** once resets are free, and the ladder's real cost — **GPTQ is free and worth 12%, SmoothQuant
+costs 7% speed and 3.8% PPL on this model.** Three retractions are recorded inline, including a
+NORESET result that did not exercise the hazard it appeared to clear.
+→ [full writeup](Exp-2026-10-12-W4A4-Tier-Trade)
+
 ### 2026-10-09 (V) — the colsplit's fixed ~24 ms/call was cache maintenance over dead bytes
 **Board** 10.3.0.236 · kernel `6.1.115-vendor-rk35xx-fence` · governors verified · AFTER arm ran FIRST
 
