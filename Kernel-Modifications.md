@@ -1701,6 +1701,77 @@ argument to list what is installed and what is selected.
 | `6.1.115-vendor-rk35xx-fixdbg` | ^ + `CONFIG_DEBUG_LIST=y` | diagnostic only — do **not** benchmark on it |
 | `6.1.115-vendor-rk35xx-predbg` | unfixed + `CONFIG_DEBUG_LIST=y` | reproduces the bug as a non-fatal WARN; delete once that A/B is no longer wanted |
 
+### ★★ `.236`'s A76 2400 MHz ungating lives ONLY in its installed DTB — ANY rebuild loses it
+
+**This closes the open item** this page previously left as *"`.236`'s own `pvtm-volt-sel` is unread …
+worth capturing at its next natural reboot"*. Captured 2026-10-12. The answer is worse than "unread":
+
+`.236` was running at cpu4/cpu6 **2400 MHz** because its **installed** `dtb-…-fence` has
+`opp-supported-hw = <0xf9 0xffff>` on the top four A76 OPPs in **both** clusters — the PVTM speed-bin
+gate lifted. That edit exists in **no committed tree**. Rebuilding the DTB from
+`board-snapshot-2026-10-09` / `#72` reproduces the **stock** masks:
+
+```
+ -fence     (installed, known-good)   opp-supported-hw = <0xf9 0xffff>   x4
+ -fencefix  (rebuilt from the tree)   opp-supported-hw = <0xf9 0x13>, <0xf9 0x24>,
+                                                        <0xf9 0x48>, <0xf9 0x80>
+```
+
+and the board silently comes up at **cpu4 2304 / cpu6 2352** instead of 2400/2400 — a ~4% big-core
+clock loss, on the **measurement board**, invisible unless you read `scaling_cur_freq`. That is
+exactly the shape of hidden variable this page exists to prevent, and it bit the `#patch74` install
+until the post-reboot check caught it before any benchmark was taken.
+
+Unlike `.235`, **`.236` cannot fix this with an overlay**: its `dietpiEnv.txt` has `user_overlays=`
+empty and there is no `rk3588-a76-2400.dtbo` on the board.
+
+> **Rule: when installing a rebuilt kernel on `.236`, do NOT ship the rebuilt board DTB.** Copy the
+> known-good one forward so the device tree is a **non-variable** and only the kernel changes:
+> ```sh
+> sudo cp -f /boot/dtb-6.1.115-vendor-rk35xx-fence/rockchip/rk3588-rock-5b.dtb \
+>            /boot/dtb-<new-release>/rockchip/rk3588-rock-5b.dtb
+> ```
+> Verify after every reboot: `cat /sys/devices/system/cpu/cpu{4,6}/cpufreq/scaling_cur_freq` must read
+> 2400000. **Do not assume it; the DTB is the only thing carrying it.**
+>
+> The durable fix is to get the ungating into the board tree (or an overlay) so a rebuild keeps it.
+
+### ⚠ `.236` and `.235` DO NOT share a boot contract
+
+| | `.235` (ROCK 5B+) | `.236` (ROCK 5B) |
+|---|---|---|
+| distro | Armbian | **DietPi** |
+| env file | `armbianEnv.txt` | `dietpiEnv.txt` |
+| initrd | per-kernel `uInitrd-<rel>` (u-boot wrapped) | **one shared raw `initrd.img` → the STOCK initrd** |
+| symlinks that select the kernel | **three**: `Image`, `uInitrd`, `dtb` | **two**: `Image`, `dtb` |
+| board dtb | `rk3588-rock-5b-plus.dtb` | `rk3588-rock-5b.dtb` |
+| A76 2400 | `user_overlays=rk3588-a76-2400` | **in the installed DTB only** (above) |
+
+`.236`'s `boot.cmd` does `load … ${prefix}initrd.img` + `booti` — a **raw** initrd, no `uInitrd`.
+Running `update-initramfs`/`mkimage` there, as the Armbian installer does, is wrong for this board.
+**An installer written for one of these boards must not be pointed at the other unexamined.**
+
+### ⚠ macOS in the transfer path silently DELETES kernel modules
+
+Staging a built kernel through a Mac (`docker cp` → APFS → `rsync` → board) **loses every file whose
+name differs from another only by case**. APFS is case-insensitive, so `xt_DSCP.ko` and `xt_dscp.ko`
+collapse to one. Measured: **4 modules lost per kernel** — `xt_DSCP`, `xt_HL`, `xt_RATEEST`,
+`xt_TCPMSS` — on **all four** kernels installed on 2026-10-12, on both boards. Both files built
+correctly in the container; only the transfer destroyed them.
+
+It is silent: `make` succeeds, the install succeeds, the board boots. It was caught only by diffing
+the installed module set against the reference kernel (`2272` vs `2268` files).
+
+> **Move kernel trees as a stream, never as files on a Mac filesystem:**
+> ```sh
+> ssh builder 'docker exec kbuild tar cf - -C /root/out .' | ssh board 'cat > /tmp/k.tar'
+> ```
+> then extract on the board into a **staging dir** (never `-C /` — see below) and rsync into place.
+> Verify afterwards: the installed `.ko`/`.ko.xz` count must equal the reference kernel's.
+>
+> Note the two boards even differ here: `.235`'s modules are uncompressed `.ko`, `.236`'s are
+> `.ko.xz`. Check before copying by name.
+
 ### ⚠⚠ Installing ANY kernel: two traps that are brick-adjacent
 
 **Both of these apply to every kernel install on either board, not just to `#patch74`.**
@@ -1744,6 +1815,20 @@ verified `performance` @ 2400 on both; `ork_bench` Qwen3-1.7B-Q8_0, P=256/G=64/u
 | `6.1.115-vendor-rk35xx-npu` | n | 196.99, 202.90 |
 | `6.1.115-vendor-rk35xx-predbg` | **y** | 199.94, 204.23 |
 | `6.1.115-vendor-rk35xx-fix` (production, post-flip re-baseline) | n | 200.21, 200.57, 204.52 |
+
+`.236`, same fix, its own harness (`benchrun.sh`, qwen3-1.7b-f16, P=128/G=32/ubatch=128, 3 reps,
+governors verified `performance`, dmc 2112, **cpu4/cpu6 2400 after the DTB correction above**):
+
+| kernel | prefill tok/s | decode tok/s |
+|---|---|---|
+| `-fence` (pre-install) | 181.70, 187.70, 196.63 (mean 188.7) | 6.23, 6.22, 6.20 (mean 6.217) |
+| `-fencefix` (post-install) | 190.09, 195.96, 197.74 (mean 194.6) | 6.27, 6.24, 6.25 (mean 6.253) |
+
+**Read decode, not prefill, for this comparison.** Prefill ramps across reps in *both* arms
+(181→196 and 190→197), so the prefill means are dominated by warm-up position, not by the kernel.
+Decode is flat to ±0.5% within each arm and moves **+0.6%** between them — i.e. the fix is
+**performance-neutral on `.236` too**, matching `.235`. Expected: a one-word change on an error path
+a healthy run never takes.
 
 The checks measured **+1.1% *faster*** — i.e. no detectable cost; the ranges overlap almost entirely.
 The third row is the post-flip production re-baseline and is the number to compare future work
