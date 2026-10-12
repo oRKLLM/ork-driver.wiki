@@ -940,3 +940,214 @@ Worth knowing before laying out domains; not worth optimising now.
 Not worth pursuing: weight zero-copy work (already zero-copy); attacking the nibble-pack (1.3–2.6%);
 tuning `orki_dom_drain` before knowing whether the target model swaps per-layer or per-matmul; the
 submit ioctl (0.15%).
+
+## 11. End-to-end at last: 1.128× prefill on a real W4A4 model — and the next lever is CPU-side
+
+Every number in §7–10 was matmul-level on synthetic shapes. This is the first model measurement of
+this line of work. Board 10.3.0.236 · `6.1.115-vendor-rk35xx-fencefix` · governors verified before
+*and* after · **Qwen3-1.7B native W4A4** (`ORK_MIXED_DISPATCH=1 ORK_MIXED_W4A4=1 ORK_QUANT=4`, pack
+1.34 GiB / 193 resident weights) · `ork_bench`, FA off, warm · arms differ in **exactly one file**,
+`libggml-ork.so`, sha256-verified distinct.
+
+### The headline
+
+| | BASE `90637f6` | OPT `49d87ae` | |
+|---|---|---|---|
+| prefill, P=2048 ubatch=512, 4 reps order-flipped | 45.46 | **50.99** | **1.1216×** |
+| prefill, P=1024 ubatch=128, 3 reps | 48.45 | **54.70** | **1.1290×** |
+| decode | 1.00 | 1.00 | **1.000×** |
+| `ork_ppl`, 2×512-tok windows | **52.1747** | **52.1747** | bit-identical |
+
+Order-independent: BASE-first 45.54 vs BASE-second 45.38; OPT-first 51.13 vs OPT-second 50.85 —
+spread ≤0.6%, far under this board's 1.126× arm-position bias. The two ubatches agree to 0.7%.
+
+**Decode is exactly 1.00 tok/s on all eight runs, both arms**, as the code predicts: dense `M==1` is
+declined by `supports_op`, so decode never reaches the NPU and BCHAIN (which needs M≥2) cannot touch
+it. PPL matches to every digit, per-window too — bit-identity confirmed at the model level.
+
+### ★ The per-call lever did not decay — it GREW
+
+`ORK_PROFILE=1`, 2 reps alternated:
+
+| arm | prefill ms | t_quant | **t_run** | t_deq |
+|---|---|---|---|---|
+| BASE | 45295.4 | 26885.5 | **35612.5** | 1247.5 |
+| OPT | 40152.6 | 26787.5 | **26381.5** | 1268.0 |
+| ratio | 1.128× | 1.004× flat | **1.3499×** | 0.984× flat |
+
+The entire saving sits in `t_run`, exactly where the three phases live; `t_quant` and `t_deq` are flat
+to noise, and the accounting closes (wall delta 5143 ms vs `t_run` delta 4616 ms).
+
+**On real model shapes the run call is 1.3499×, against the microbenchmark's 1.209× — the
+microbenchmark UNDER-stated the lever by 1.12×.** So the gap between 1.209× and 1.128× is **not**
+decay of the optimization. It is **Amdahl**.
+
+### Where prefill wall actually goes (OPT, 40.3 s)
+
+| | ms | % of wall |
+|---|---|---|
+| W4A4 **NPU-run call** — what the three commits touch | 13115 | **32.5%** (BASE 39.3%) |
+| **W4A4 activation rotate + quant, CPU** (the Hadamard path) | 13356 | **33.1%** |
+| W4A4 dequant, CPU | 641 | 1.6% |
+| attention/softmax/norms/RoPE/KV, CPU lm_head, ggml sched (281 splits) | ~13192 | ~32.7% |
+
+**~61% of prefill wall was never addressable by these three commits.** The int4 matmul call was 39%
+of BASE wall; the commits took 26% out of it = 10% of wall = 1.128×. That is the whole story.
+
+### int4 shape census (timed pass only; warmup excluded)
+
+Seven shapes, all at M = ubatch exactly — no M spread at all:
+
+| K | N | tensor | calls/pass | NPU-run ms | % W4A4 run | % prefill wall |
+|---|---|---|---|---|---|---|
+| 2048 | 1024 | attn_k | 112 | 640.4 | 4.88% | 1.59% |
+| 2048 | 1024 | attn_v | 112 | 648.5 | 4.94% | 1.61% |
+| 2048 | 2048 | attn_output | 112 | 1219.1 | 9.30% | 3.02% |
+| 2048 | 2048 | attn_q | 112 | 1228.5 | 9.37% | 3.05% |
+| 2048 | 6144 | ffn_gate | 108 | 3249.5 | 24.78% | 8.06% |
+| 2048 | 6144 | ffn_up | 108 | 3389.4 | 25.84% | 8.41% |
+| 6144 | 2048 | ffn_down | 108 | 2740.0 | 20.89% | 6.80% |
+
+**K=2048 is 79.1% of W4A4 run time but only 25.7% of prefill wall.** K=6144 (`ffn_down`) is the sole
+K≥4096 shape at 6.8% of wall; there is no K<2048. **Every NPU matmul in this model's prefill is int4**
+— 1544/1544, zero int8 — and `output.weight` never reaches the NPU.
+
+### ⚠ The geometry lever is NOT worth chasing — the census kills it
+
+Calculated from the measured census (the `n=2/Wb=320` geometry was deliberately not run, as it
+carries the unresolved storm):
+
+| scenario | model prefill |
+|---|---|
+| K≤2048 NPU-run → **0** (unreachable hard ceiling) | 1.347× |
+| the measured 2.03× per-call | 1.150× |
+| a residual 1.5× on K≤2048 | 1.094× |
+| a residual 1.25× on K≤2048 | 1.054× |
+
+Realistic payoff is **1.05–1.09× model prefill**, and it bids for a *share of what is left*: the 2.03×
+was sized on the **pre-optimization** tree, and these three commits have since taken **1.3499×** out
+of that same call. Against that, it carries an intermittent self-heal storm (4.9 ms → 60/116/228 ms,
+bit-exact but 12–46× late) — a board-wedging failure mode — for a single-digit-percent model win.
+
+K-slicing `ffn_down` 6144 → 3×2048 widens the lever's domain from 25.7% to 32.5% of wall, a **×1.26
+multiplier on whatever the lever is worth**, before paying host-side int32 partial-sum accumulation.
+It is not what makes the lever pay.
+
+### ★ The next lever is CPU-side, and it is the same shape as the win that just worked
+
+**The W4A4 activation rotate + quant is 33.1% of prefill wall — as large as the entire NPU run** — it
+is pure host code with no NPU risk, and it is **completely unattributed**: `ORK_PROFILE`'s own ACTQ
+breakdown reports `arith 0 ms / resolve 0 ms / misc 26824 ms`. That is precisely the state regcmd
+synthesis was in before instrumenting it yielded **18.7×** on its host term.
+
+### Two traps worth recording
+
+- **`cp -a` of the fork tree carries `llama-pinned`'s absolute CMake paths**, so the first build
+  silently compiled the *original* tree and produced two byte-identical `.so`s. Caught only by the
+  sha256 check; a fresh `cmake -S/-B` fixed it. **Always hash the artifact that differs between arms.**
+- **`ggml-ork.cpp`'s W4A4 header comment is now stale** — it states a flat 3.6× vs W8A8 and
+  `NPU run 5840 us/matmul`, both predating these commits, so it is ~1.35× pessimistic. Re-measure or
+  date-stamp it before landing.
+
+## 12. The storm root-caused — and `orki_i4_hcap()` is WRONG for at least one die
+
+§9–11 treated the `n=2/Wb=320` self-heal storm as a tail risk on a geometry lever. Root-causing it on
+`.235` found something larger and unrelated to the lever. Board **10.3.0.235 only**
+(`uname -r = 6.1.115-vendor-rk35xx-fix`, DMC performance@2400, A76 @2.4 GHz) — timings **not**
+comparable to `.236`.
+
+### The sentinel hypothesis: refuted as the cause, confirmed as a mechanism
+
+The live sentinel is still `ORK_DYN_SENT16 = (int16_t)0x7fff` (`internal.h:210`), adjudicated by
+`orki_dyn_collision_landed` (`core/dyn.c:70`). Direct correlation on every storming call:
+
+```
+sat+ = 0    sat- = 0    max|C| = 183        <- not one element within 180x of the sentinel
+"equal the int16 seed" in every stderr log:  0 occurrences
+```
+
+**Positive control — forceable on demand**, at a geometry this die runs cleanly (H=4, Wb=64), 8 calls each:
+
+| data | max&#124;C&#124; | result |
+|---|---|---|
+| tiny values (saturation impossible) | 247 | 3 427 µs, correct |
+| the `i4_bank_sweep` pattern | 183 | 3 495 µs, correct |
+| **all codes +7 → every element saturates** | 32767 | **16 610 173 µs, rc=−1, 8/8 fail** |
+
+So the mechanism is real, reproducible on demand, and removing saturation removes it — the adjudicator
+cannot rescue a 100%-saturated surface by design (≤0.1% survivors). It is simply **not reachable with
+real data**: at K=2048 with codes in [−8,7] the accumulator is mean ≈512, σ≈970, so 32767 is **~33σ**.
+
+**My hypothesis was wrong about this storm, and right about the mechanism existing.**
+
+### ★★ The real cause: the shipped `hcap` table is wrong for this die
+
+`.235`'s measured BCHAIN envelope at K=2048, ladder off, checksum-graded:
+
+| H | 2 | 3 | **4** | 5 | 6 | 7 | 8 | 9 |
+|---|---|---|---|---|---|---|---|---|
+| med µs | 4136 | 3719 | **3544** | 17.8 M | 17.0 M | 17.2 M | fail | 17.4 M |
+| correct | ✓ | ✓ | ✓ | ✗ | ✗ | ✗ | ✗ | ✗ |
+
+**`H_max = 4`, where `orki_i4_hcap(2048)` ships `8` — 2× too high.** `Wb_max = 64`, i.e. exactly the
+ladder's minimum rung, so this die has **no `Wb` headroom at all**, lever or no lever.
+
+Consequences, and the second one is the serious one:
+
+1. **The storm on `.235` is not intermittent — it is 100%, and 100% at the SHIPPED DEFAULT geometry**
+   (60/60 at the default, ~5.2 s/call against a 3.5 ms correct runtime, ~1000× late). `.235` is in a
+   *different, deterministic* regime from `.236`'s ~1-in-6, so it cannot serve as a higher-rate
+   instrument for `.236`'s storm.
+2. **`.235` has been silently paying ~5.2 s per int4 prefill matmul all along.** The geometry ladder
+   rescues every call to a bit-exact answer, so nothing ever reported an error. **Any `.235` int4
+   benchmark taken before now measured the ladder, not BCHAIN.**
+
+Chain of events on a failing call: all three cores submit NONBLOCK and are **accepted** (`mc_rc=[0 0 0]`),
+the hardware executes only a small prefix (**~87.5% of the cells it should write are still at the seed**,
+`hw_elapse=0`, `int_status=0x0` — the registered over-ceiling signature), `ork_dyn_end` declares a miss,
+`orki_mc_recover_resubmit` runs 6× (ACT_RESET + full-surface re-seed + resubmit), recovery exhausts, and
+the geometry ladder retries at `Wb=64` then `H=4` and succeeds. ~9 soft resets per call.
+
+### Three secondary defects, all new
+
+- **The EWMA miss-timeout key omits the geometry.** `miss_to` comes from `orki_op_predict_us(pkey)` keyed
+  on `(dt, 2, N, b_M, S)` — **no H, no Wb** — so a geometry that works and one that cannot share a key.
+  With the ladder on, the successful H=4 retry trains it to ~4 ms and the window clamps to its 50 ms
+  floor; with the ladder off nothing succeeds, `est` stays 0, and the 2 s CATCHALL applies (6×2 s = 17 s).
+- **The 50 ms miss floor is below one poll pass.** Each recover round reports `waited 102262us/50000us`
+  — one pass over three cores' surfaces costs ~50 ms, so miss detection cannot resolve finer than ~15×
+  the op's correct runtime.
+- **The BCHAIN output scratch is 75% padding the NPU never writes** (slot is `4*H*Wmax*64` int16, only
+  `Hg*NBc*64` written). `orki_mc_recover_resubmit`'s `esz==2` branch re-seeds **all** `nout`, so after any
+  recover the padding is permanently `0x7fff`, and `orki_dyn_collision_landed` scans the whole surface
+  against a 0.1% cap — leaving the adjudicator **structurally unable to pass on this path** (92–94%
+  survivors after a re-seed, ~75 pp of it padding). Latent; did not bite here.
+
+### Ruled out by measurement
+
+The sentinel collision (above); `ORK_I4_WREUSE` (off = identical); **chain length** — at `H=4, Wb=64,
+nc=1` the whole 1024-program chain runs on ONE core, 20/20 clean at 7615 µs, so "56 programs on one core
+storms" is **not** a chain-length law; job accounting (`unpow=0`, `nojob=0`, no "NOT dispatching"); and
+the **DRAM clock** — H=4 passes at both 2400 and 1968, H=5 fails at both, independently confirming the
+2026-10-12 `OPS_REGISTRY` correction that the DMC term governs only the tiny discriminator shape.
+
+### Is the lever salvageable? Per-board, yes — the boundary is a step, not a band
+
+`H=4 × 60 calls: 60 ok / 0 fail` (med 3556 µs); `H=5 × 12: 0 ok / 12 fail`; `H=4, Wb=320 × 15: 0/15`.
+**No stochastic band exists on `.235`**, so a one-shot checksum-graded probe per `(K, shape class)` at
+pack or init time classifies it deterministically. Which also means `.236`'s *intermittency* at H=16 is
+either that die sitting exactly on its own ceiling, or a different mechanism — untested, since `.235`
+could not be used as a proxy.
+
+A fix would additionally have to address: the ladder can only *lower* to the shipped rungs, so it cannot
+express "this die needs H=4 though the table says 8" without paying the full failed attempt every call;
+`pkey` should include the geometry; the recover re-seed should cover only the written cell set; and the
+50 ms floor should scale with surface size.
+
+### ⚠ Board-ops
+
+An over-ceiling H=5 run left **core 1 pinned at 99–100% with zero render-node holders**
+(`blocked_slow 503`, `blocked_age 44.4 s`); the 6× ACT_RESET recover did not clear it and it needed a
+reboot plus governor re-pinning. Expect the guard to block ~120 s on the fault count after a storming run.
+Also, `pgrep -f <script>` from an ssh one-liner **matches the ssh command itself** and killed the agent's
+own session — the `liveness-checks-lie` trap again. Target by pid.
