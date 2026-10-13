@@ -689,3 +689,151 @@ Wb = (K <= 1024 && H >= 12) ? min(320, N) : ((131072 / K) & ~63)
   pins a refusing shape to — is 1.5–1.6× off the best, not 5%.
 * The E1 result (§15) retires the "are the odd lines read?" question that §§1–14 left open, and
   replaces the stride-2 narrative: the cube is `2H` lines but the hardware is told `4H` rows.
+
+## 19. ★ E2 — the activation address generator, decoded; and the dense pack it buys
+
+Board `10.3.0.236`, `uname -r = 6.1.115-vendor-rk35xx-fencefix`, DMC + A76 governors `performance`
+(A76 at 2 400 000 kHz). Clone `~/work/e2` (instrumented) and `~/work/e2p` (the minimal patch), both
+from `d9c5d15`. Tooling: `tools/re/i4_e2_probe.c` grades every iteration against an **absolute** CPU
+int4×int4 reference (not against iteration 0, which cannot see a consistently-wrong geometry), and
+`tools/re/i4_e2_match.c` reads an `ORK_I4_RAWDUMP` surface and, for the one activation line that
+`ORK_I4_ONLYLINE` filled with all-ones, searches every contiguous `[lo,hi)` for an exact 64-column
+match — which converts the slot map into a statement about addresses.
+
+### 19.1 MEASURED — the law
+
+With `mc_phys` declared rows, declared row `R` reduces over `K` **contiguous** activation elements
+starting at
+
+```
+    byte_offset(R) = ( (R >> 2) * LINE_STRIDE + (R & 3) ) * 16
+                       \_______/                \_____/
+                        group of 4          one 16-byte atom
+```
+
+where `LINE_STRIDE` is `0x107c CNA_DMA_CON1`. Two independent, separately-measured facts:
+
+* **`0x107c` strides GROUPS OF FOUR, in units of 16 bytes.** Sweeping it at `K=512` (one int4 row =
+  256 B = 16 atoms) moves the base of group 1 exactly `value × 16` bytes:
+
+  | `0x107c` | group-1 base | = physical line |
+  |---|---|---|
+  | 8 | 128 B | half a row |
+  | 16 | 256 B | line 1 |
+  | **32 (shipped, `K/16`)** | **512 B** | **line 2** |
+  | 64 | 1024 B | line 4 |
+
+  This is why the shipped pack must interleave a zero line: at `K/16` the group stride is `K` bytes
+  = **two** int4 rows. The earlier reading of `0x107c` as "the batch activation-cube-size reg,
+  K/16 restores the 4-ROW batch" (Exp-2026-07-07) was describing this side effect, not the register.
+
+* **The step WITHIN a group is a hardwired 16-byte atom.** Measured identical at `K=512` and
+  `K=1024`, and invariant under every register tried: `0x107c` over a 32× range, `0x1044`
+  `CBUF_CON1`, `0x1010` `CONV_CON2`, `0x102c` `DATA_SIZE3`, `0x104c`, `0x1078` `DMA_CON0`
+  `DATA_BURST_LEN` (0xf → 0x7 → 0x3 all give 4; 0x1 and 0x0 fracture the reduction incoherently),
+  DPU `0x4030 DATA_CUBE_WIDTH`, DPU `0x4024 DST_SURF_STRIDE`, and `mc_phys` itself.
+
+So at `K=512` the four windows in a group are bytes `[0,256) [16,272) [32,288) [48,304)` — they
+**overlap by 240 of 256 bytes**. One of the four is a logical row; the other three are
+sub-row-shifted duplicates of it, and no packing can make them anything else.
+
+### 19.2 MEASURED — the two registers that do move, and what they move
+
+* **`0x1020 CNA_DATA_SIZE0` `WIDTH[26:16]`** is the only thing that changed the within-group step:
+  at `K=512`, `W=4` gives 64 B instead of 16 B (slots read `[0,512) [0,384) [0,256) [0,128)` of the
+  filled line). It does **not** change the group size, and at `W≥8` the reduction stops being
+  contiguous (`W=8` → `[0,256) [0,256) [0,128) [0,128)`; `W=16` → all four `[0,128)`), so it cannot
+  be pushed to the `K/32` atoms a dense row would need. At `K=128`, `W=4` gives 16 B again, so the
+  step is not simply `W` atoms either.
+* **`0x1028 CNA_DATA_SIZE_BATCH = 4`** relocates the four rows of a group to output slots
+  `0, 4, 8, 12` with the **same four activation windows**. It is output placement, not computation.
+
+### 19.3 MEASURED — the dense activation pack (bit-exact, 1.09–1.20×)
+
+Pack one logical row per physical line (`K/2` B apart) and set `0x107c = K/32`. The two must move
+**together**: a dense pack at the shipped `K/16` reads only the EVEN logical rows and is silently
+wrong — which is exactly what E1's `ORK_I4_DENSE=1` arm measured (§15's "a host-side dense repack
+alone does NOT work"), now explained rather than observed. `mc_phys` is unchanged at `4·Hg`, the
+output surface is unchanged, and the de-tile still reads every 4th slot.
+
+6 reps, `dm=1` (full random), ascending **and** descending, median µs, every cell 6/6 bit-exact
+against the CPU reference:
+
+| K | N | M | H | shipped | dense | ratio |
+|---|---|---|---|---|---|---|
+| 512 | 2048 | 64 | 32 | 798 | 790 | 1.01× |
+| 1024 | 2048 | 128 | 16 | 1729 | 1582 | 1.09× |
+| 2048 | 2048 | 128 | 8 | 2983 | 2607 | 1.14× |
+| 2048 | 2048 | 100 | 8 | 2380 | 2092 | 1.14× |
+| 2048 | 512 | 256 | 8 | 1689 | 1428 | 1.18× |
+| 2048 | 2048 | 128 | 16 (`DBNK=2`) | 2907 | 2490 | 1.17× |
+| 4096 | 1024 | 64 | 4 | 1212 | 1201 | 1.01× |
+
+`ORK_I4_DENSE=0` reproduces the shipped numbers exactly, in both arm positions. The gain is the
+halved activation DMA — it tracks how often the activation is re-read, i.e. the N-tile count, and
+is ~nil at `K=4096` where the weight stream dominates.
+
+`make test` **ALL TESTS PASSED** on `.236` with the pack as the default, in both clones.
+Minimal patch (57 changed lines across `i4/chain.c`, `i4/run.c`, `i4/i4.h`, `tools/size_budget.txt`)
+at `board:~/work/e2_dense.patch`; its `tests/sbc_attest.txt` `CORE_SHA` is
+`a31c7df3c5f060380b2e095b8df3f30ccd83394f7b76d83f93d850967f67ad6d`. Guarded on `K % 32 == 0` (the
+group stride `K/32` must be exact; every `K` in `orki_i4_hcap`'s table qualifies) and opt-out via
+`ORK_I4_DENSE=0`. The thread-local that tells `orki_i4_synth` which packing it is emitting for is
+part of the template-cache key — without that a cached template crosses between the two strides.
+**CAVEAT — one die.** Every number is `.236`; re-measure on `.235` before landing.
+
+## 20. ★ E2 — the `H` ceiling is charged per DECLARED row, and the 4× is not removable at K ≥ 128
+
+### 20.1 MEASURED — the ceiling does not move
+
+The dense pack halves the supplied activation bytes (`H·K/2` instead of `2H·K/2`) and nearly halves
+the DRAM span, while leaving `mc_phys = 4·Hg` untouched. Scanning `H` **upward** (never bisecting) at
+`K=2048, N=2048, M=128`:
+
+| arm | DBNK | H=8 | H=9 | H=10 | H=12 | H=16 | H=17 |
+|---|---|---|---|---|---|---|---|
+| shipped | 1 | exact | — | — | — | — | — |
+| dense | 1 | exact | WRONG | WRONG | — | — | — |
+| shipped | 2 | exact | — | — | exact | exact | WRONG |
+| dense | 2 | exact | — | — | exact | exact | WRONG |
+
+The two arms ceil at **exactly** the same `H` at both bank splits: 8 at `DBNK=1`, 16 at `DBNK=2`,
+i.e. `DBNK · 16384 / K` unchanged.
+
+* **REFUTED (measured):** the ceiling is a budget on the activation bytes actually supplied, or on
+  the DRAM span the DMA walks. Both were roughly halved and nothing moved.
+* **HOLDS (consistent with everything measured, not yet causally isolated):** the budget is charged
+  on the **declared** geometry — `mc_phys · (K/2) ≤ DBNK · 32768`, which with `mc_phys = 4H` is
+  exactly `H_max = DBNK · 16384 / K`. This is the long-unexplained second factor of 2 in that
+  formula: it is the 4× declared-row padding, charged in full.
+* **UNVERIFIED:** isolating it causally needs `mc_phys` INFLATED (`2× → H_max` should halve) with
+  the `mcc` output and `maf` activation allocations enlarged to match. Not run — the allocations are
+  sized from `4*H*Wmax` and `2*H` at six sites, and getting one wrong is a DMA overrun on the
+  measurement board. Specified here as the next step, not attempted.
+
+### 20.2 MEASURED — the positive control, and why there is no production fix
+
+The padding disappears exactly when one dense int4 row is one 16-byte atom, i.e. `K = 32`. At
+`K=32, N=64, M=8, H=4` with a dense pack, `mc_phys = Hg`, `0x107c` unused (one group) and the
+de-tile at stride 1, the line → slot map is **1:1** (line 0→slot 0, 1→1, 2→2, 3→3) and the result is
+6/6 bit-exact. At `K=128` the same arm gives the usual four 16-byte-apart overlapping windows: a
+dense row is 64 B there, four atoms wide.
+
+So the useful fraction is `min(4, K/32)⁻¹`: no padding at `K=32`, 2× at `K=64`, and **4× at every
+`K ≥ 128`** — i.e. at every production `K`. **The 4× is not removable, because the within-group
+activation step is a hardwired 16-byte atom and a dense int4 row is `K/2 ≥ 64` bytes, so three of
+every four declared rows are reductions over a window that overlaps the real row by
+`K/2 − 16` bytes.** No register among the eleven swept changes that step without destroying the
+fetch. The remaining int4 dispatch lever is therefore `Wb` (§17), already measured at 1.15–1.26×,
+plus the dense pack's 1.09–1.20× above, which is bandwidth and host work rather than rows.
+
+### 20.3 Corrections this makes to §15 (E1)
+
+* E1's "sub-row activation start stride inside each 2-line window" is right in substance. The exact
+  law is §19.1: atom-indexed, groups of four, the group stride being `0x107c × 16` bytes.
+* E1's measured slot values reproduce exactly (`−138 −156 −148 −178` / `+18 +10 +40` at column 0,
+  seed 777, `K=512 N=64`), and the k-ranges behind them are `[0,512) [0,480) [0,448) [0,416)` from
+  the even line and `[480,512) [448,512) [416,512)` from the odd one.
+* "`ORK_I4_DENSE=1` is not bit-exact" was a **missing paired register**, not a property of dense
+  packing: it is bit-exact with `0x107c = K/32` (§19.3). The K=2048 arm that was "the fastest and
+  wrong" is now the fastest and right.
