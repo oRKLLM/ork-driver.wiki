@@ -102,7 +102,7 @@ That reconciles two earlier readings: the pack build pinned at 1968 kept missing
 still ABOVE the production-shape threshold**, not because the clock is irrelevant — so the earlier
 "the clock does not govern the envelope at production shapes" is withdrawn in turn.
 
-★ **Underclocking is NOT a remedy:** 1320+H=8 runs that shape in 4183 µs against 2400+H=4 at 3503 µs,
+★ **Underclocking is NOT a remedy** — ⚠ **RETIRED, see the 2026-10-13 correction below; this no longer reproduces:** 1320+H=8 runs that shape in 4183 µs against 2400+H=4 at 3503 µs,
 so the DRAM de-rate costs ~19% more than the larger H wins.
 
 ★ **And a board cannot be classified by `cur_freq` alone.** `.236` is LPDDR4X at 2112 (its OPP
@@ -113,6 +113,103 @@ two boards does not exist.**
 
 `tools/i4_clk_envelope.sh` re-runs the discriminator in a couple of minutes on any new part. This was
 a sampling limit (one memory configuration), not a modelling error.
+
+### ★★ CORRECTION 2026-10-13 (later the same day): the clock term is a STEP, not a slope — and the 19% above is RETIRED
+
+Re-measured on `.235` (`6.1.115-vendor-rk35xx-fix`) against a clean clone of `origin/main` `51cc4d5`,
+`i4_ladder_probe` (absolute CPU reference), `ORK_I4_NOLADDER=1`, full-random, 6 reps, BOTH arm orders,
+DMC pinned `userspace` and **sampled every 0.4 s during every arm** (every arm `min == max == set`).
+24 arms, 0 faults.
+
+**(a) The envelope is FLAT from 1968 to 2400.** At every K tested the set of working geometries is
+**identical** at 2400 and at 1968; it opens only at **1320**. A −18% de-rate buys *zero* envelope
+width and costs 10–16% in time. So the governing variable has a **threshold in (1320, 1968]** and does
+nothing above it. "DRAM clock governs dispatch" is too strong as stated — it governs it at a step.
+
+**(b) ★ The ~19% underclocking penalty DOES NOT REPRODUCE on the current tree. Retire the figure.**
+Same cell, `K=2048 N=2048 M=128`:
+
+| | then | now |
+|---|---|---|
+| DMC 1320 + H=8 | 4183 µs | **3326–3366 µs** |
+| DMC 2400 + H=4 | 3503 µs | **3397–3445 µs** |
+| verdict | de-rate costs 19% | de-rate is **1–3.5% FASTER** |
+
+The `Wb`/ladder and completion-gate work closed the gap entirely. Decomposition: the de-rate costs
+15.6% at matched geometry (3397 → 3929 at `64:4`) and H=8 hands 14.3% of it back (3929 → 3366).
+
+**(c) ★ The boundary is GRADED, and "PASSES at 1968" above is really a RECOVERED-pass.** At the
+discriminator `K=2048 N=64 M=16`, fixed geometry `64:8`, as DMC falls:
+**15.64 s (fail) → 110 ms (passes, ~1600× inflated = an internal self-heal) → 66 µs (clean at 1320).**
+A checksum-only gate calls 1968 a pass. This is exactly the "checksum-only grading ships self-heals"
+trap in §9 catching the author of §3.
+
+**(d) ⚠⚠ A SILENT MISCOMPUTE INSIDE THE ENVELOPE — new, unexplained, and the most important line on
+this page.** `K=2048 N=2048 M=128`, DMC **1968**, **descending order only**, cell `64:4` — a geometry
+that is 6/6 clean at 2400 in BOTH orders — returned **`rc=0` with 198,583 wrong elements on 2 of 6
+reps**, ~2.00 s each. It did not fail; it answered wrongly. It occurred only when run *after* the
+failing H=5/6/8 cells, so **a REFUSED dispatch appears to leave state that corrupts the next, legal
+run.** Same family as the CBUF-residue mode §6 documents (which is why the ladder resets before a
+retry), but here it crosses into a different cell and is not covered by that reset. Unchased.
+★ This is the strongest argument in the dataset for running both arm orders on everything.
+
+**(e) 2736 is probably NOT the lever, and a better one is in the same data.** Since the envelope is
+already at its floor across 1968–2400, there is no mechanism left for 2736 to narrow it — expected
+outcome is *same envelope, more bandwidth*, worth maybe 3–5% at K=2048 (inference from the flat
+region, not a measurement). Against that: **K=1024 at DMC 1320 with `Wb`=320 ran 1309–1468 µs against
+1980 µs at 2400 — 1.35–1.5×** — if its 3–4/6 reliability can be fixed. That needs no bootloader.
+
+### The 2736 feasibility verdict: not DTB-only, and not a Rockchip RK3588 blob at all
+
+- **The DTB does not choose the frequencies; the DDR firmware does.** `rockchip_dmcfreq_adjust_opp_table()`
+  (vendor `drivers/devfreq/rockchip_dmc.c`) takes `freq_info_rate[]` from the SMC
+  `ROCKCHIP_SIP_CONFIG_DRAM_GET_FREQ_INFO` and **overwrites** DT OPP *i*'s rate with it, taking the
+  voltage from the first DT OPP whose rate is ≥ that. Confirmed by prediction: DT carries
+  `528/1068/1560/2750` yet the live table reads `534/1320/1968/2400`, and the predicted voltage
+  mapping matched **4/4** (534→725 mV, 1320→800, 1968→875, 2400→875). **The DTB can only LOWER the
+  ceiling, never raise it** — and it already contains `opp-2750000000` @ 0.875 V, so no DTB edit would
+  be needed for 2736 anyway.
+- ★ **Rockchip ships no RK3588 DDR blob above LP5 2400, at any version.** rkbin `bin/rk35` has only
+  `rk3588_ddr_lp4_1848MHz_lp5_2112MHz_v1.24` and `rk3588_ddr_lp4_2112MHz_lp5_2400MHz_v1.24`.
+  **The widely-cited "2736" blob is an RK3576/RK3572 part** (`rk3576_ddr_lp4_2112MHz_lp5_2736MHz_v1.13`).
+  `.235` is already on Rockchip's newest and highest RK3588 firmware (**v1.24**) and its LP5 ceiling is
+  exactly the 2400 observed.
+- Not conclusively closed: `rkbin/tools/ddrbin_tool_user_guide.txt` gives RK3588's tool-settable LP5
+  range as **[400 MHz – 2750 MHz]**, and `rk3588s.dtsi` defines a 2750 MHz OPP, so `ddrbin_tool.py` can
+  *encode* 2736. ⚠ **Encodable is not validated** — Rockchip shipping 2736 for RK3576 and not for
+  RK3588 is evidence they did not qualify it here.
+- The binding gate is the DDR blob inside the idbloader, and the RKNS v2 header carries a **SHA256 per
+  component** (all 5 verified matching), so **a byte splice breaks the hash** — the loader must be
+  rebuilt with `mkimage`.
+
+**★ A better experiment the same capability unlocks.** `ddrbin_tool` can set f1/f2/f3 as well as f0,
+on BOTH boards (`.236` LP4x is settable over [306.5, 2133]). So the matched-clock cross-board
+experiment this page calls impossible — "the OPP tables do not overlap, so a matched-clock experiment
+between the two boards does not exist" — **is constructible**: give one board an FSP point at one of
+the other's frequencies and memory TYPE becomes the only remaining difference. Given (a), that is
+worth more than a fourth point at 2736.
+
+### Board forensics worth keeping (`.235`, 2026-10-13)
+
+- Boots from **microSD** (`/sys/block/mmcblk1/device/type` = `SD`; host `mmc1` = `fe2c0000.mmc`; no
+  `mmcblk0`). Two complete loaders exist: **SPI** carries DDR **v1.24** + `bl31-v1.56`, U-Boot built
+  Oct 09 2026 (hand-flashed, NOT the Armbian SPI package); the **SD** carries DDR **v1.20**, U-Boot
+  Aug 19 2026, and is **byte-identical to the installed Armbian package**
+  `/usr/lib/linux-u-boot-vendor-rock-5b-plus/u-boot-rockchip.bin` — so the SD loader is reproducible
+  from a package already on the board.
+- ⚠ **WHICH LOADER TRAINS THE DRAM IS STILL OPEN.** The only distinguishing runtime artefact is the
+  U-Boot build date, which the kernel does not expose. **Patching the losing carrier yields a null that
+  looks exactly like "2736 unsupported."** Settle it first, two ways: a **serial console** (wired and
+  reachable — `console=ttyS2,1500000`, `serial-getty@ttyFIQ0` active — the DDR blob prints its fwver
+  and trained speed at boot), or a reboot plus `rk3588_dmc_init()`'s `dmc: current ATF version 0x%lx`,
+  which should differ between SPI's tagged BL31 and the SD's.
+- Boot config is Armbian `boot.scr`/`armbianEnv.txt` with `user_overlays=rk3588-a76-2400 rk3588-wdt`,
+  and `boot.cmd` **restores the base DT if any overlay fails to apply** — so a DTB-level change here is
+  self-healing and revertible from a running system. (Moot for 2736, per above.)
+- Verified backups: full 16 MB SPI (`e2b51f6a…`) and SD first 16 MB (`39ef3698…`), plus DTB, overlays
+  and boot config, sha256-checked on both ends, at `~/ork-outbox/boot-backup-2026-10-13/` and
+  `/Users/michael/ork-board-evidence/235-boot-backup-2026-10-13/`.
+
 
 ## 4. It is NOT a single-axis H ceiling — and the binding axis is often `Wb`
 

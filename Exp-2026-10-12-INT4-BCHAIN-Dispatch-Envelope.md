@@ -306,6 +306,9 @@ payoff found here, and it was not tested.
 * NPU clock, DMA burst length, SRAM staging, weight-reuse, core count — all measured, all null for
   this failure (§4).
 * Underclocking DRAM as a remedy: 1320 MHz + H=8 is 4183 µs against 2400 MHz + H=4 at 3503 µs.
+  ⚠ **RETIRED 2026-10-13 — does not reproduce on the current tree** (1320+H=8 now 3326–3366 µs vs
+  2400+H=4 3397–3445, i.e. the de-rate is 1–3.5% FASTER; the Wb/ladder and completion-gate work closed
+  it). See *INT4-BCHAIN-Operational-Notes* § "the clock term is a STEP, not a slope".
 * A per-die calibration table or a clock-aware geometry formula. There is no monotone ceiling to
   fit; the memo gets the same answer at run time with no table to maintain.
 * **Making `Wb` express 32 columns.** REFUTED as a lever by §3a: `Wb`=64 is already `NBc`=1 and
@@ -464,7 +467,10 @@ the direction §4 and *Exp-2026-10-10* already established for the `Wb=64` hole,
 capacity edge. Together with §12 (the slower-DRAM board having the larger envelope at matched
 geometry) this makes the DRAM-clock term a property of the design, not of one die or one memory type.
 
-**Diagnostic only.** Underclocking measured a net loss on `.235` (1320 + H=8 = 4183 µs against
+**Diagnostic only.** ⚠ **The net-loss figure here is RETIRED (2026-10-13)** — re-measured on the
+current tree the de-rate is 1–3.5% FASTER, not 19% slower, and the envelope is FLAT from 1968 to 2400
+(a step, not a slope). See *INT4-BCHAIN-Operational-Notes*. Original text:
+Underclocking measured a net loss on `.235` (1320 + H=8 = 4183 µs against
 2400 + H=4 = 3503 µs) and nothing here changes that.
 
 ## 13. The memo is free on a part that refuses nothing
