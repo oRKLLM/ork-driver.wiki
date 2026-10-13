@@ -1021,3 +1021,170 @@ move). `make test` ALL PASSED on `.236`; attest refreshed.
 * **Nothing here was cross-validated on `.235`**, whose DRAM clock changes the dispatch envelope
   (§§6, 17). The gate is conservative in the right direction — it only ever LOWERS `H`, which is
   the direction the ladder already treats as safe — but the cost model's constants are `.236`'s.
+
+---
+
+# `10.3.0.235` (Rock 5B+, LPDDR5) — landing §17.5, and the pre-existing hole it exposed
+
+Board `10.3.0.235`, `uname -r = 6.1.115-vendor-rk35xx-fix`, DMC governor `performance` at a verified
+2 400 000 000 Hz, A76 `performance`. Fresh isolated clone of `c2eb677` at `~/work/ork235-wb`
+(baseline) and `~/work/ork235-wbfix` (patched); every NPU command behind
+`sudo tools/util/npu_guard.sh -- timeout -s TERM …`.
+
+New tool: **`tools/re/i4_ladder_probe.c`**. It grades against an **ABSOLUTE** CPU int4×int4
+reference (§19's rule — `i4_storm_probe` grades against its own iteration 0 and `i4_wb_sweep`
+against a `Wb=64 H=2` anchor, and both anchors are themselves geometries, which a ladder A/B changes
+by construction). Two modes: a named `(Wb,H)` cell list walked in a given order inside one process,
+and a LADDER mode with no geometry override that prints per-rep times, so the one-time learn is
+separable from the steady state. Full-random data, 6 reps, both arm orders, each arm its own process.
+
+## 22. §17.5's `Wb` rule is net-negative here — and the cause is the LADDER, not the rule
+
+§17.5 proposed `Wb = (K<=1024 && H>=12) ? min(320,N) : ((131072/K)&~63)`, worth 1.15–1.26× on
+`.236`, and blocked it on "re-measure on `.235` first". Measured here, the rule alone is **−25% at
+`K`=768** (1532 → 1917 µs steady state).
+
+**It is not the rule and it is not the learn.** The learn costs ~1.3 s, not 15.9 s — the `(K,N)`
+memo and `ladder_probe` (§13) both work. The cause is that **ladder rung 1 jumped straight to
+`Wb=64`, which is BELOW today's default width**. So a part that refuses `Wb=320` at `K`=768 forfeits
+the `Wb=128` it *does* take and lands two rungs down, permanently for the process.
+
+A tighter `H` threshold is not an available fix: on `.235` the refusals happen at `H = hcap`, already
+the maximum. The binding axis is `Wb`.
+
+### 22.1 Which widths this part takes at all
+
+Cells at `N`=2048 `M`=128, `ORK_I4_NOLADDER=1 ORK_I4_NOTAIL=1`, absolute reference.
+
+| `K` (hcap) | `Wb=128` | `192` | `256` | `320` | reps |
+|---|---|---|---|---|---|
+| 512 (32) | 6/6 | 2/2 | 2/2 | **2/2** | 6 / 2 / 2 / 2 |
+| 768 (22) | 6/6 | **0/2** | **0/2** | **0/2** | 6 / 2 / 2 / 2 |
+| 1024 (16) | **1/6 asc, 0/6 desc** | — | — | — | 6 |
+
+A pass runs in 1.3–1.6 ms; every refusal is ~15.6 s (accepted submit, output never lands, six
+recover rounds). At `K`=512 the three wide widths are within 2% of each other at `H`=32
+(min 1310 / 1334 / 1304 µs for 192 / 256 / 320).
+
+`.235` takes the wide tile at `K`=512 and refuses every width above the shipped floor at `K`=768.
+The contrast with §17.4, where `.236` is 6/6 at all four widths and all three `K`, is the whole of
+the problem: the rule is a per-part guess, and only the ladder can make it safe.
+
+### 22.2 The fix: rung 1 is today's shipped width
+
+```
+rung 0:  Wb = orki_i4_wbdef(K,N)     min(320,N) at K<=1024 && hcap>=12, else the floor
+rung 1:  Wb = (131072/K) & ~63       <-- NEW: today's shipped width
+rung 2:  Wb = 64
+rung 3:  Wb = 64, H = 4
+```
+
+`orki_i4_wbdef` lives in `src/npu/i4/run.c` and is `orki_i4_bchain_try`'s default `Wb`;
+`ORK_I4_NOWIDE=1` pins it to the floor for an A/B. The "a rung only EXISTS where it is a DIFFERENT
+geometry from the live rung above it" rule (§13) is generalised over the four, so a part where
+`wbdef` already is the floor, or where `Wb` is already 64, pays nothing for the extra rungs.
+
+Both new steps only re-tile `M`/`N` — same tiles, same kernel — so every rung is bit-exact.
+
+### 22.3 Measured: the regression is gone, and the rule is non-regressive at all four `K`
+
+`N`=2048 `M`=128, 6 reps, medians, **asc / desc arm order**, each arm its own process.
+A = shipped `c2eb677`; B = patched build with `ORK_I4_NOWIDE=1` (ladder fix only); C = patched build
+(ladder fix + `Wb` rule). **Every arm, every `K`: 6/6 BIT-EXACT against the CPU reference.**
+
+| `K` | A shipped | B ladder fix only | C fix + `Wb` rule | C vs A (2-order mean) | A/A spread |
+|---|---|---|---|---|---|
+| 512 | 1188 / 1213 | 1195 / 1147 | **1177 / 1097** | **−5.3%** | 5.6% (1154–1219) |
+| 768 | 1559 / 1591 | 1572 / 1556 | 1573 / 1585 | +0.3% | — |
+| 1024 | 2203 / 2163 | 2205 / 2215 | 2226 / 2212 | +1.6% | 1.3% (2200–2229) |
+| 2048 | 3512 / 3579 | 3587 / 3548 | 3529 / 3547 | −0.2% | — |
+
+* **The −25% at `K`=768 does not occur.** `ORK_BCH_DEBUG` confirms the dispatched geometry: rung 0
+  `H=21 Wb=320` is refused once, then every call runs `H=22 Wb=128` — today's width. 1573 against
+  1559, where rung 1's absence would have put it at 1917.
+* **`K`=1024's +1.6% is not a geometry effect**: A and C dispatch the SAME geometry there
+  (`Wb`=64 `H`=16, both having been refused above it), and the A/A spread at that `K` is 1.3%.
+* **`K`=512's −5.3% is NOT established as a gain.** It is the one `K` where the wide tile is taken,
+  and C is at or below every A observation — but the A/A spread is 5.6%, which swallows it. Call it
+  "≤ a few percent, direction favourable".
+* **The rule's cost on this part is the LEARN, not the steady state.** `K`=768 now pays 1.32 s once
+  per `(K,N)` per process where it previously paid none; `K`=1024 pays 2.54 s instead of 1.33 s (one
+  extra refused rung). Bounded by the 64-entry memo and by distinct `(K,N)` per model.
+
+**Verdict: ship it.** On `.235` the combination is non-regressive at all four production `K` within
+the board's own A/A spread, bit-exact everywhere, and `.236` keeps its 1.15–1.26×. The one real cost
+is ~1.3 s of extra first-call learn at `K`=768 and `K`=1024 on a part that refuses the wide tile.
+
+## 23. ★ The SHIPPED geometry already failed here at two production `K`
+
+This predates the rule entirely and is the more important finding. Same method
+(`ORK_I4_NOLADDER=1 ORK_I4_NOTAIL=1`, absolute reference, 6 reps, both orders, `N`=2048 `M`=128):
+
+| cell | asc | desc | the rung it falls to |
+|---|---|---|---|
+| `K=1024 Wb=128 H=16` — **SHIPPED** | **1/6** | **0/6** | `Wb`=64 `H`=16, 6/6, 2161 / 2233 µs |
+| `K=2048 Wb=64 H=8` — **SHIPPED** | **0/6** | **0/6** | `Wb`=64 `H`=4, 6/6, 3629 / 3499 µs |
+
+Misses are ~15.6 s each. So **every `K`=1024 and `K`=2048 int4 BCHAIN call on this part has been
+running one rung down, silently, since the ladder landed** — paying a ~1.33 s learn per `(K,N)` per
+process and then the narrower geometry forever. The ladder has been covering for it, which is
+exactly what it is for, but nothing said so.
+
+Order changes the pass rate again (§17.2): `K`=1024 is 1/6 ascending and 0/6 descending. A
+single-order, single-rep check would have called it either dead or alive.
+
+### 23.1 What it implies for `orki_i4_hcap`
+
+* **`K`=2048's entry (8) is not this part's ceiling.** 4 is — 6/6 in both orders at `Wb`=64, where 8
+  is 0/6 in both. This agrees with §11's H-scan and with the row already in `OPS_REGISTRY`.
+* **`K`=1024's entry (16) is NOT at fault.** `H`=16 is 6/6 at `Wb`=64. The failing axis there is
+  `Wb`, as §10 found — the table is being blamed for a width problem.
+* **Neither is a table error to patch.** Both are per-part DISPATCH races (§10): accepted submit,
+  output never lands, fraction rising as cores are removed. A second `hcap` table keyed on the part
+  would encode a race as a capacity law. The remedy is the ladder, and the lesson is that
+  `orki_i4_hcap` must be read as "the `.236` measurement", never as hardware.
+
+One detail worth keeping: the single `K`=1024 `Wb`=128 rep that DID land ran in **1663 µs against
+2161 µs for the rung it falls to**. The shipped width is the FAST geometry at that `K` — 1.30× — and
+this part simply cannot dispatch it reliably. There is real throughput sitting behind whatever that
+race is.
+
+## 24. `hcap−1` at `Wb`=128 is real on `.235` (2.7–3.3%) — measured, not shipped
+
+§21.9 shipped TAIL-GROUP BALANCE gated on `Wb>=256`, because at `Wb`=128 `.236` measured null. On
+`.235` it is a gain. Cells at `Wb`=128, 6 reps, both orders, absolute reference, **all 6/6
+bit-exact** (medians asc / desc):
+
+| `K` (hcap) | `H`=hcap | `H`=hcap−1 | `H`=hcap−2 | `H`=hcap−3 | gain at hcap−1 |
+|---|---|---|---|---|---|
+| 768 (22) | 1579 / 1549 | **1528 / 1516** | 1554 / 1525 | 1564 / 1596 | **2.7%** |
+| 512 (32) | 1455 / 1486 | **1400 / 1444** | 1405 / 1459 | 1418 / 1468 | **3.3%** |
+
+End-to-end with the gate lowered to `Wb>=128` (a one-character change in `orki_i4_bchain_try`),
+`K`=768 is the only production `K` where `.235`'s ladder lands on `Wb`=128 — `ORK_BCH_DEBUG`
+confirms the gate moves `H` 22 → 21:
+
+| arm | asc | desc | mean |
+|---|---|---|---|
+| gate `Wb>=256` (shipped) | 1501 | 1572 | 1536 |
+| gate `Wb>=128` | 1509 | 1479 | **1494 (2.8%)** |
+
+Controls unmoved: `K`=512 (both arms at `Wb`=320, gate already on — a pure A/A, spread 1.2–1.8%) and
+`K`=1024 / `K`=2048 (both at `Wb`=64, gate off in both). The per-order numbers show the position bias
+of §17.2 / the `ab-arm-position-bias` note — the first arm was faster in BOTH runs — which is why
+only the two-order mean is quoted, and it agrees with the cell-level 2.7% taken the same way.
+
+**NOT CHANGED.** The gate stays at `Wb>=256` until `.236` is asked the same question. It measured
+null-not-loss there, and a cross-board constant should not be moved on one board's data — which is
+the mistake §§17.5 and 23 are both about.
+
+## 25. Corrections this makes to §17.5
+
+* "**Safety net unchanged. Ladder rung 1 is already `Wb=64`**" was the error. Rung 1 being *below*
+  the shipped width is precisely what made the rule unshippable: the fallback was not neutral, it
+  was a two-rung drop. The net is now a net.
+* "`orki_i4_hcap` is 32 / 22 / 16 at `K` = 512 / 768 / 1024, so the production path always takes the
+  wide tile" holds only on `.236`. On `.235` the production path takes the wide tile at `K`=512 and
+  nowhere else.
+* The CAVEAT is discharged: §§17.1 and 17.4 are re-measured here, the rule is non-regressive on
+  `.235` once rung 1 exists, and it is landed.
