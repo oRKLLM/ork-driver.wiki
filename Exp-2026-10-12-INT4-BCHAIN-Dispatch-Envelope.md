@@ -837,3 +837,187 @@ plus the dense pack's 1.09–1.20× above, which is bandwidth and host work rath
 * "`ORK_I4_DENSE=1` is not bit-exact" was a **missing paired register**, not a property of dense
   packing: it is bit-exact with `0x107c = K/32` (§19.3). The K=2048 arm that was "the fastest and
   wrong" is now the fastest and right.
+
+---
+
+## 21. ★ The geometry's cost is the LAST M-group, not the program count — and `hcap` is a local worst
+
+**Board `10.3.0.236`, `uname -r` = `6.1.115-vendor-rk35xx-fencefix`, DMC `performance` @ 2112 MHz,
+A76 `performance`. 6 reps per cell, every sweep run ASCENDING and DESCENDING (per
+*ab-arm-position-bias*), full-random data (`dm=1`), graded against the ABSOLUTE CPU reference in
+`tools/re/i4_e2_probe.c` — `i4_storm_probe` grades against its own iteration 0 and every arm here
+CHANGES the geometry. Every number below is the mean of the ascending and descending medians, in
+µs; the first iteration of each cell is a ~106 ms cold warm and is excluded by the median.
+`N`=2048 throughout.** Unless stated, `ORK_I4_NOLADDER=1` with `ORK_I4_H` / `ORK_I4_WB` pinned.
+
+### 21.1 The observation, and the confound in it
+
+`H = orki_i4_hcap(K)` — the shipped value — is a local worst. At `K=512 Wb=320 M=128`,
+`H`=32 measures **1326** µs and `H`=31 measures **1147**, bit-identical, *although `H`=31 raises
+the program count* (`NG` 4 → 5, `NT` per core 12 → 15). The effect had been seen only at
+`(M, H)` ∈ {(64,32), (64,16), (128,32), (128,16)}, where `H` both divides `M` and is a power of
+two, so two hypotheses were indistinguishable: **A** `H | M`, **B** a power-of-two `H` (or a
+power-of-two group stride `H·K`). Both are refuted below. A third, **D** "`H == hcap` is special",
+is refuted too.
+
+### 21.2 Fixing `NG` and sweeping `H`: the cost falls as `H` RISES
+
+`M`=130, `K`=512, `Wb`=320. Every `H` in 26..32 gives `NG`=5, so the program count, the core split
+and the total row count are all identical; only the split between the full groups and the tail
+changes. `r = M−(NG−1)·H` is the final group's row count.
+
+| `H` | 26 | 27 | 28 | 29 | 30 | 31 | 32 |
+|---|---|---|---|---|---|---|---|
+| `r` | 26 | 22 | 18 | 14 | 10 | 6 | 2 |
+| µs | 1280 | 1305 | 1284 | 1252 | 1215 | 1193 | **1173** |
+
+`H`=26 divides 130 and is the SLOWEST; `H`=32 is a power of two, is `hcap`, and is the FASTEST.
+**A, B and D all predict the opposite.** The ordering tracks `r`.
+
+### 21.3 The full `H` curve at `M`=128 is a sawtooth in `r`, not a trend in `NG`
+
+`K`=512, `Wb`=320, `M`=128. (`M`=128 is where A and B are perfectly confounded: 128 = 2⁷, so
+*every* divisor of `M` is a power of two.)
+
+| `H` | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 31 | 32 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `NG` | 8 | 8 | 8 | 7 | 7 | 7 | 6 | 6 | 6 | 6 | 5 | 5 | 5 | 5 | 5 | 5 | 4 |
+| `r` | 16 | 9 | 2 | 14 | 8 | 2 | 18 | 13 | 8 | 3 | 24 | 20 | 16 | 12 | 8 | 4 | 32 |
+| µs | 1285 | 1184 | **1152** | 1255 | 1189 | 1189 | 1291 | 1233 | 1191 | 1172 | 1254 | 1319 | 1292 | 1225 | 1143 | **1138** | 1306 |
+
+Within every `NG` band the time falls as `H` rises to the top of the band, then jumps when the band
+changes. `NG` itself barely matters: at `r` ≈ 2–4 the four bands give 1152 / 1189 / 1172 / 1138,
+and at `r` ≈ 16–18 they give 1285 / 1291 / 1292. A one-variable fit **T ≈ 1140 + 8·r** reproduces
+both this table and §21.2 to within ~5% everywhere except `r ≥ 24`, where it saturates.
+
+### 21.4 `K`=768 kills A and B together
+
+`hcap(768)` = **22, not a power of two**. `M`=132, `Wb`=320.
+
+| `H` | 22 | 21 | 20 | 19 | 18 | (`M`=133, `H`=22) |
+|---|---|---|---|---|---|---|
+| `NG` | 6 | 7 | 7 | 7 | 8 | 7 |
+| `r` | 22 | 6 | 12 | 18 | 6 | 1 |
+| µs | 1345 | 1237 | 1286 | 1353 | 1282 | **1217** |
+
+`H`=19 does **not** divide 132 and is the joint-slowest; `H`=18 does **not** divide it and is fast.
+So it is not A. `hcap`=22 is not a power of two and is slow; `H`=32 at `K`=512 is a power of two
+and is fast (§21.2). So it is not B. Slope here: (1345−1217)/21 = **6.1 µs per row of `r`**.
+
+### 21.5 The decisive cell: ONE extra row makes it 21% faster
+
+`K`=512, `Wb`=320, `H`=32 fixed. Work is proportional to `M`; `r` = `M`−128 for `M` ≥ 129.
+
+| `M` | 128 | 129 | 132 | 136 | 144 | 152 | 160 | 160 (`H`=31) |
+|---|---|---|---|---|---|---|---|---|
+| `NG` | 4 | 5 | 5 | 5 | 5 | 5 | 5 | 6 |
+| `r` | 32 | 1 | 4 | 8 | 16 | 24 | 32 | 5 |
+| µs | 1400 | **1157** | 1205 | 1246 | 1363 | 1502 | 1592 | **1384** |
+
+`M`=128 → 129 is **+0.8% work and −21% time**. And at a fixed `M`=160, dropping `H` 32 → 31 (more
+programs, same rows) is **−13%**. Fitting T = c + β·M + γ·r over this table gives **β ≈ 6.3 µs per
+row and γ ≈ 7.7 µs per row of the tail group** — a tail row costs roughly double.
+
+**Conclusion: the variable is `r`, the row count of the FINAL M-group. `H | M` is simply its
+maximal case (`r == H`), which is why `H = hcap` looked like the culprit whenever `hcap` divided
+`M`.**
+
+### 21.6 Mechanism: it is the completion poll, not the NPU
+
+`ORK_I4_BLOCKING=1` (bare blocking submit, `prepolled`=1, **no** SENT16 seed and **no**
+drain-verify poll — it miscomputes, so this is a timing-only arm and the verdicts are FLAKY):
+
+| cell | `r` | NONBLOCK (shipped) | BLOCKING |
+|---|---|---|---|
+| `M`=128 `H`=32 | 32 | 1400 | **803** |
+| `M`=129 `H`=32 | 1 | 1157 | **827** |
+| `M`=160 `H`=32 | 32 | 1592 | **973** |
+| `M`=160 `H`=31 | 5 | 1384 | **994** |
+
+**The entire `r` penalty disappears**, and the work ordering is restored (`M`=128 now faster than
+`M`=129; `H`=32 now faster than `H`=31 at `M`=160). So the cost is host-side, in the completion
+path: `ork_dyn_end` gates on the LAST program of the chain and `bch_db_cells` scans that program's
+`r·NBc·64` output cells, returning at the first still-sentinel cell, so the scan is re-walked every
+poll pass for the whole execution window of that program. A short tail group is a short scan.
+
+This predicts the penalty scales with the N-tile width, since `NBc` = `Wc`/64.
+
+### 21.7 And it does: the lever is CREATED by a wide `Wb`
+
+`K`=512, `M`=128, dense pack on (the §19 default).
+
+| `Wb` | `Wmax` | `H`=32 | `H`=31 | gain |
+|---|---|---|---|---|
+| 64 | 1 | 1661 | 1679 | **0.99× (a small loss)** |
+| 128 | 2 | 1460 | 1357 | 1.076× |
+| 256 | 4 | 1316 | 1186 | 1.110× |
+| 320 | 5 | 1326 | 1147 | **1.156×** |
+
+At the *currently shipped* `Wb` for `K`=768 and `K`=1024 (both 128) the lever is a wash —
+`K`=1024 `M`=128: `H`=16 1615, 15 1578, 14 1582, 13 1663; `K`=768 `M`=132: `H`=22 1554, 21 1538,
+20 1610, 18 1543. **So the `Wb` lever of §17 and this one are NOT independent: this one barely
+exists without it.** Combined at `K`=512 `M`=128: `Wb` 64→320 alone is 1.253×, `H` 32→31 alone (at
+`Wb`=64) is 0.989×, and the pair is **1.449×** — super-additive, because widening the tile is what
+makes the tail scan expensive enough to be worth routing around.
+
+### 21.8 It is independent of the dense pack (§19), and absent at `K`=2048
+
+`K`=512 `N`=2048 `M`=128, 2×2×2 over `Wb` × `ORK_I4_DENSE` × `H`:
+
+| `Wb` | `DENSE` | `H`=32 | `H`=31 | `H` lever |
+|---|---|---|---|---|
+| 256 | 0 | 1356 | 1208 | 1.122× |
+| 256 | 1 | 1307 | 1210 | 1.080× |
+| 320 | 0 | 1330 | 1164 | 1.143× |
+| 320 | 1 | 1336 | 1140 | 1.172× |
+
+The `H` lever is 1.08–1.17× with the dense pack and 1.12–1.14× without it: **independent, and it
+stacks.** (The dense pack's own effect at this particular shape is small, ≤ 3.6%; its 1.09–1.20×
+was measured elsewhere.)
+
+`K`=2048 `Wb`=64 `M`=128, where `Wb` is pinned at 64 by the bank rule: `H`=8 **2621**, `H`=7 2704,
+`H`=6 2752, and `M`=129 `H`=8 2602. The shipped `H` is already optimal there — `r`=8 costs ~48 µs
+on a 2600 µs base while `NG` 16 → 19 adds ~33 programs to the critical core. **Lowering `H` at
+`Wb`=64 is a 3–5% LOSS; any rule must be gated.**
+
+### 21.9 What shipped: TAIL-GROUP BALANCE
+
+`orki_i4_bchain_try`, after `Wb`/`NC`/`nc` are resolved (both are needed: the trade is tail-poll
+rows against programs-per-critical-core). A 4-wide search over `H` ∈ [`hcap`−3, `hcap`] minimising
+
+    cost(h) = (Wmax + Wmax/4)·r(h) + 3·⌈M/h⌉·⌈NC/nc⌉
+
+gated on `Wb ≥ 256`, `H ≥ 12`, `M > H`, and `h ≥ 8`. `ORK_I4_NOTAIL=1` reverts. The model picks the
+measured optimum at all four sweeps above (`K`=512 `M`=128 → 31, `M`=130 → 32, `K`=768 `M`=132 →
+21, `K`=1024 `M`=128 → 14).
+
+**Production A/B** — no `ORK_I4_*` geometry overrides, the real `Wb`=(131072/K)&~63 = 256,
+`K`=512 `N`=2048, both arm orders, checksums identical to the off arm at every point:
+
+| `M` | tail-OFF (`H`=32) | tail-ON (`H`=31) | gain |
+|---|---|---|---|
+| 128 | 1340 | **1179** | **1.137×** |
+| 192 | 1883 | **1751** | 1.075× |
+| 256 | 2528 | **2343** | 1.079× |
+
+Controls, both arms byte-identical in geometry and timing: `K`=2048 `M`=128 keeps `H`=8 (2992 vs
+3022, `Wb`=64 → gate off); `K`=512 `M`=130 and `M`=100 keep `H`=32 (the cost model declines to
+move). `make test` ALL PASSED on `.236`; attest refreshed.
+
+**Reach today is `K ≤ 512`**, since `Wb ≥ 256` requires it. If §17's `Wb` widening lands for
+`K ≤ 1024`, the gate opens for `K`=768 and `K`=1024 too, at the 1.08–1.17× measured in §21.7.
+
+### 21.10 What this does NOT establish
+
+* **The 4× declared-row padding (§20) is untouched by this.** `r` is a count of LOGICAL rows; the
+  poll walks the written cell set, which is already padding-free.
+* **The real fix is probably not geometric.** The penalty is a poll that re-scans a whole program's
+  surface; a poll gated on a small witness set per program would delete it rather than route around
+  it, and would also recover the ~40% that §21.6's BLOCKING arm shows is being spent on the
+  drain-verify (803 vs 1400 µs at `M`=128). That arm miscomputes, so the 40% is not attainable as
+  it stands — but it bounds what a cheaper CORRECT gate is worth, and it is far more than 1.14×.
+* **`γ` was measured only at `K` ≤ 1024 and `N`=2048.** The `Wmax` scaling in the cost model is a
+  two-point fit (§21.7) and is not claimed beyond `Wb` ≤ 320.
+* **Nothing here was cross-validated on `.235`**, whose DRAM clock changes the dispatch envelope
+  (§§6, 17). The gate is conservative in the right direction — it only ever LOWERS `H`, which is
+  the direction the ladder already treats as safe — but the cost model's constants are `.236`'s.
