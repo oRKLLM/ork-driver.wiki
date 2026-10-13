@@ -104,3 +104,80 @@ Each experiment page reports a table with the arms compared and the control, alw
 | control | … ± … | … ± … |
 
 Profiling-only experiments (no tok/s comparison) report the `ORK_PROFILE` breakdown on the reference model instead, plus the standardized end-to-end numbers for context.
+
+## Board-validation attest: which board, and the per-board `test_speed` guards
+
+### The attest records the board (2026-10-13)
+
+`tests/sbc_attest.txt` used to carry one `CORE_SHA` and nothing else, so it said *a* board validated the
+tree, not *which*. The two validated boards are not interchangeable — different DRAM type and clock,
+different kernel, different int4 dispatch envelope — so "ALL TESTS PASSED" on one is not validation on the
+other. `99771bc` landed with "`make test` ALL TESTS PASSED on `.235`" in its message and broke every W4A4
+inference on the ROCK 5B for six commits.
+
+Each attesting board now adds a line keyed on `/proc/device-tree/compatible[0]` — product-level, stable,
+and the same file `ork_soc_detect` reads. IP address is environmental and the SoC id (`rockchip,rk3588`)
+is identical on both:
+
+| board | compatible[0] | DRAM | kernel (2026-10-13) |
+|---|---|---|---|
+| `10.3.0.236` Radxa ROCK 5B | `radxa,rock-5b` | LPDDR4X, DMC max 2112 | `6.1.115-vendor-rk35xx-sram` |
+| `10.3.0.235` Radxa ROCK 5B+ | `radxa,rock-5b-plus` | LPDDR5, DMC max 2400 | `6.1.115-vendor-rk35xx-fix` |
+
+`make test` rewrites only its own `BOARD=` line and carries every other board's through; `make check-attest`
+(CI, no NPU) is unchanged — it still compares `CORE_SHA` — and now also prints which boards hold that hash
+and which are behind. `make check-attest-all` is the opt-in full-coverage gate, with an expiring
+`WAIVE=<board> sha=<hash>` escape (`make attest-waive`). It is deliberately **not** in CI: the suite is ~75 s
+but the boards are shared and serialise agents, and a gate that cannot be satisfied is a gate nobody runs.
+
+### `test_speed` latency guards are per board
+
+One constant could not serve both. At `M=512 K=N=2048` int8 the ROCK 5B runs ~2.8 ms 3-core; the ROCK 5B+
+runs **slower** despite LPDDR5, with a clean **bimodal, per-process** distribution — best-of-3 reps inside
+one run does not collapse it, so roughly half of all runs land in the slow mode. The 5B's 3600 µs limit sat
+inside that band.
+
+ROCK 5B+ (`radxa,rock-5b-plus`), `6.1.115-vendor-rk35xx-fix`, governors at performance (DMC 2400 MHz, A76
+2400 MHz), n = 41 runs across four contexts:
+
+| context | n | 3-core min | 3-core max | 1-core min | 1-core max | fails vs 3600 µs |
+|---|---|---|---|---|---|---|
+| standalone, first batch after idle | 8 | 3408 | 3652 | 5767 | 5866 | 6/8 |
+| standalone | 20 | 3357 | 3616 | 5706 | 5880 | 2/20 |
+| after `model 12` (the suite's predecessor) | 10 | 3377 | 3613 | 5753 | 5845 | 1/10 |
+| inside a full `make test` | 3 | 3314 | 3533 | 5756 | 5781 | 0/3 |
+
+Modes: fast ≈ 3310–3420 µs, slow ≈ 3530–3655 µs. Worst observed 3652 µs 3-core / 5880 µs 1-core. Thermals
+are not the cause (51.8–55.5 °C through a whole suite, A76 never below 2400 MHz), and it is pre-existing —
+it reproduces on a pristine control tree.
+
+Limits are each board's worst observed value +15%:
+
+| board | 3-core limit | 1-core limit |
+|---|---|---|
+| `radxa,rock-5b` | 3600 µs (unchanged) | 6500 µs (unchanged) |
+| `radxa,rock-5b-plus` | 4200 µs | 6800 µs |
+| uncalibrated | widest row, with a printed NOT CALIBRATED warning | |
+
+**What the 5B+ guard still catches.** The regression class it exists for is the weight-DMA M-tile cap
+reverting from `mg_max*64` to `R-1` (2026-06-30), which was **1.63× on 3-core** and **2.3× on 1-core**. From
+the 5B+'s slow mode that lands at ~5900 µs / ~13.3 ms — caught with 40% and 95% of headroom. In general the
+4200 µs limit catches any ≥1.15× slowdown from the slow mode, ≥1.26× from the fast mode.
+
+**What it would miss.** A regression smaller than ~15% on the 5B+ (the 5B's 3600 µs limit, against a ~2.8 ms
+base, caught ≥1.29×). A regression that only shows in the fast mode, because the slow mode already sets the
+limit. And — unchanged from before — anything that is not multi-core int8 `M=512 K=N=2048`: `test_speed`
+times exactly one shape. 12/12 runs pass under the new limit.
+
+### Divergence observed while doing this (2026-10-13)
+
+At `cb0bf06` — a tree whose committed attest says ALL TESTS PASSED — `make test` on the ROCK 5B+ fails two
+tests deterministically (3/3 suite runs, and standalone):
+
+- `i4`: W4A4 public-API cases `M=8 K=512 N=256`, `M=16 K=2048 N={64,256}`, `M=32 K=1024 N=128` and the new
+  `sat` collision case all report `maxerr` ≈ 34 200–36 200, i.e. ≈ 32767 — output cells still carrying the
+  `0x7fff` int16 doorbell seed.
+- `test_slice_rescue`: three `fnv64` golden mismatches.
+
+Same tree, same governors; the two boards differ in DRAM clock and kernel. This is the exact failure class
+two-board attest exists to make visible, and it was invisible in the single-`CORE_SHA` format.
