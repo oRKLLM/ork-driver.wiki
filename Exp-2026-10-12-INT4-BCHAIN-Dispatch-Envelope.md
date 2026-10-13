@@ -502,3 +502,190 @@ about**: no memo entry, no measurable cost.
 * §4's "the race is one `K`" should read "the race is the whole `NBc>=2` wall plus the `Wb=64` hole";
   the `Wb=64` hole is the special case where the floor exceeds the ceiling at `NBc=1`.
 * `ORK_I4_1010` remains a trap, untouched here.
+
+---
+
+## 15. ★ E1 — the stride-2 zero lines ARE read, and the batch declares FOUR physical rows per logical row
+
+Board `.236`, `uname -r = 6.1.115-vendor-rk35xx-fencefix`, DMC `performance` @ 2112 MHz, `cpu4/cpu6`
+@ 2.4 GHz. Shape `K=512 N=64 M=8 H=4 Wb=64 nc=1` → `NG=2`, `NC=1`, two programs. Instrumentation is
+RE-only and lives in an isolated clone (`board:~/work/e1`, `git archive 494b30c`): four env-gated
+hooks in `src/npu/i4/chain.c` — `ORK_I4_ODDFILL` (fill the odd lines: a byte pattern, `c`=copy the
+even line, `s`=swap even→odd, `z`=zero both), `ORK_I4_ONLYLINE=<p>` (zero the cube, fill exactly one
+physical line), `ORK_I4_RAWMARK` (paint the whole output surface before the submit, so *untouched*
+is distinguishable from *written*) and `ORK_I4_RAWDUMP` (dump the raw int16 surface post-completion;
+the de-tile only reads it). **Not committed.**
+
+The surface per program is `4·H·Wmax·64 = 1024` int16 = sixteen 64-int16 **slots**. `bch_db_cells_off`
+de-tiles logical row `j` from slot `4j`.
+
+### 15.1 Measured
+
+| arm | odd lines | de-tiled output (slots `4j`) | whole-output checksum |
+|---|---|---|---|
+| A | `0x00` (shipped) | reference | `234bda9b51e0b133` |
+| B | `0x33` | **bit-identical** | `234bda9b51e0b133` |
+| C | `0x55` | **bit-identical** | `234bda9b51e0b133` |
+| D | copy of the even line | **bit-identical** | `234bda9b51e0b133` |
+
+Slots `4j+1 … 4j+3` change in every arm, and the change is exactly **linear** in the odd nibble: on
+every element inspected, `(C − B) / (B − A) = 2/3` to the integer (nibble 5 vs nibble 3, baseline 0).
+
+`ORK_I4_ONLYLINE` isolation (cube zeroed, one line filled with `0x11`, so every activation element
+is 1 and each output is a column sum of `B` over whatever `K`-window that row reads):
+
+```
+even line 2j   -> slots { 4j, 4j+1, 4j+2, 4j+3 }   first values  -138  -156  -148  -178
+odd  line 2j+1 -> slots {     4j+1, 4j+2, 4j+3 }   first values         +18   +10   +40
+```
+
+and for each spurious slot the two contributions **sum to the correct full row**:
+`-156+18 = -148+10 = -178+40 = -138` = slot `4j`. An all-zero cube gives an all-zero surface, so none
+of this is stale residue.
+
+### 15.2 Which model this selects — none of the three; a fourth
+
+* **Model 1 (the zeros feed the same accumulator, half the MACs multiply zero) — REFUTED.** Four
+  different odd-line contents leave the de-tiled rows bit-identical. Slot `4j` is a pure function of
+  even line `2j`.
+* **Model 3 (fetched-and-discarded, or not fetched) — REFUTED.** The odd lines are read: they move
+  three slots per logical row, linearly. No DMC-bandwidth arm is needed; the output surface settles it.
+* **Model 2 (`2H` independent rows, read them all and `H` doubles) — REFUTED.** With the even line
+  duplicated into the odd line (arm D), an exhaustive 1-int16-granularity scan found **no** second copy
+  of any de-tiled row anywhere in the surface. The three extra slots are not rows.
+
+**What they are.** `bch_db_worker` calls `orki_i4_synth(rc, 2*Hg, …)` and `orki_i4_synth_full` sets
+`mc_phys = 2*mc`, so the hardware is told **`4·Hg` physical rows** for `Hg` logical ones. It computes
+all four as full-`K` reductions whose activation start offsets step by a *sub-row* amount inside each
+2-line (`2·K/2`-byte) window: slot `4j` starts at the head of the even line and is correct; slots
+`4j+1…3` start part-way into it and take their tail from the odd line — which is exactly why their
+even-part and odd-part sum to the full column sum. Three of every four computed rows are discarded.
+
+So the activation cube costs `K` bytes per useful row where a dense int4 row is `K/2` — the zero lines
+are one factor of 2 — and the declared row count is `4H` for `H` useful rows. **Hypothesis, not yet
+proven: the bank budget is charged per DECLARED row, which would be the unexplained second factor of 2
+in `H_max = DBNK·16384/K` against the dense-row prediction `DBNK·32768/K`.**
+
+### 15.3 Dense packing does not recover it
+
+`ORK_I4_DENSE=1` (rows at stride `K/2`, `orki_i4_synth(rc, Hg, …)`, de-tile stride 2 instead of 4) is
+**not bit-exact** at `{512,64,8,H4}`, `{512,256,32,H4}`, `{1024,256,32,H8}`, `{2048,512,64,H8}`.
+Note the trap: at `K=2048` it was also the **fastest** arm (350 µs median vs the anchor's 486) while
+being wrong. Removing the spurious rows needs the activation row-stride register
+(`RK_CNA_DMA_CON1`/`0x107c`, currently `K/16`), not a host-side repack.
+
+## 16. E2b — declaring the whole cube in `CNA_CBUF_CON1` does NOT move the `H` ceiling; it breaks correctness
+
+int8 declares the whole cube (`DATA_ENTRIES = (K/64)·mc`, `i8/regcmd.c`); int4 declares one row's worth
+(`ceil(K/128)`, no `mc` factor, `i4/run.c`). Arm: `CBUF_CON1 = ceil(K/128)·mc_phys` (`ORK_I4_CON1MC=1`),
+`K=1024 N=256 M=64`, 4 reps per `H`.
+
+| `H` | baseline distinct checksums | `×mc_phys` distinct checksums |
+|---|---|---|
+| 8 | `dd1a…` | `3613…`, `ab55…` |
+| 14 | `dd1a…` | `3af1…` |
+| 16 | `dd1a…` | `b6ea…` |
+| 17 | 2 distinct (over the ceiling) | `de3a…`, `efb9…` |
+| 18, 20, 24, 32 | 3–4 distinct each | one each, all different per `H` |
+
+Baseline is stable and identical for `H = 8, 14, 16` and goes unstable at `H = 17` — i.e. it reproduces
+the known ceiling of 16. With `×mc_phys` **every `H` produces a different checksum, including `H` well
+below the ceiling**: the register does not enlarge the window, it corrupts the reduction. The ceiling
+did not move. Not worth another arm.
+
+## 17. ★ The `H_race(K, Wb)` surface for `K ≤ 1024`, and the `Wb` lever it unlocks
+
+Method: `tools/re/i4_wb_sweep.c` (new) — one pack, one context, `ORK_I4_H`/`ORK_I4_WB` re-read per call
+so a single process walks `H` **upward** (never bisected) for each `Wb`. Every cell graded against the
+same-process `Wb=64, H=2` anchor (which agreed 3/3 everywhere) on **full-random** data, `ORK_I4_NOLADDER=1`,
+behind `npu_guard.sh --`. **Both gates**: bit-exact *and* median under 2× the `Wb=64` best at that `K`.
+Phase A 2 reps contiguous; phase B **6 reps, ascending and descending**.
+
+### 17.1 Conservative floor = lowest `H` that is 6/6 in BOTH orders and not time-inflated
+
+`N=1024, M=64, nc=3`.
+
+| `K` (hcap) | `Wb=128` | `Wb=192` | `Wb=256` | `Wb=320` |
+|---|---|---|---|---|
+| 512 (32) | **2** | **2** | **4** | **3** |
+| 768 (22) | **5** | **8**\* | **8**\* | **8**\* |
+| 1024 (16) | **8** | **9** | **5** | **7** |
+
+\* `H=6,7` not sampled at `K=768`; the floor there is `≤8` and `>5`.
+
+**The floor is non-monotone in `Wb` and in `K`.** At `K=1024`, `Wb=256` clears at `H=5` while `Wb=128`
+needs 8 and `Wb=320` needs 7. At fixed `Wb=256` the floor is 4 → 8 → 5 as `K` goes 512 → 768 → 1024.
+Neither "rises with `K`" nor "rises with `Wb`" survives. There is no law here, only a surface.
+
+### 17.2 ★ Arm ORDER changes the pass rate inside the band, not just the timing
+
+Same cell, 6 reps each, ascending vs descending `H`:
+
+| cell | asc | desc |
+|---|---|---|
+| `K=1024 Wb=320 H=5` | **6/6** @ 436 µs | **1/6** @ 16.1 s |
+| `K=1024 Wb=192 H=7` | 2/6 | 6/6 @ 436 µs |
+| `K=768 Wb=256 H=5` | 0/6 | 5/6 |
+| `K=1024 Wb=128 H=6` | 2/6 | 5/6 |
+
+A single-order sweep of the band is not reproducible. This is stronger than the §11 note that 3 reps
+cannot tell `1/6` from `0/n`: here 6 reps in one order give `6/6` and 6 in the other give `1/6`.
+
+### 17.3 ★ Checksum-only grading would have shipped self-heals
+
+Cells that match the anchor **bit-exactly** while the median is 2–6 orders out:
+
+| cell | pass | median |
+|---|---|---|
+| `K=768 Wb=192 H=6 / 7 / 8` (2 reps) | 2/2 each | 4.5 s / 6.6 s / 2.1 s |
+| `K=1024 Wb=192 H=8` (6, desc) | 6/6 | 109 ms |
+| `K=768 Wb=128 H=4` (6, desc) | 6/6 | 218 ms |
+| `K=512 Wb=256 H=4` (2 reps) | 2/2 | 105 ms |
+
+### 17.4 Net wall time at a production shape — `N=2048, M=128`, 6 reps, asc / desc medians (µs)
+
+| `K` | `Wb=64` | `128` | `192` | `256` | `320` | shipped | best | gain |
+|---|---|---|---|---|---|---|---|---|
+| 512 (`H=31`) | 1622/1658 | 1309/1353 | 1164/1217 | 1129/1171 | **1100/1143** | `Wb=256 H=32` 1268/1307 | `Wb=320 H=31` | **1.15×** |
+| 768 (`H=21`) | 1823/1818 | 1452/1476 | 1272/1282 | 1214/1214 | **1170/1184** | `Wb=128 H=22` 1469/1504 | `Wb=320 H=21` | **1.26×** |
+| 1024 (`H=15`) | 2074/2096 | 1567/1540 | 1390/1376 | 1325/1306 | **1284/1263** | `Wb=128 H=16` 1597/1592 | `Wb=320 H=15` | **1.26×** |
+
+At this shape and `H ≥ 9`, **all 90 `(K, Wb, H)` cells are 6/6 in both orders with no inflation**. The
+`Wb` gradient is monotone in time and still improving at 320 (the last 256→320 step is worth 3%); 320
+was the widest tile sampled.
+
+**Side finding, separate lever:** `H = orki_i4_hcap(K)` is a LOCAL WORST wherever it exactly divides
+`M` (64/32, 64/16, 128/32, 128/16 here). `H = hcap−1` is 5–12% faster at every `Wb` and every `K`
+tested — e.g. `K=512 Wb=320 N=2048 M=128`: `H=32` 1277 µs, `H=31` 1100 µs. Measured, unexplained,
+and `M`-dependent, so it is not part of the rule below.
+
+### 17.5 Does a shippable rule exist? Yes, with one caveat that blocks landing it here
+
+```
+Wb = (K <= 1024 && H >= 12) ? min(320, N) : ((131072 / K) & ~63)
+```
+
+* **Margin.** Worst conservative floor measured is 9 (`K=1024, Wb=192`); 12 is 1.33× over it.
+  `orki_i4_hcap` is 32 / 22 / 16 at `K` = 512 / 768 / 1024, so the production path always takes the
+  wide tile and never sits in the erratic band.
+* **Partial tiles are fine.** `Wb=320` divides neither `N=1024` (3×320 + 64) nor `N=2048` (6×320 + 128);
+  both were bit-exact at every passing cell, so `Wmax = Wb/64` and the `Wc = N − n0` clamp hold.
+* **Safety net unchanged.** Ladder rung 1 is already `Wb=64` and rung 2 adds `H=4`; a part that refuses
+  the wide tile falls back bit-exact and memoizes on `(K, N)`.
+* **CAVEAT — one die.** Every number here is `.236`. §12 records that `.235` refuses geometries `.236`
+  accepts. On a part that refuses `Wb=320`, this rule converts a 3.6 ms call into a ~15.9 ms first-call
+  learn per `(K,N)`. **Re-measure 17.1 and 17.4 on `.235` before landing.** Not landed for that reason.
+
+## 18. Corrections this makes to §§6, 11 and 14
+
+* §11's `H_race` "RISES with K" is **wrong as a law**. Measured at fixed `Wb=256` the floor goes
+  4 → 8 → 5 across `K` = 512 → 768 → 1024, and at fixed `K=1024` it goes 8 → 9 → 5 → 7 across
+  `Wb` = 128 → 192 → 256 → 320. It is a surface; sample it, do not extrapolate it.
+* §11's `Wb=128` floors (`K=768 → 4`, `K=1024 → 8`) are confirmed approximately but are optimistic at
+  `K=768`: at 6 reps in both orders `H=4` is 5/6 ascending and 218 ms descending, so the conservative
+  floor is 5.
+* §6's "geometry tuning beyond the ladder's answer: ≤5%, not shipped" is **superseded for `K ≤ 1024`**:
+  at a production shape the `Wb` lever alone is 1.15–1.26× (§17.4), because `Wb=64` — the rung the memo
+  pins a refusing shape to — is 1.5–1.6× off the best, not 5%.
+* The E1 result (§15) retires the "are the odd lines read?" question that §§1–14 left open, and
+  replaces the stride-2 narrative: the cube is `2H` lines but the hardware is told `4H` rows.
