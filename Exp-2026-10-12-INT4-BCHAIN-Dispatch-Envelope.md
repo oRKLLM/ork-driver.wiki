@@ -316,3 +316,189 @@ payoff found here, and it was not tested.
 * **Narrowing the padded DMA syncs**: measured, 2.5% best case (§6a). Available if someone wants it,
   but it is shared drain code and the int4 coherency path has a history.
 * **Removing host work from inside the poll window**: measured free (§6a).
+
+---
+
+# `10.3.0.236` (DietPi, LPDDR4X) — the same map, and what it does to the law
+
+**Board** `10.3.0.236`. **Kernel** `6.1.115-vendor-rk35xx-fencefix`. **DMC** `performance`, `cur_freq`
+read back as `2112000000` (its MAXIMUM — this part has no 2400 OPP) at every arm. **CPU** `cpu4`/`cpu6`
+`2400000`. **Library** a clean GitHub clone at `62c5b47` in `~/work/orkmap`, isolated from the shared
+board tree. **Tool** `tools/re/i4_storm_probe.c`, full-random data (`dm=1`), `ORK_I4_NOLADDER=1`,
+`ORK_MISS_TO_US=20000`, every arm its own process behind `tools/util/npu_guard.sh`, every arm graded by
+CHECKSUM against the `Wb=64 H=2` anchor for its own `(K,N,M)`.
+
+The method was first validated on `.235`, where it reproduced §2's `K=512` row and §3a's `Wb=128`
+K-ladder exactly, checksums included.
+
+## 9. `Wb = 64` (`NBc = 1`) is immune here too, and the activation ceiling is exactly `orki_i4_hcap`
+
+`N=2048`, `M=128`. Scanning `H` upward at `Wb=64`:
+
+| K | largest PASS H | H·K | first bad H | its signature |
+|---|---|---|---|---|
+| 512 | 32 | 16384 | 64 | miscompute |
+| 1024 | 16 | 16384 | 32 | miscompute |
+| 1536 | 11 | 16896 | 12 | miscompute |
+| **2048** | **8** | 16384 | 16 | miscompute |
+| 2560 | 4 | 10240 | 5 | miss (storms) |
+| 3072 | 4 | 12288 | 5 | miss |
+| 4096 | 4 | 16384 | 8 | miss |
+| 5120 | 3 | 15360 | 4 | miscompute |
+| 6144 | 3 | 18432 | 4 | miscompute |
+| 8192 | 2 | 16384 | 4 | miscompute |
+
+**Zero doorbell misses at `Wb=64` at any valid `H`, at any `K` from 512 to 8192** — so §3's
+`Wb == 64 -> ALWAYS dispatches` clause holds on a second die, a different memory type and a different
+kernel. Every entry reproduces `orki_i4_hcap` (which was measured on this part), and **`K=2048` takes
+`H=8` here, where `.235` stops at 4** — the difference that motivated this mapping.
+
+**`.236`'s residual holes are at `K=2560` (H=4 where `16384/K` allows 6) and `K=3072` (4 where it
+allows 5)**, not at `K=2048`. So both parts have holes in the "every K reaches `H·K = 16384`" picture;
+they are simply at different `K`.
+
+## 10. ★ The `NBc >= 2` wall is NOT a weight-tile capacity law
+
+§3a's one-32-KB-bank law reproduces perfectly on `.236` *along the ladder it was measured on* — same
+PASS/MISS pattern at `Wb=128`, and the passing checksums are bit-identical across the two boards
+(`132d2f400fb886bb` at K=256, `805767767d9ec7c9` at K=512). Off that ladder it fails in three
+independent ways.
+
+**(a) Equal bytes land on both sides.** Single program throughout (`N=Wb`, `M=H=2`, so `NC=NG=NT=1`):
+
+| K | Wb | `K·Wb/2` bytes | result |
+|---|---|---|---|
+| 512 | 192 | 49152 | **PASS** |
+| 768 | 128 | 49152 | MISS |
+| 704 | 128 | 45056 | MISS (intermittent, see §11) |
+| 256 | 768 | 98304 | **PASS** |
+| 640 | 192 | 61440 | MISS |
+
+`K=256` passes at `131072` bytes (`Wb=1024`, `NBc=16`) — four full banks — while `K=640` misses at
+`61440`. No byte budget separates these.
+
+**(b) The CBUF bank split does not move it.** `K=512 Wb=256` (a MISS) re-run with `ORK_I4_1040` =
+`0xa2`, `0x93`, `0x84`, `0x66`, `0x48` (`WEIGHT_BANK` 10, 9, 8, 6, 4) — **all still miss**; and
+`K=512 Wb=192` (a PASS) at `0x84`/`0x48` **still passes**. A capacity law in the weight banks would
+have to move with the number of weight banks. It does not move at all.
+
+**(c) ★ Raising `H` rescues the identical weight tile.** `N=Wb` and `M=H`, so `NT=1` at every row and
+the per-program weight tile is byte-for-byte the same:
+
+| K | Wb | H=2 | H=4 | H=8 | H=16 |
+|---|---|---|---|---|---|
+| 768 | 128 | MISS | **PASS** | PASS | PASS |
+| 1024 | 128 | MISS | MISS | **PASS** | PASS |
+| 512 | 256 | MISS | 2/3 ERRATIC | **PASS** | PASS |
+| 2048 | 128 | MISS | MISS | MISS | (miscompute — over the H ceiling) |
+
+A residency requirement cannot be satisfied by computing more rows out of the same resident tile.
+**§3a's "NT=1 already fails" is correct about chain length and was measured at `M=H=2` — the shortest
+compute per weight load there is, i.e. the worst corner of a race.**
+
+## 11. So the envelope is a `(K, Wb, H)` surface with a LOWER bound on H
+
+```
+Wb == 64 (NBc == 1)   ->  always dispatches; H bounded ABOVE only, by orki_i4_hcap(K)
+Wb >  64 (NBc >= 2)   ->  H must ALSO exceed a floor H_race(K, Wb) that RISES with K
+                          and the geometry is usable only where  H_race <= orki_i4_hcap(K)
+```
+
+Measured `H_race` on `.236` at `Wb=128`: `K=768 -> 4`, `K=1024 -> 8`, `K=2048 -> >8`. Against
+`hcap` = 22 / 16 / 8, the windows are `[4,22]`, `[8,16]` and **empty**. That is why `Wb>64` is
+unusable at `K=2048` on this part: the `H` that would close the race is above the activation ceiling.
+It also explains the shipped `Wb = (131072/K)&~63` clamping to 64 exactly from `K=2048` up.
+
+**The erratic band is the `H_race` transition zone**, and it is narrow:
+
+| arm | reps | PASS |
+|---|---|---|
+| `K=704 Wb=128 H=2` | 6 + 6 | 1/6, then 2/6 |
+| `K=320 Wb=384 H=2` | 3 | 2/3 |
+| `K=256 Wb=1280 H=2` | 3 | 2/3 |
+| `K=512 Wb=256 H=4` | 3 | 2/3 |
+
+A 3-rep arm cannot tell `1/6` from `0/n`; several of this page's MISS cells on both boards are
+therefore "mostly misses" rather than "never dispatches".
+
+**`.236`'s shipped geometry is not in that band.** 20 reps each, `N=2048 M=128`, checksum-graded:
+
+| K | shipped `Wb` | shipped `H` | result | med |
+|---|---|---|---|---|
+| 512 | 256 | 32 | **20/20 PASS** | 1268 µs |
+| 1024 | 128 | 16 | **20/20 PASS** | 1638 µs |
+| 2048 | 64 | 8 | **20/20 PASS** | 2936 µs |
+
+## 12. The two boards side by side (`N=2048`, `M=128`)
+
+| K | Wb | `.235` @2400 | `.236` @2112 |
+|---|---|---|---|
+| 512 | 128 | PASS H=2..32 | PASS H=2, 8, 32 |
+| 512 | 256 | miss H≤8, PASS H≥16 | miss H=2, **PASS H=8**, PASS H=32 |
+| 1024 | 128 | miss H=2..16, calc H=32 | miss H=2, **PASS H=8, PASS H=16**, calc H=32 |
+| 1024 | 256 | miss H=2..16, calc H=32 | miss H=2, **PASS H=8**, calc H=32 |
+| 2048 | 64 | PASS H≤4, miss H≥8 | **PASS H≤8**, calc H=16 |
+| 2048 | 128 | miss, all H | miss H=2, 8; calc H=32 |
+| 2048 | 256 | miss, all H | miss H=2, 8; calc H=32 |
+
+`.236`'s envelope is **uniformly the larger of the two** — every cell where they differ, `.236`
+tolerates a smaller `H` or a larger `H`. Its DRAM runs slower (LPDDR4X 2112 vs LPDDR5 2400), which is
+the direction §4 and *Exp-2026-10-10* already established for the `Wb=64` hole, now seen on the
+`NBc>=2` wall as well. The two parts are the same law at two points on a clock axis, not two laws.
+
+## 12a. ★ The symmetric clock test — only `.236` can run it, and the envelope grows as the clock drops
+
+`.236`'s DMC maximum IS 2112, so unlike `.235` it can only go *down*. `userspace` governor,
+`cur_freq` read back at every arm and re-read after each call; single program (`N=Wb`, `M=H=2`),
+6 reps, checksum-graded. PASS count out of 6:
+
+| arm | 2112 | 1560 | 1068 | 528 |
+|---|---|---|---|---|
+| `K=672 Wb=128` | 6/6 | 6/6 | 6/6 | 6/6 |
+| `K=704 Wb=128` | **2/6** | 6/6 | 6/6 | 6/6 |
+| `K=736 Wb=128` | 0/6 | **4/6** | 6/6 | 6/6 |
+| `K=512 Wb=256` | 0/6 | **1/6** | 6/6 | 6/6 |
+
+**Monotone, on LPDDR4X, at the worst `H`.** The envelope grows as the DRAM clock falls, exactly as
+`.235`'s did, and the boundary moves through the erratic band rather than snapping — a race, not a
+capacity edge. Together with §12 (the slower-DRAM board having the larger envelope at matched
+geometry) this makes the DRAM-clock term a property of the design, not of one die or one memory type.
+
+**Diagnostic only.** Underclocking measured a net loss on `.235` (1320 + H=8 = 4183 µs against
+2400 + H=4 = 3503 µs) and nothing here changes that.
+
+## 13. The memo is free on a part that refuses nothing
+
+`ORK_BCH_DEBUG` on a ladder-ON run prints the geometry every BCHAIN call actually used:
+
+```
+[bch] K=512  N=2048 M=128 H=32 Wb=256 NC=8  NG=4 nc=3 NTmax=12
+[bch] K=1024 N=2048 M=128 H=16 Wb=128 NC=16 NG=8 nc=3 NTmax=48
+[bch] K=2048 N=2048 M=128 H=8  Wb=64  NC=32 NG=16 nc=3 NTmax=176
+```
+
+Every call is the TOP rung. Nothing de-escalates, so `orki_i4_geomemo_set` is never reached and the
+memo stays empty. Ladder-ON vs `ORK_I4_NOLADDER=1`, 10 iters, interleaved ABAB:
+
+| K | ladder ON | NOLADDER |
+|---|---|---|
+| 512 | 1306 / 1319 µs | 1320 / 1322 µs |
+| 1024 | 1738 / 1680 µs | 1712 / 1687 µs |
+| 2048 | 2994 / 3012 µs | 3087 / 3059 µs |
+
+Within 1–3% and not consistently signed. **Die-neutrality confirmed on the part the claim was made
+about**: no memo entry, no measurable cost.
+
+## 14. Corrections this makes to the earlier sections
+
+* §3's four-band `K·Wb` table is a `Wb=128`-shaped slice of a `(K, Wb, H)` surface. The `Wb == 64`
+  clause generalises; the `K·Wb` thresholds do not.
+* §3a's capacity reading is **refuted**: equal bytes fall on both sides, the bank split is inert, and
+  raising `H` rescues the identical tile. The *measurements* in §3a stand.
+* §3a's "the only way to use `Wb > 64` at `K >= 768` is K-slicing" is **wrong as stated** — on `.236`
+  `K=768 Wb=128` runs at `H>=4`, and `K=1024 Wb=128` at `H>=8`. The lever is `H`, which is free.
+  §6a argues larger `Wb` is where the time is; on this part it is reachable at production `K` up to
+  1024, which is worth re-timing.
+* §4's "the race is one `K`" should read "the race is the whole `NBc>=2` wall plus the `Wb=64` hole";
+  the `Wb=64` hole is the special case where the floor exceeds the ceiling at `NBc=1`.
+* `ORK_I4_1010` remains a trap, untouched here.
