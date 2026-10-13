@@ -1,5 +1,22 @@
 # Experiment — Discovery of Undocumented INT4 Multi-M Scheduler & Stride-2 Layout
 
+> ## ⚠ CORRECTIONS 2026-10-12 — two claims on this page are contradicted by later measurement
+>
+> 1. **§3 "Input Activations (A) … formatted consecutively … the NPU reads it consecutively" is wrong.**
+>    Commit `baf0f02` (2026-07-07) and every shipping path since read A at **stride-2**: logical row *j*
+>    sits at physical line *2j* and the odd lines are memset to zero (`mc_phys = 2H`,
+>    `need_af = NG*(2H)*(K/2)`). This page is cited as the origin of the stride-2 finding yet records the
+>    input as stride-1.
+> 2. **The performance prediction "Native Multi-M → Optimal / Parity with INT8" was written before any
+>    throughput measurement.** 2026-07-08 measured **3.25× behind**; 2026-10-12 measures **2.60×** behind
+>    on the same model and code, with ~1.3× projected once the identified levers land.
+>
+> Also: `0x405c` is called "the PPU stride" throughout this page. Mainline `rocket_registers.h` names it
+> **`DPU_WDMA_SIZE_1`** (`HEIGHT_WDMA[28:16]` / `WIDTH_WDMA[12:0]`) — plain output geometry, **not a stride
+> in any precision**. Leaving it at 0 disables a write-DMA bound, which is why it reads as a "trigger"; the
+> activation-side stride lever is **`0x107c CNA_DMA_CON1.LINE_STRIDE`**. See the ISA Reference.
+
+
 **Date:** 2026-06-19 · **Status:** ✅ RESOLVED & PROVEN — Native Multi-M execution is fully supported on the RK3588 INT4 physical path · **Path:** ork-driver matmul level (RK3588 `10.3.0.236`) · **Tool:** `tools/i4_multim_fuzz.c` + `examples/test_layouts.c`
 
 ---

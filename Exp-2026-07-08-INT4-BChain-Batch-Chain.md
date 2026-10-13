@@ -92,6 +92,28 @@ The one remaining lever was to make the NPU *run* cheaper by fewer/wider submits
   probe had regressed to errno-22 (int8 `regcfg_amount` on the shared `c->task`); fixed to `REGCMD_I4_N/2`.
   Run base with `ORK_I4_PROBE_TO_MS` low — a 60 s-timeout hang + SIGTERM-mid-submit hard-wedged the board once.
 
+> ## ⚠⚠ RETRACTED 2026-10-12 — the conclusion below is REFUTED. Read this banner first.
+>
+> **"No further register lever exists" is wrong, and this page is the one a newcomer reads first.**
+> Measured on both boards (wiki: *Exp-2026-10-12 INT4-BCHAIN Dispatch Envelope* §§1–14, and
+> *Exp-2026-10-12 W4A4 Tier Trade* §8):
+>
+> - **`Wb` reaches 320 at K=2048** once `H` is paired via `0x1040` — **3626 → 1707 µs, 2.09×, bit-exact**,
+>   program count 512 → 56. The shipped `Wb = (131072/K)&~63` is **5× below the legal ceiling**.
+> - **`H` reaches 16–64** with `DBNK ≥ 2`; the ceiling is `DBNK·16384/K`, not a fixed 8.
+> - **"8 rows × 1 bank" is not a hardware lock.** `Wb=64` (`NBc=1`) is exempt from any weight-tile limit at
+>   every K from 512 to 8192 — 256 KB/program runs fine.
+> - A per-program *capacity* law proposed on 2026-10-12 was **itself refuted the same day**: equal byte
+>   counts land on both sides, the CBUF bank split is inert, and **raising `H` rescues a byte-identical
+>   tile**. The real rule is a **race with a LOWER bound on `H`** (`H_race(K,Wb)`, rising with K), which is
+>   why measurements taken at `M=H=2` — the worst corner of a race — looked like capacity.
+> - The two boards are **the same law at two DRAM-clock points**, not two dies: `.236` (2112 MHz, LPDDR4X)
+>   has the uniformly *larger* envelope and the slower DRAM, and lowering clock grows the envelope
+>   monotonically on both parts.
+>
+> What stands: the per-bank tiling *mechanism*, the +21.7% end-to-end result, and the capacity argument
+> for W4A4. What does not: that the landscape was "fully mapped and closed".
+
 ⇒ A single int4 submit is hardware-locked to **8 rows × 1 bank**; **BCHAIN's per-bank tiling is the optimal
 int4 schedule** and the ~1.9 s run floor is genuine hardware. The int4-prefill lever landscape is fully
 mapped and closed: code (BCHAIN), benchmark honesty (warm), config (ubatch) → ~47 tok/s ceiling; no further
