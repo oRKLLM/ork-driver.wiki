@@ -1188,3 +1188,170 @@ the mistake §§17.5 and 23 are both about.
   nowhere else.
 * The CAVEAT is discharged: §§17.1 and 17.4 are re-measured here, the rule is non-regressive on
   `.235` once rung 1 exists, and it is landed.
+
+## 26. ★ The tail-row price is FITTED: `1.7*Wmax` µs/row, `gam = 2*Wmax`, gate from `Wb`=128
+
+Board `10.3.0.235`, `uname -r` = `6.1.115-vendor-rk35xx-fix`, DMC governor `performance` at a
+verified 2400 MHz, A76 `performance` at 2400 MHz (re-read before and after every stage, never
+below). Probe: `i4_ladder_probe` (ABSOLUTE CPU int4×int4 reference; both gates reported —
+BIT-EXACT and NOT-TIME-INFLATED). Full-random data. `ORK_I4_NOLADDER=1 ORK_I4_NOTAIL=1` for every
+cell, so the named `(Wb,h)` is what runs. 6 reps × both arm orders per cell unless stated. Raw
+logs: `board:~/ork-outbox/tail235-validation/`.
+
+### 26.1 Method — the fit is 2-D and the two axes separate by construction
+
+At fixed `M`/`K`/`N`/`Wb`, a candidate `h` is fully described by `g = ceil(M/h)` and
+`r = M-(g-1)h`, and `(g,r)` is a bijection with `h`. So the model's own form IS the regression:
+
+    T(h) ~ alpha + A*g + B*r
+
+`B` is the per-tail-row cost the `gam*r` term prices; `A` is the per-M-group cost the
+`3*g*tcrit` term prices, so `Pp = A/tcrit` is the per-program cost. **At `M`=128 with `hcap`=32
+the design is confound-free without any modelling assumption**: `h`=31..26 all give `g`=5 with
+`r` = 4/8/12/16/20/24 (a pure `B` axis, zero `g` confound), and `h` = 30/24/20/15 all give `r`=8
+at `g` = 5/6/7/9 (a pure `A` axis). 13 cells per grid, `h`>=16.
+
+### 26.2 MEASURED — `B` is `~1.7*Wmax` µs/tail-row, exactly what the mechanism predicts
+
+The gate scans the last program's `r` × `NBc` 64-int16 blocks (`bch_db_cells_off`, mode 3/6), i.e.
+`r*Wmax` blocks, so a per-row cost proportional to `Wmax` with ~no intercept is the prediction.
+
+| grid | `Wmax` | `tcrit` | `alpha` µs | `A` µs/group | `Pp = A/tcrit` | **`B` µs/tail-row** | fit rms |
+|---|---|---|---|---|---|---|---|
+| K=512 Wb=64  | 1 | 11 | 1224.7 | 14.90 | 1.35 | **1.21** | 5.2 |
+| K=256 Wb=128 | 2 | 6  | 869.5  | 13.11 | 2.19 | **3.35** | 7.8 |
+| K=768 Wb=128 | 2 | 6  | 982.1  | 27.75 | 4.62 | **4.64** | 9.1 |
+| K=512 Wb=128 | 2 | 6  | 1097.2 | 0.86  | 0.14 | *2.06* | *73.2* |
+| K=512 Wb=192 | 3 | 4  | 805.7  | 17.69 | 4.42 | **5.96** | 5.7 |
+| K=512 Wb=256 | 4 | 3  | 804.6  | 8.37  | 2.79 | **7.19** | 8.9 |
+| K=256 Wb=256 | 4 | 3  | 751.3  | 8.59  | 2.86 | **7.12** | 6.8 |
+| K=512 Wb=320 | 5 | 3  | 819.3  | 4.00  | 1.33 | *7.09* | *16.4* |
+| K=256 Wb=512 | 8 | 2  | 815.1  | 1.02  | 0.51 | *13.02* | *22.1* |
+
+(italic = `A` ill-conditioned, see §26.5.) `B/Wmax` across the clean rows is 1.21 / 1.68 / 2.32 /
+1.99 / 1.78 / 1.78 — **`B ≈ 1.7*Wmax` µs/tail-row** — and it is `K`-INDEPENDENT at fixed `Wmax`
+(3.35 at K=256 against 4.64 at K=768, same `Wmax`=2), as a host-side cache scan must be.
+
+### 26.3 CALCULATED — `gam = 3*B*tcrit/A`, and the shipped `1.25*Wmax` is 1.8× light
+
+`gam` is defined by the model's own units (3 per program on the critical core), so
+`gam = 3*B/Pp`. On the six well-conditioned grids: **2.68 / 4.60 / 3.01 / 4.04 / 7.73 / 7.46** at
+`Wmax` = 1 / 2 / 2 / 3 / 4 / 4. A through-origin least squares gives **1.82*Wmax**; the three
+ill-conditioned grids land at 43.3, 16.0 and 76.7, i.e. all ABOVE that line, so a linear rule is
+the conservative read at wide `Wb`. Shipped was `Wmax+Wmax/4` = 1.25*Wmax. **New: `gam = 2*Wmax`.**
+
+### 26.4 MEASURED — the recalibrated model picks the measured optimum 18/18
+
+M sweep, window `h ∈ [hcap-3, hcap]`, measured argmin against each rule's pick. The gain is
+against `h = hcap`, the geometry the search moves away from.
+
+| grid | M | measured best | gain vs `hcap` | `1.25*Wmax` picks | `2*Wmax` picks |
+|---|---|---|---|---|---|
+| K=512 Wb=128 | 64 / 96 / 128 / 192 / 256 | h=31 | −13.7 / −11.6 / −8.0 / −4.4 / −3.4 % | h=31 ✓ | h=31 ✓ |
+| K=512 Wb=256 | 64 / 96 / 128 / 192 / 256 | h=31 (h=30 ties at M=96) | −31.8 / −21.5 / −18.5 / −10.1 / −8.3 % | h=31 ✓ | h=31 ✓ |
+| K=768 Wb=128 | 64 | h=20 | −5.0 % | h=21 ✗ (refused — §26.6) | h=20 ✓ (with the guard) |
+| K=768 Wb=128 | 96 | h=22 | 0 (A/A) | h=22 ✓ | h=22 ✓ (with the guard) |
+| K=768 Wb=128 | 112 | h=22 | 0 (A/A) | h=22 ✓ | h=22 ✓ |
+| K=768 Wb=128 | 128 | h=21 | −3.4 % (72 samples) | h=21 ✓ | h=21 ✓ |
+| K=768 Wb=128 | **144** | **h=20** | **−0.6 %** | **h=22 ✗ (+0.6 %)** | **h=20 ✓** |
+| K=768 Wb=128 | 160 | h=22 | 0 (A/A) | h=22 ✓ | h=22 ✓ |
+| K=768 Wb=128 | 192 | h=21 | −2.6 % | h=21 ✓ | h=21 ✓ |
+| K=768 Wb=128 | 256 | h=21 | −1.7 % | h=21 ✓ | h=21 ✓ |
+
+`3*Wmax` picks identically to `2*Wmax` on all 18, so it does not discriminate; the smaller
+constant is taken (it is also the one nearer `.236`'s slower-DRAM regime — §26.7).
+
+End-to-end on the SHIPPED path (ladder ON, no geometry override, 8 reps, both arm orders, 20
+samples per arm, ON against `ORK_I4_NOTAIL=1`):
+
+| K | M | ON µs | OFF µs | Δ | note |
+|---|---|---|---|---|---|
+| 768 | 64  | 662.7  | 711.5  | **−6.86 %** | H 22→20 |
+| 768 | 96  | 943.0  | 949.1  | −0.64 % | **A/A** — the search does not move |
+| 768 | 128 | 1199.1 | 1245.7 | **−3.74 %** | H 22→21 |
+| 768 | 144 | 1345.9 | 1355.4 | −0.70 % | H 22→20 — the `gam`-only case |
+| 768 | 192 | 1747.4 | 1792.6 | **−2.52 %** | H 22→21 |
+| 768 | 256 | 2324.8 | 2385.1 | **−2.53 %** | H 22→21 |
+| 1024 | 64…256 | — | — | −0.63 %…+0.57 % | **A/A** — falls to `Wb`=64, gate cannot fire |
+| 2048 | 64…256 | — | — | −0.83 %…+0.70 % | **A/A** — same |
+
+So the A/A noise band at 20 samples/arm is **±0.65 %**. `ORK_BCH_DEBUG` confirms the shipped path
+reaches `Wb`=128 with H = 21 / 20 / 21 / 21 at M = 128 / 144 / 192 / 256.
+
+**An 8-sample end-to-end A/B is NOT enough here.** At 8 samples the same two K=768 points read
+−0.12 % (M=128) and **+1.06 %** (M=144) — the second an apparent LOSS. At 20 samples they are
+−3.74 % and −0.70 %, agreeing with the 72-sample cells. Do not read an intermediate block.
+
+### 26.5 `A` is ill-conditioned at wide `Wb` — and that is mechanistic, not sloppiness
+
+`A` = dT/dg at fixed `r` is a SMALL DIFFERENCE of opposing terms. An extra M-group adds `tcrit`
+programs (regcmd build + dispatch) but SHRINKS the padded `mcc` sync extent, which is
+`512*Wmax*tcrit*g*h` bytes and falls as `g*h = g(M-r)/(g-1)` with `g`. Weight reuse
+(`ORK_I4_WREUSE`, default on) removes the weight re-stream from the extra group, so the surviving
+term is small. At `tcrit`=2–3 the regression then has almost no `g` leverage and `A` collapses
+(1.02 µs at Wb=512), which inflates `gam = 3B/Pp` to 76.7. Those rows are reported, not fitted.
+
+### 26.6 ★ `r == 1` is a DISPATCH HOLE at K=768 — the search needs an `r>=2` guard
+
+The search minimises `r`, so it walks straight at `r`=1. Measured:
+
+| K | Wb | M | h | g | r | result |
+|---|---|---|---|---|---|---|
+| 768 | 128 | 43 | 21 | 3 | **1** | **0/3** — doorbell miss, ~15.6 s each |
+| 768 | 128 | 64 | 21 | 4 | **1** | **0/6** |
+| 768 | 128 | 96 | 19 | 6 | **1** | **0/6** |
+| 768 | 128 | 44 | 21 | 3 | 2 | 3/3 OK, 520.6 µs |
+| 768 | 128 | 65 | 21 | 4 | 2 | 3/3 OK, 730.3 µs |
+| 512 | 128 and 256 | 64 | 21 | 4 | **1** | 3/3 OK — **so it is NOT a universal law** |
+| 512 | 256 | 63 | 31 | 3 | **1** | 3/3 OK, 522.7 µs — against h=30 (`r`=3) at 496.7 µs, so `r`=1 is not even a win |
+
+`r`=2 at the SAME `h` passes where `r`=1 fails, so the variable is `r`, not `h`. The guard is
+therefore `r>=2` in the candidate loop: conservative (it never excludes a measured-better
+geometry), and without it the recalibrated model steers K=768 M=64 and M=96 into a 15.6 s miss.
+The hole is NOT created by the recalibration — the shipped `Wb>=256` gate already picks `r`=1 at
+K=512 M=63 — and it is still reachable when the search does not fire (natural `H`=hcap with
+`M % hcap == 1`). That residue belongs to `orki_i4_hcap`, not to the cost model.
+
+Independent of `r`, K=768 `Wb`=128 has h-holes too: `h`=9 is **0/3 at both `r`=1 and `r`=2**, and
+`h`=16 inflated to 107 ms in one 12-sample cell. Consistent with §23 — the envelope is not a
+single-axis `H` ceiling.
+
+Also measured, and relevant to anyone sweeping this part: at `Wb`>=256 it refuses `h`<=12
+outright (K=512 Wb=256 `h`=8/10 → 0/6, `h`=12 → 1/6; Wb=320 `h`=8/10 → 0/6, `h`=12 → 2/6, `h`=15
+flaky). The search's 4-wide window never descends that far, which is a property of the window
+worth keeping, not a coincidence to spend.
+
+### 26.7 Is this over-fitted to `.235`? — the direction transfers, the magnitude is per-part
+
+`gam = 3*B/Pp` is a RATIO of a host cache-scan term to a per-program term that is partly DRAM.
+`B` should transfer (A76 at 2400 MHz on both boards); `Pp` should not (`.236` is LPDDR4X at 2112,
+`.235` LPDDR5 at 2400), so `.236`'s `A` should be LARGER and its `gam` SMALLER than measured here.
+**`.236` was NOT measured for this entry.** What its own reported behaviour constrains: at K=1024
+M=128 `Wb`=128 `tcrit`=6 its model declines H=15 by a margin of 2 while H=15 is the better
+geometry there, and `cost(15) < cost(16)` requires `gam > 2.25` — which `2*Wmax` = 4 satisfies and
+the shipped `1.25*Wmax` = 2 does not. So the two boards agree on the DIRECTION even though the
+constant is per-part, and `2*Wmax` (rather than `3*Wmax`, which fits `.235` equally well) is the
+choice that leaves the most room for a slower-DRAM part.
+
+**If a cross-board conflict ever appears, do not re-tune the constant.** Measure `B` and `A` once
+per part at init — four cells is enough (two `h` at fixed `g` for `B`, two `g` at fixed `r` for
+`A`), ~10 ms — and carry `gam = 3*B*tcrit/A` as a calibrated per-part term, the way the `.orkpack`
+footer already carries the decode route.
+
+### 26.8 Corrections this makes to §24 and to the shipped code comment
+
+* "at `Wb`<=128 the tail scan is too narrow to pay (measured null)" — **withdrawn**. At `Wb`=128
+  the window optimum is worth −3.4 % to −13.7 % at K=512 and −1.7 % to −5.0 % at K=768. The null
+  was read at M where the search does not move, i.e. it was an A/A against itself.
+* "at `Wb`==64 it is a small loss" — **withdrawn**: K=512 M=128 measures h=32 at 1325.3 µs against
+  h=31 at 1308.1 µs, a −1.3 % GAIN. The gate still excludes `Wb`=64, because it is unmeasured on
+  `.236`, not because it loses.
+* §24's "2.7 % at K=768, 3.3 % at K=512" **understates** the cell gain. With 72 samples K=768
+  M=128 is −3.4 %, and K=512 at `Wb`=128 is −8.0 % at M=128 (−13.7 % at M=64).
+* Unrelated to int4, but it will cost the next agent board time: **`test_speed` fails the full
+  suite on `.235` about three runs in four** — 3621 / 3641 / 3658 µs against its 3600 µs limit —
+  including on a PRISTINE `aeb50f7` control tree, while passing standalone (3371–3556 µs) and
+  passing on the fourth suite run (3409 µs). It is an int8 multi-core latency guard and cannot be
+  touched by any int4 change. NOT thermal: sampled 51.8–55.5 °C with the A76 never below 2400 MHz
+  across a whole suite. It is the post-`model` residue jitter its own comment documents, against a
+  threshold calibrated on `.236` that has only ~1–2 % of margin here.
