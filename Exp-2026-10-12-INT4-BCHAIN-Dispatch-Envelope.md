@@ -1355,3 +1355,91 @@ footer already carries the decode route.
   touched by any int4 change. NOT thermal: sampled 51.8–55.5 °C with the A76 never below 2400 MHz
   across a whole suite. It is the post-`model` residue jitter its own comment documents, against a
   threshold calibrated on `.236` that has only ~1–2 % of margin here.
+
+## 27. ★ E2 LANDED — the dense pack re-measured on the post-completion-gate tree (commit `3e5d399`)
+
+§19.3's numbers were taken on `d9c5d15`. Three commits then landed on the same path before the pack
+was committed — `c2eb677` (tail-group balance heuristic), `aeb50f7` (the completion gate: verify
+fanned out over the pool, targeted `dc civac` in place of whole-slot kernel syncs, mode 6 fusing
+verify and de-tile into one pass) and `e6a4c99` (`gam = 2*Wmax`, gate from `Wb >= 128`, the `r >= 2`
+guard) — so §19.3 could not be carried forward. **Re-measured on `17dbb33` + the pack.**
+
+Board `.236`, `6.1.115-vendor-rk35xx-fencefix`, DMC `performance`@2112 MHz and CPU `performance`
+verified before and after. `i4_e2_probe` against an **ABSOLUTE CPU int4×int4 reference**, full-random
+`dm=1`, `ORK_I4_NOLADDER=1`, 20 graded iterations per cell × **four arm positions** (ascending and
+descending × two reps). `ORK_I4_DENSE=0`/`1` on the **same binary**, so the arms differ by one
+branch and one register value and nothing else.
+
+| K | N | M | H | shipped µs | dense µs | ratio | §19.3 ratio |
+|---|---|---|---|---|---|---|---|
+| 512 | 2048 | 64 | 32 | 538.6 | 530.1 | 1.02× | 1.01× |
+| 1024 | 2048 | 128 | 16 | 1180.5 | 1110.0 | 1.06× | 1.09× |
+| 1024 | 2048 | 128 | 16 (`Wb`=64) | 1916.1 | 1693.0 | **1.13×** | — |
+| 2048 | 2048 | 128 | 8 | 2864.5 | 2475.1 | **1.16×** | 1.14× |
+| 2048 | 2048 | 100 | 8 | 2265.3 | 1964.0 | **1.15×** | 1.14× (M=100) |
+| 2048 | 512 | 256 | 8 | 1583.4 | 1377.2 | **1.15×** | 1.18× |
+| 2048 | 2048 | 128 | 16 (`DBNK`=2) | 2673.2 | 2211.8 | **1.21×** | 1.17× |
+| 4096 | 1024 | 64 | 4 | 1250.0 | 1225.3 | 1.02× | 1.01× |
+
+Each figure is the mean of the four arm positions. **1920 graded iterations, every one bit-exact**
+(96 cells × 20/20).
+
+**A/A control.** Every arm position also ran a SECOND `ORK_I4_DENSE=1` process at the same cell — a
+cell where the geometry does not change at all. Worst A/A deviation **0.83 %**, mean **0.30 %**. So
+K=512 (1.6 %) and K=4096 (2.0 %) are barely outside the noise band and should not be quoted as
+wins; K ≥ 1024 is.
+
+**The pack and the completion-gate work do not cancel, and the win is not the one §19.3 measured.**
+The shipped arm itself got much faster in between (K=512 798 → 539, K=1024 1729 → 1181, K=2048
+2983 → 2865), so the ratios moved in BOTH directions: K=1024 1.09 → 1.06, K=2048 1.14 → 1.16,
+`DBNK`=2 1.17 → 1.21. Re-measuring was not a formality — carrying §19.3's K=1024 figure forward
+would have overstated that cell by 3 points.
+
+### 27.1 The multi-expert coalesce twin `bch_mw_worker` is converted too
+
+§19.3 deliberately left it on the stride-2 pack. It pays. `test_moe_dispatch`, PREFILL regime
+`K`=2048 `N`=512 `M`=16 `NE`=32 (the qwen3.6 gate/up expert shape), 8 runs per arm in both orders
+plus an A/A, grouped output graded against the absolute CPU reference:
+
+| arm | shipped µs | dense µs | ratio |
+|---|---|---|---|
+| `ork_i4_mm_run_experts` nc=3 | 3046.8 | 2689.3 | **1.13×** (A/A 1.0008) |
+| `ork_i4_mm_run_experts` nc=1 | 5510.2 | 5484.4 | 1.005 (flat) |
+| `ork_i4_mm_run` ×32, separate (db path) | 5584.3 | 5212.0 | 1.07× |
+| CEILING, one `M`=512 run (db path) | 3084.5 | 2628.9 | 1.17× |
+
+nc=1 is the degenerate single-chain arm that already loses to running the experts separately
+(0.95× there), not a production path; nc=3 is the one the MoE path takes.
+
+**That test's grouped check verified ONLY expert 0.** It now verifies EVERY expert, because the
+coalesce path stages each one at its own CUMULATIVE activation offset — precisely the arithmetic
+the dense pack changes, and precisely what a single-expert check cannot see. All 32 experts were
+bit-exact in all 24 runs. The mw path is additionally covered inside `make test`: the grouped int4
+path (`ork_i4_mm_run_grouped`, `examples/i4.c` G=64/128 and `test_slice_rescue`'s `i4g-refuse`)
+routes through `orki_i4_run_experts_bchain_db` → `bch_mw_worker`, and reports `dequant maxerr=0`.
+
+### 27.2 The `.235` K=1024/`Wb`=64 ~2 % loss is ACCEPTED, not gated
+
+It is the single negative across both boards and it reproduces in both arm orders. On `.236` that
+same geometry is the **1.13×** row above. It is not gated off, because:
+
+* a per-geometry opt-out fitted from one die's measurement is exactly the modelling error §17.5 and
+  the `orki_i4_hcap` history already document ("do not fit a closed form to one board's data");
+* gating would fork the two boards' behaviour, making their numbers even less comparable than the
+  DDR type already does;
+* `ORK_I4_DENSE=0` is already the per-process escape hatch, and it restores the shipped pack exactly
+  (the A/A and the DENSE=0 cells above reproduce the shipped numbers in every arm position).
+
+### 27.3 What is NOT claimed
+
+Every number here is at the **BCHAIN matmul level**. No end-to-end model benchmark was run for this
+change, so there is no prefill/decode token-rate claim attached to it. `make test` **ALL TESTS
+PASSED** on `.236` with the pack as the default, `tests/sbc_attest.txt` `CORE_SHA` =
+`ffaaaa000a0a060ce14ad03312d2f382446c4fe032259871b4aa0a7db2fa6ad6`.
+
+### 27.4 Harness note that cost a run
+
+The first sweep looped forever on one cell: its descending pass used `for ((i=...; i>=0; i--))`
+while its `wait_guard` helper used `for i in $(seq 1 20)` **without declaring `i` local**, so the
+guard reset the loop index on every call. Shell helpers in a measurement driver must declare their
+loop variables `local` — an index clobbered by a helper looks exactly like a cell being re-run.
