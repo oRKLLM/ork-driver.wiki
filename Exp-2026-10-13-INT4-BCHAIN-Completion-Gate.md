@@ -137,3 +137,191 @@ land as one coordinated edit carrying both boards' measurements.
 ★ **And a bigger adjacent finding:** the cost model's `gam = Wmax + Wmax/4` is **2** at `Wmax=2` and
 **under-weights the measured tail there** — it declines H=15 at M=128 by a margin of 2 while the M=96
 gain is 4.5%. **Recalibrating `gam` at narrow `Wb` is probably worth more than the gate change itself.**
+
+---
+
+# 6. Out-of-band completion signal: not constructible — **task order does not imply write-visibility order**
+
+*2026-10-13, board `.236`, `uname -r = 6.1.115-vendor-rk35xx-fencefix`, DMC performance @2112 MHz, A76 performance.*
+
+§4 left one lever: **a witness the datapath provably cannot produce, so one cell per program replaces
+the full-surface scan.** The best candidate was a **trailing marker task** appended to the hardware
+chain — the chain already walks tasks in order via `0101:0x0010`/`0101:0x0014`, so a tiny final task
+writing a known marker to a dedicated cell would be genuinely out-of-band. It is sound **iff task
+execution order implies write-visibility order through the DPU writeback.**
+
+★ **It does not. Measured, reproducibly, at production geometry.** The marker line is closed.
+
+## 6.1 The instrument, and its calibration
+
+`ORK_BCH_ORDER=2` (clone-only, `~/work/ord`, patched on `eb6edb6`): the instant the shipped mode-1
+gate reports the **LAST** program of a core fully written, walk that core's earlier programs **in
+reverse (`NT-2 … 0`)** on the same thread, with the shipped discipline — targeted `dc civac` over
+exactly the written lines, one `dsb ish`, then read.
+
+Reading program *t* **strictly later in wall time** than program `NT-1` and still finding seed cells
+cannot be explained by "the later program simply had more time". It is an unambiguous ordering
+violation.
+
+**Negative control `ORK_BCH_ORDER=3`:** identical machinery, but gate on program **0** instead of the
+last. 17 of 45 gate passes flagged, up to 800 808 seed cells still outstanding. The detector has power.
+
+**Positive control:** the same instrument on the brief's shape (`K=512 N=2048 M=160 H=32 Wb=320`) is
+clean — 36/36 gates, 0 violations. The detector is not simply always-on.
+
+## 6.2 The answer: NO
+
+| sweep | gates observed | violations | rate |
+|---|---|---|---|
+| 11 geometries × 2 seeds × 12 it (forced H/Wb) | 1 044 | 21 | 2.0% |
+| 8 geometries × 3 seeds × 4 reps × 30 it (forced H/Wb) | 45 948 | 1 109 | 2.4% |
+| **13 shapes × 2 seeds × 2 reps × 20 it, PRODUCTION default geometry** | 34 480 | **1 998** | 5.8% |
+
+Per geometry, from the stress sweep:
+
+| geometry | gates | violations | rate |
+|---|---|---|---|
+| K=1024 N=2048 M=129 H=16 Wb=128 | 3 719 | 394 | **10.6%** |
+| K=1024 N=4096 M=129 H=16 Wb=128 | 15 305 | 582 | **3.8%** |
+| K=1024 N=2048 M=145 H=16 Wb=128 | 21 465 | 133 | **0.6%** |
+| K=1024 N=2048 M=130 H=16 Wb=128 | 1 385 | 0 | 0 |
+| K=2048 N=2048 M=65 H=8 Wb=64 | 1 418 | 0 | 0 |
+| K=512 N=2048 M=129 H=32 Wb=320 | 1 387 | 0 | 0 |
+| K=512 N=2048 M=161 H=32 Wb=64 | 1 269 | 0 | 0 |
+
+**Anatomy of a violation** (hundreds of instances, all identical in shape):
+
+```
+[ORDER2] VIOLATION core=0 NT=90 round=588 recov=0 | incomplete progs=3 lo=44 hi=46 sentcells=2072
+```
+
+- 2–3 **consecutive** program indices hold ~2072 cells still at the seed — a contiguous ≈4 KiB window
+  of the output scratch, not scattered singletons.
+- The gap is large: **program 46 unwritten while program 89 — 43 tasks later — is fully written.**
+- `recov=0`: no host recovery was in flight. Not a resubmit artifact.
+- It is **stable**, repeating identically across 20–40 consecutive poll rounds (and in the worst runs
+  for over a second). Not a read race, not a stale cache line: `dc civac` + `dsb ish` precede every
+  read, and the final result of every one of these runs was bit-exact once the surface drained.
+- Always `core=0` — the first core submitted, hence the first whose gate passes, hence the one with
+  the most outstanding writeback behind it when it is checked.
+
+## 6.3 The drain-verify is **LOAD-BEARING** — §3's open question, closed
+
+§3 recorded honestly that `ORK_BCH_NOVERIFY` ran 240/240 bit-exact and therefore *could not*
+demonstrate the drain-verify was needed. It could not because it ran on `K=512 N=2048 M=160`, a shape
+where ordering happens to hold (6.1, positive control).
+
+`ORK_BCH_NOVERIFY` is exactly what a trailing marker buys: accept on the last program, then a kernel
+`FROM_DEVICE` sync (architecturally complete, so a failure cannot be a stale-cache artifact) and a
+plain de-tile. On the geometries where ordering fails:
+
+| arm | geometry | runs | graded iterations | iterations wrong | worst single output |
+|---|---|---|---|---|---|
+| **SHIP** | forced H/Wb | 48 | 1 440 | **0** | — |
+| **NOVER** | forced H/Wb | 48 | 1 440 | **336 (23%)** | 163 006 of 528 384 (31%) |
+| **SHIP** | **PRODUCTION default** | 36 | 2 160 | **0** | — |
+| **NOVER** | **PRODUCTION default** | 36 | 2 160 | **502 (23%)** | **163 012 of 528 384 (31%)** |
+
+Both arm orders, 3 seeds, full-random `dm=1`, absolute CPU int4×int4 reference, 30 and 60 iterations
+per run. Totals: **SHIP 0 of 3 600 graded iterations wrong; NOVER 838 of 3 600 (23%).**
+
+★ **It is not a forced-geometry curiosity.** The production rows ran with no `ORK_I4_H`/`ORK_I4_WB`
+override and the ladder on — `K=1024 N=2048 M=129` and `K=1024 N=4096 M=129`, for which the ladder
+picks `H=16 Wb=320`.
+
+## 6.4 Why no out-of-band witness is constructible
+
+Every cheap-witness design reduces to one of two hardware properties, and both are refuted:
+
+1. **Cross-task ordering** — "the last task's write lands last". Refuted above. A trailing marker task
+   is therefore a **completion** signal, not a **data-visible** signal — i.e. exactly what §2 already
+   measured `RKNPU_JOB_FENCE_OUT` to be, except that the marker also costs a chained task
+   (~9–13 µs at the end of a chain, where nothing hides it). It is strictly worse than the fence.
+2. **Per-program or per-block atomicity** — "a program (or a 64-cell block) is written all-or-nothing,
+   so one cell witnesses it". Refuted by the same data: a violation spans 3 program indices holding
+   2072 of their 6144 cells — two of the three programs are **partially** written. Programs tear.
+
+A witness in a *separate* surface inherits property 1 and dies with it. Widening the sentinel to a
+32-bit or whole-block pattern removes the `0x7fff` in-band collision but still needs property 2 to be
+sound, so it buys unambiguity, not a smaller scan.
+
+★ **So: no sound out-of-band witness exists on this hardware, because the DPU exposes no
+host-observable ordering between a chained task's output writes and any later task's. The only sound
+witness is the written cell set itself — which is what ships.**
+
+## 6.5 What that means for the remaining ~13%
+
+The gap SHIP − NOVER is **+12% to +14%** of the call, consistently, in both arm orders
+(2410→2754 µs, 1264→1466 µs, 1070→1220 µs). §4 called it "the cost of not trusting `job_done`". It is
+more specific than that: **it is the DPU writeback tail that `job_done` does not cover, plus the pass
+that proves the tail has drained.** A correct gate has to wait for data that is genuinely not in DRAM
+yet. No witness scheme shortens that wait — only finishing the writeback sooner, or overlapping the
+wait with useful host work, could.
+
+★ **The int4 BCHAIN completion-gate line is closed.** What is left is not a gate problem.
+
+## 6.6 The trigger is **not** characterised
+
+Every firing geometry so far has `K=1024` (at `Wb=128` *and* at the production `Wb=320`, at `N=2048`
+*and* `N=4096`). Nothing fired at K=512, K=2048 or K=3584 in ~12 000 gate observations there.
+
+An appealing pattern from the first stress sweep — **`M mod H == 1`**, a one-row final M-group
+(`M=129,H=16` 10.6%; `M=130,H=16` 0%) — **did not survive its own test.** A dedicated H-sweep at
+fixed `K=1024 N=2048 M=129 Wb=320`, 5 values of H × 2 seeds × 2 reps × both orders × 25 iterations:
+
+| H | final-group rows | gates | violations |
+|---|---|---|---|
+| 16 | 1 | 747 | **0** |
+| 15 | 9 | 413 | 0 |
+| 14 | 3 | 411 | 0 |
+| 13 | 12 | 387 | **19** |
+| 11 | 8 | 447 | 0 |
+
+The one arm that fired has a **12-row** tail, and the `tail==1` arm did not fire at all. So the
+tail-size association was an artifact of the earlier sweep's low power on the non-firing arms. ★ **Do
+not act on it** — in particular, do not add an `M mod H != 1` rule to the geometry ladder on the
+strength of this entry.
+
+## 6.7 Reproducing
+
+```sh
+# instrumented clone (ORDER=2 / ORDER=3 are clone-only; not shipped)
+git archive --format=tar origin/main | ssh board 'mkdir -p ~/work/ord && tar x -C ~/work/ord'
+# then apply tools/re patches from this entry's scratch and: make -j4 i4_e2_probe
+
+# the question
+sudo tools/util/npu_guard.sh -- timeout -s TERM 300 \
+  env ORK_I4_NOLADDER=1 ORK_I4_H=16 ORK_I4_WB=128 ORK_STORM_SEED=777 ORK_BCH_ORDER=2 \
+  ./i4_e2_probe 1024 4096 129 30 1
+# the negative control
+...  ORK_BCH_ORDER=3 ...
+# the consequence (needs the ~/work/gate clone's knobs)
+...  ORK_BCH_SELFINV=1 ORK_BCH_PARVER=1 ORK_BCH_PARALL=1 ORK_BCH_FUSE=1 ORK_BCH_NOVERIFY=1 ...
+```
+
+Drivers: `board:~/work/g_order_v1.sh`, `g_order_stress_v1.sh`, `g_prodorder_v1.sh`,
+`g_loadbear_v2.sh`, `g_prodload_v1.sh`.
+
+## 6.8 What this did not show
+
+- It did not establish the **mechanism**. The window is ≈4 KiB and contiguous, which is suggestive of
+  a page-granular stall (the `mcc` scratch is non-contiguous, flag `0x403`), but nothing here
+  distinguishes an IOMMU/TLB stall from a DPU write-queue stall from a kernel self-heal.
+- It did not isolate the trigger (6.6). An `ORK_I4_WREUSE=0` arm was attempted and **abandoned**: at
+  `K=1024 N=4096 M=129 H=16 Wb=128 NC=32` it produced 17-second iterations and `WRONG` results, i.e.
+  weight-reuse-off is itself broken at that geometry — a separate finding, not pursued, and the arm
+  was stopped as wedge-prone. (It did eventually wedge NPU cores 1–2 at 100% with no owner; cleared
+  by `sudo reboot`, governors verified afterwards.)
+- ★ A kernel counter matches: `/sys/kernel/debug/rknpu/counters` showed `blocked_slow = 1071`,
+  `blocked_age = 1 319 022 us` — "dispatch declined by an owner stuck over 1 s" — and `1 319 022 us`
+  is the same number as the `max=1 320 201 us` outlier of the run that logged 1 998 violations.
+  So the violating window is a job that genuinely sits in the NPU for >1 s with a ~4 KiB slice of its
+  output undelivered. That points at the kernel/IOMMU side, not at the gate; it is not proof.
+- The violation rate is **per gate observation**, and gate observations are not uniformly spaced in
+  time (a stalled round spins the gate thousands of times). Read the per-run `mism=` counts, not the
+  gate rate, for the probability that a *call* is affected.
+- §4's stated evidence — "the first verify fails on essentially every call" — **does not reproduce**.
+  On the brief's shape the instrumented counters read `rounds≈400–500, gatepass=1, fanout=1, vpass=3,
+  vfail=0` on every call: the mode-1 gate early-exits ~450 times (that is the hardware wait) and then
+  the full verify passes **first time**. The conclusion of §4 stands; the evidence cited for it was
+  wrong, and the real evidence is the geometry-specific data above.
