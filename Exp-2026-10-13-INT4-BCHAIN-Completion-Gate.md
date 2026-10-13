@@ -325,3 +325,77 @@ Drivers: `board:~/work/g_order_v1.sh`, `g_order_stress_v1.sh`, `g_prodorder_v1.s
   vfail=0` on every call: the mode-1 gate early-exits ~450 times (that is the hardware wait) and then
   the full verify passes **first time**. The conclusion of §4 stands; the evidence cited for it was
   wrong, and the real evidence is the geometry-specific data above.
+
+## 7. ★★ The mode-4 premise is BOARD-DEPENDENT, and a one-board census was read as a verdict
+
+Added 2026-10-13, after this page's own evidence was used to justify shipping a gate that broke the
+other board. **This is a correction to how §3's census was interpreted, not to its numbers.**
+
+`cb0bf06` made the seed-collision verdict reach the frontier instead of stopping at `edone`. That was
+necessary — without it every W4A4 model decode died at `progress=-1` — but it promoted
+`bch_db_cells` **mode 4**, whose entire test was *"a landed program has ≥1 non-sentinel cell."*
+
+**A program caught mid-write always has one.** Mode 4's own comment carried the premise that makes it
+sound — *"use ONLY at the poll timeout (by then a run program is fully written)"* — and the ROCK 5B+
+falsifies that premise constantly: its narrower int4 dispatch envelope means the drain times out
+**mid-flight** at geometries the ROCK 5B completes. So programs are torn, mode 4 says "ran",
+`ork_dyn_end` de-tiles a half-written surface, and the `0x7fff` seed lands in `C` **as data**.
+
+Measured on 10.3.0.235: `i4` `maxerr ≈ 32767` at M=8 K=512 N=256, M=16 K=2048 N={64,256}, M=32 K=1024
+N=128, and the `sat` case; `test_slice_rescue` missed three `fnv64` goldens. Deterministic, bisected
+to `cb0bf06` exactly. It shipped for six commits.
+
+### The interpretation error, stated plainly
+
+This page recorded a `.236` census of **1 seed cell over 2048 programs** and that was read as *"the
+adjudicator is fine."* It showed no such thing. It showed only that **that board never presents the
+ambiguity.** A census is evidence about the board it ran on; the premise it was used to support —
+that a landed program is fully written — is a claim about *all* boards.
+
+★ **Generalise this:** when a gate's soundness rests on a timing premise, a board that never violates
+the premise cannot validate it. Its green run is not weak evidence, it is **evidence about a
+different question.**
+
+### The fix, and why it is a strict superset
+
+The two things being told apart differ in **shape, not size**: an unwritten region leaves whole
+64-cell **blocks** at the seed; a saturating W4A4 accumulator pinned at `0x7fff` is scattered and
+leaves none. Mode 4 now refuses on **any entirely-seed block**, backstopped by a survivor count (0.1%
+of written cells, floor 8) for a sub-block tear — the vanishing-fraction rule
+`orki_dyn_collision_landed`'s non-BCHAIN arm already shipped and that this arm's doc-comment claimed
+but never implemented. An all-seed program has all-seed blocks, so **every refusal the old gate made
+is still a refusal**, at finer granularity.
+
+The margin, measured over an entire `make test` (the adjudicator is reached **25 times**):
+
+| | count | census |
+|---|---|---|
+| REFUSE | 23 | 4…1901 entirely-dead blocks every time (weakest 256/512 cells, worst 136696/352256) |
+| ACCEPT | 2 | both the `sat` case's constructed collision — **1/1024 cells, 0 dead blocks** |
+
+So the cap sits **8× above the only legitimate collision ever observed and 32× below the weakest
+tear**, with the dead-block axis clean on both sides. The large tears had *partial* blocks too, so the
+count backstop is load-bearing, not decorative.
+
+**No hot-path cost**, by construction: mode 4 is reachable only via `orki_dyn_collision_landed`, which
+`ork_dyn_done_i` calls only when `collide_ok` is set, which `ork_dyn_end` sets once per recover round
+**after** the spin has exited. The drain's hot path is modes 1/3/6 and the de-tile is mode 2. Measured
+anyway at K=512 N=2048 M=128: **−0.7% in favour of the fix**, inside this board's arm-position bias.
+§3's 1.15–1.24× is intact.
+
+### ★ The false accept was also a performance bug
+
+At **K=2048 N=1024 M=64** the unpatched tip measures **0/12 correct at 1,000,388 µs** — pinned at the
+ladder probe's 1 s cap, because accepting the torn surface **froze the ladder on a geometry this part
+cannot run.** With the fix the gate refuses, the ladder steps down, and the same call is **12/12
+bit-exact at 954 µs — 1047× faster *and* correct**, 3/3 in both arm orders.
+
+Worth keeping: a gate that wrongly accepts does not merely return a wrong answer, it **removes the
+signal a self-healing path needs to heal.** The adjudicator and the ladder are one mechanism.
+
+### Shipped
+
+`8fa449a`, and it is the **first tree in the repo carrying a two-board attest** —
+`BOARD=radxa,rock-5b` and `BOARD=radxa,rock-5b-plus` on the same `CORE_SHA`, `make check-attest-all`
+passing. Reverting `cb0bf06` was considered and rejected: it greens the 5B+ and re-breaks every W4A4
+model decode on the 5B, so it does not ship either.
